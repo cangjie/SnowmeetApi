@@ -27,6 +27,9 @@ namespace SnowmeetApi.Controllers
             _config = config;
             _http = httpContextAccessor;
         }
+        /// <summary>养护订单详情页「修改装备信息」保存时小程序带的场景名（新版和旧版详情页相同）。</summary>
+        private const string EquipmentEditScene = "养护订单详情页修改装备信息";
+
         [NonAction]
         public async Task<Care> UpdateCare(Care care, int? memberId, int? staffId, string scene)
         {
@@ -68,7 +71,11 @@ namespace SnowmeetApi.Controllers
                 _db.care.Entry(care).State = EntityState.Modified;
                 await _db.SaveChangesAsync();
             }
-            if (oriCare != null)
+            // 安检、补传照片、维修留证也走这个保存，回传的是页面上读到的整件装备。「修改装备信息」的保存
+            // 照常同步装备列表；其他保存只在订单上原来没填、这次补上时同步，会改掉或清掉已填的值就不同步，
+            // 免得没刷新的页面把别处改过的档案写回旧值（用户 2026-11-29）。
+            if (oriCare != null
+                && (scene == EquipmentEditScene || MemberEquipmentService.KeepsFilledEquipmentInfo(oriCare, care)))
             {
                 await new MemberEquipmentService(_db, _config).SyncCareDetailEditAsync(oriCare, care, staffId);
             }

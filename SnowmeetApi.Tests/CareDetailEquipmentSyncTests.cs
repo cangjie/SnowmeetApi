@@ -99,12 +99,18 @@ public class CareDetailEquipmentSyncTests
         return JsonSerializer.Deserialize<Care>(node.ToJsonString(), MvcJson)!;
     }
 
-    private static async Task<Care> SaveEditByStaffAsync(CoachFixture f, Care editedCare)
+    private static Task<Care> SaveEditByStaffAsync(CoachFixture f, Care editedCare)
+        => SaveByStaffAsync(f, editedCare, "养护订单详情页修改装备信息");
+
+    private static async Task<Care> SaveByStaffAsync(CoachFixture f, Care care, string scene)
     {
-        var res = (ApiResult<Care>)((OkObjectResult)(await CareCtl(f).UpdateCareByStaff(editedCare, "养护订单详情页修改装备信息", Clerk)).Result!).Value!;
+        var res = (ApiResult<Care>)((OkObjectResult)(await CareCtl(f).UpdateCareByStaff(care, scene, Clerk)).Result!).Value!;
         Assert.Equal(0, res.code);
         return res.data!;
     }
+
+    private static async Task<int> DetailSyncLogCountAsync(CoachFixture f)
+        => await f.NewContext().coreDataModLog.CountAsync(l => l.scene == "养护订单详情修改装备");
 
     private static async Task<List<MemberEquipment>> ValidRecordsAsync(CoachFixture f, int memberId)
         => await f.NewContext().memberEquipment.AsNoTracking().Where(e => e.member_id == memberId && e.valid == 1).OrderBy(e => e.id).ToListAsync();
@@ -444,5 +450,99 @@ public class CareDetailEquipmentSyncTests
         Assert.Equal(equipId, synced.member_equipment_id);
         MemberEquipment archive = await f.NewContext().memberEquipment.AsNoTracking().SingleAsync(e => e.id == equipId);
         Assert.Equal("160", archive.scale);
+    }
+
+    // 安检、补传照片、维修留证也走同一个保存接口，回传的是页面上读到的整件装备
+    [Theory]
+    [InlineData("安全检查")]
+    [InlineData("安全检查补传照片")]
+    [InlineData("养护维修前上传")]
+    [InlineData("养护维修留证删除")]
+    public async Task 不是修改装备信息的保存_没刷新的页面不把装备列表写回旧值(string scene)
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await SaveAndPlaceAsync(f, CoachFixture.StudentB, NewCare("双板", "Atomic", "178", "S-1"));
+        // 第一个页面先打开订单
+        Care stale = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        int equipId = stale.member_equipment_id!.Value;
+        // 另一个页面把长度改成 180
+        Care edited = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        edited.scale = "180";
+        await SaveEditByStaffAsync(f, edited);
+        int logsBefore = await DetailSyncLogCountAsync(f);
+
+        // 第一个页面没刷新就保存
+        stale.height = "175";
+        await SaveByStaffAsync(f, stale, scene);
+
+        MemberEquipment record = Assert.Single(await ValidRecordsAsync(f, CoachFixture.StudentB));
+        Assert.Equal((equipId, "180"), (record.id, record.scale));
+        Assert.Equal(logsBefore, await DetailSyncLogCountAsync(f));
+        // 订单整份被旧值覆盖是原有行为；装备列表没跟着改，订单详情能看出两边不一样
+        Care after = await LoadOrderCareAsync(f, order.id);
+        Assert.Equal(("178", "175"), (after.scale, after.height));
+        var diff = Assert.Single(after.equipmentDiffs!);
+        Assert.Equal(("scale", "178", "180"), (diff.field, diff.orderValue, diff.listValue));
+    }
+
+    // 编辑面板里填了长度或序列号、没点保存就点了「确认安全」：第一次写进订单的是安检这次保存
+    [Theory]
+    [InlineData("安全检查", "", "S-1", "146", "S-1")]       // 长度原来没填
+    [InlineData("安全检查", "178", "", "178", "S-9")]       // 序列号原来没填
+    [InlineData("安全检查", "178", "无", "178", "S-9")]     // 「无」也算没填
+    [InlineData("安全检查补传照片", "", "S-1", "146", "S-1")]
+    public async Task 不是修改装备信息的保存_补上原来没填的项_同步到装备列表(
+        string scene, string scale, string serials, string filledScale, string filledSerials)
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await SaveAndPlaceAsync(f, CoachFixture.StudentB, NewCare("双板", "Atomic", scale, serials));
+        Care posted = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        int equipId = posted.member_equipment_id!.Value;
+
+        posted.scale = filledScale;
+        posted.serials = filledSerials;
+        await SaveByStaffAsync(f, posted, scene);
+
+        MemberEquipment record = Assert.Single(await ValidRecordsAsync(f, CoachFixture.StudentB));
+        Assert.Equal((equipId, filledScale, filledSerials), (record.id, record.scale, record.serials));
+        Assert.Null((await LoadOrderCareAsync(f, order.id)).equipmentDiffs);
+    }
+
+    [Fact]
+    public async Task 不是修改装备信息的保存_清掉了别处刚填上的值_装备列表不跟着清()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await SaveAndPlaceAsync(f, CoachFixture.StudentB, NewCare("双板", "Atomic", "", "S-1"));
+        // 第一个页面打开时长度还没填
+        Care stale = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        int equipId = stale.member_equipment_id!.Value;
+        Care edited = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        edited.scale = "180";
+        await SaveEditByStaffAsync(f, edited);
+        int logsBefore = await DetailSyncLogCountAsync(f);
+
+        stale.height = "175";
+        await SaveByStaffAsync(f, stale, "安全检查");
+
+        MemberEquipment record = Assert.Single(await ValidRecordsAsync(f, CoachFixture.StudentB));
+        Assert.Equal((equipId, "180"), (record.id, record.scale));
+        Assert.Equal(logsBefore, await DetailSyncLogCountAsync(f));
+    }
+
+    [Fact]
+    public async Task 不是修改装备信息的保存_补空项的同时改了已填的值_整件不同步()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await SaveAndPlaceAsync(f, CoachFixture.StudentB, NewCare("双板", "Atomic", "", "S-1"));
+        Care posted = StripNavsForPost(await LoadOrderCareAsync(f, order.id));
+        int equipId = posted.member_equipment_id!.Value;
+
+        posted.scale = "146";
+        posted.brand = "Head";
+        await SaveByStaffAsync(f, posted, "安全检查");
+
+        MemberEquipment record = Assert.Single(await ValidRecordsAsync(f, CoachFixture.StudentB));
+        Assert.Equal((equipId, "Atomic", ""), (record.id, record.brand, record.scale ?? ""));
+        Assert.Equal(0, await DetailSyncLogCountAsync(f));
     }
 }

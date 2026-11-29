@@ -449,6 +449,19 @@ namespace SnowmeetApi.Services
         }
 
         /// <summary>
+        /// 订单上原来填了的装备信息（类型、品牌、长度、序列号），这次保存一项都没改、没清掉。
+        /// 没填 = 空、只有分隔竖线、「无」。
+        /// </summary>
+        public static bool KeepsFilledEquipmentInfo(Care before, Care after)
+        {
+            static bool Keeps(string? was, string? now) => was == null || was == "无" || was == now;
+            return Keeps(NormalizeEquipmentType(before.equipment), NormalizeEquipmentType(after.equipment))
+                && Keeps(NormalizeText(before.brand), NormalizeText(after.brand))
+                && Keeps(NormalizeText(before.scale), NormalizeText(after.scale))
+                && Keeps(NormalizeSerials(before.serials), NormalizeSerials(after.serials));
+        }
+
+        /// <summary>
         /// 养护订单详情页修改装备信息（仅类型、品牌、长度、序列号）时同步顾客装备列表：
         ///   · 只改备注/鞋长/雪包雪杖等订单信息时不动装备列表；
         ///   · 已关联有效档案，但订单上的类型+品牌+长度和它对不上、列表里另有一条三项都一样（例如开单时选错了板，后来改过来）：
