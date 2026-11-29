@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using SnowmeetApi.Data;
@@ -11,6 +12,12 @@ namespace SnowmeetApi.Controllers;
 [ApiController]
 public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
 {
+    public sealed class UpdateMemoRequest
+    {
+        public string? memo { get; set; }
+        public string? expectedMemo { get; set; }
+    }
+
     [HttpPost]
     public async Task<ActionResult<ApiResult<Models.Order?>>> Create([FromBody] RestaurantOrderRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
     {
@@ -25,5 +32,74 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
         {
             return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message });
         }
+    }
+
+    [HttpPost("{orderId}")]
+    public async Task<ActionResult<ApiResult<object?>>> UpdateMemo(int orderId, [FromBody] UpdateMemoRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<object?> { code = 1, message = "没有权限" });
+        try
+        {
+            if (request?.memo == null || request.expectedMemo == null) throw new InvalidOperationException("备注内容无效");
+            var memo = await new RestaurantOrderMemoService(db).UpdateAsync(orderId, request.memo, request.expectedMemo, staff.id);
+            return Ok(new ApiResult<object?> { code = 0, message = "", data = new { memo } });
+        }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<object?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpGet("{orderId}")]
+    public async Task<ActionResult<ApiResult<List<RestaurantOrderMemoService.MemoHistory>?>>> GetMemoHistory(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<List<RestaurantOrderMemoService.MemoHistory>?> { code = 1, message = "没有权限" });
+        try
+        {
+            var history = await new RestaurantOrderMemoService(db).GetHistoryAsync(orderId);
+            return Ok(new ApiResult<List<RestaurantOrderMemoService.MemoHistory>?> { code = 0, message = "", data = history });
+        }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<List<RestaurantOrderMemoService.MemoHistory>?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpPost("{orderId}")]
+    public async Task<ActionResult<ApiResult<Models.Order?>>> Append(int orderId, [FromBody] RestaurantAppendRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<Models.Order?> { code = 1, message = "没有权限" });
+        try
+        {
+            var order = await new RestaurantOrderAppendService(db).AppendAsync(orderId, request, staff.id);
+            return Ok(new ApiResult<Models.Order?> { code = 0, message = "", data = order });
+        }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpGet("{orderId}")]
+    public async Task<ActionResult<ApiResult<List<RestaurantOrder>?>>> GetLines(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<List<RestaurantOrder>?> { code = 1, message = "没有权限" });
+        try { return Ok(new ApiResult<List<RestaurantOrder>?> { code = 0, message = "", data = await new RestaurantOrderAppendService(db).GetLinesAsync(orderId) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<List<RestaurantOrder>?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpPost("{orderId}/{lineId}")]
+    public async Task<ActionResult<ApiResult<Models.Order?>>> UpdateLine(int orderId, int lineId, [FromBody] RestaurantAppendRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<Models.Order?> { code = 1, message = "没有权限" });
+        if (request?.expected == null) return Ok(new ApiResult<Models.Order?> { code = 1, message = "明细版本缺失，请刷新后重试" });
+        try { return Ok(new ApiResult<Models.Order?> { code = 0, data = await new RestaurantOrderAppendService(db).UpdateLineAsync(orderId, lineId, request, staff.id) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpPost("{orderId}/{lineId}")]
+    public async Task<ActionResult<ApiResult<Models.Order?>>> DeleteLine(int orderId, int lineId, [FromBody] RestaurantLineExpected expected, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<Models.Order?> { code = 1, message = "没有权限" });
+        if (expected == null) return Ok(new ApiResult<Models.Order?> { code = 1, message = "明细版本缺失，请刷新后重试" });
+        try { return Ok(new ApiResult<Models.Order?> { code = 0, data = await new RestaurantOrderAppendService(db).DeleteLineAsync(orderId, lineId, staff.id, expected) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message }); }
     }
 }

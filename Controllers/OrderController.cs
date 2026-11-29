@@ -64,7 +64,10 @@ namespace SnowmeetApi.Controllers
             }
             if (order.type == "餐饮")
             {
-                order.restaurantInfo = await _db.restaurantOrder.AsNoTracking().FirstOrDefaultAsync(r => r.order_id == order.id);
+                order.restaurantInfo = await _db.restaurantOrder.AsNoTracking().Where(r => r.order_id == order.id && !r.deleted)
+                    .OrderByDescending(r => r.is_original).ThenBy(r => r.id).FirstOrDefaultAsync();
+                if (order.order_source == RestaurantOrder.OrderSource && order.valid == 1)
+                    order.restaurantLines = await new RestaurantOrderAppendService(_db).GetLinesAsync(order.id);
                 order.fdOrders = await _db.order.Entry(order).Collection(o => o.fdOrders).Query()
                     .Where(r => r.valid == 1).AsNoTracking()
                     .Include(f => f.product).ThenInclude(p => p.category)
@@ -133,16 +136,28 @@ namespace SnowmeetApi.Controllers
             {
                 await _db.member.Entry(order.member).Collection(m => m.memberSocialAccounts).LoadAsync();
             }
-            order.payments = await _db.order.Entry(order).Collection(o => o.payments).Query().Where(p => p.valid == 1)
+            bool restaurantOrder = order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource;
+            order.payments = await _db.order.Entry(order).Collection(o => o.payments).Query().Where(p => p.valid == 1 ||
+                    (restaurantOrder && p.status == "支付成功" && (p.pay_method == "微信支付" || p.pay_method == "支付宝")))
                 .Include(p => p.member).ThenInclude(m => m.memberSocialAccounts)
                 .Include(p => p.staff)
                 .Include(p => p.refunds).ThenInclude(r => r.member)
                 .AsSplitQuery().AsNoTracking().ToListAsync();
+            RecalculateRestaurantOutstanding(order);
             if (order.type == "零售" || order.type == "养护")
             {
                 order.careCardSale = await CareCardSaleService.GetInfoAsync(_db, order);
             }
             return order;
+        }
+
+        private static void RecalculateRestaurantOutstanding(Models.Order order)
+        {
+            if (order.type != "餐饮" || order.order_source != RestaurantOrder.OrderSource || order.valid != 1 || order.closed != 0) return;
+            var confirmedRefund = (order.availableRefunds ?? new List<OrderPaymentRefund>()).Where(r => r.state == 1).Sum(r => r.amount);
+            var remaining = Math.Max(0, Math.Round(order.totalCharge - (order.paidAmount - confirmedRefund), 2, MidpointRounding.AwayFromZero));
+            order.paying_amount = remaining;
+            if (remaining > 0) order.dealed = 0;
         }
         [NonAction]
         public async Task<List<SnowmeetApi.Models.Order>> GetRetailOrders(int? orderId, DateTime? startDate = null, DateTime? endDate = null,
@@ -301,6 +316,7 @@ namespace SnowmeetApi.Controllers
                     break;
             }
 
+            foreach (var order in orderList) RecalculateRestaurantOutstanding(order);
             if (isTest != null)
             {
                 orderList = orderList.Where(o => o.is_test == ((bool)isTest ? 1 : 0)).ToList();
@@ -1201,6 +1217,13 @@ namespace SnowmeetApi.Controllers
             public double? totalChargeAmount { get; set; }
             public double? totalCardAmount { get; set; }
             public double? totalDiscountAmount { get; set; }
+            public decimal? restaurantTotalAmount { get; set; }
+            public decimal? restaurantDiscountAmount { get; set; }
+            public decimal? restaurantEntertainAmount { get; set; }
+            public decimal? restaurantEarnAmount { get; set; }
+            public decimal? restaurantPaidAmount { get; set; }
+            public decimal? restaurantRefundAmount { get; set; }
+            public decimal? restaurantBalanceAmount { get; set; }
 
             public static PagedOrderResult Create(List<SnowmeetApi.Models.Order> filtered, int pageIndex, int pageSize, bool includeEarnTotal)
             {
@@ -1290,9 +1313,57 @@ namespace SnowmeetApi.Controllers
                 filtered = OrderQueryRules.ExcludeUnpaidSelfServiceCardOrders(filtered);
             }
             PagedOrderResult result = PagedOrderResult.Create(filtered, pageIndex, pageSize, type == "养护");
+            if (type == "餐饮")
+            {
+                static decimal Money(double value) => Math.Round((decimal)value, 2, MidpointRounding.AwayFromZero);
+                decimal total = 0, discount = 0, entertain = 0, paid = 0, refunded = 0;
+                foreach (var order in filtered)
+                {
+                    decimal orderAmount = Money(order.total_amount);
+                    decimal orderDiscount = order.discounts.Where(d => d.valid == 1 && d.biz_type != RestaurantOrderAppendService.EntertainDiscountType)
+                        .Sum(d => Money(d.amount));
+                    total += orderAmount;
+                    discount += orderDiscount;
+                    paid += Money(order.paidAmount);
+                    refunded += Money(order.refundAmount);
+                    if (order.entertain == 1)
+                    {
+                        var waivers = order.discounts.Where(d => d.valid == 1 && d.biz_type == RestaurantOrderAppendService.EntertainDiscountType).ToList();
+                        entertain += waivers.Count > 0 ? waivers.Sum(d => Money(d.amount)) : Math.Max(0m, orderAmount - orderDiscount);
+                    }
+                    else
+                    {
+                        // 旧餐饮订单的招待记在菜品上，菜品减免从已加载的订单减免记录取。
+                        foreach (var fd in order.fdOrders.Where(f => f.valid == 1 && (f.order_type ?? "").Trim() == "招待"))
+                        {
+                            decimal itemDiscount = order.discounts.Where(d => d.valid == 1 && d.biz_type == "餐饮" && d.biz_id == fd.id)
+                                .Sum(d => Money(d.amount));
+                            entertain += Math.Max(0m, Money(fd.unit_price * fd.count) - itemDiscount);
+                        }
+                    }
+                }
+                result.restaurantTotalAmount = total;
+                result.restaurantDiscountAmount = discount;
+                result.restaurantEntertainAmount = entertain;
+                result.restaurantEarnAmount = paid - refunded;
+                result.restaurantPaidAmount = paid;
+                result.restaurantRefundAmount = refunded;
+                result.restaurantBalanceAmount = paid - refunded;
+            }
             List<SnowmeetApi.Models.Order> paged = result.items;
             // 标记本页订单是否用过次卡（punch_card_used 有有效记录）→ 列表「卡」标签
             List<int> pagedIds = paged.Select(o => o.id).ToList();
+            if (type == "餐饮" && pagedIds.Count > 0)
+            {
+                var lines = await _db.restaurantOrder.AsNoTracking().Where(r => pagedIds.Contains(r.order_id) && !r.deleted)
+                    .OrderByDescending(r => r.is_original).ThenBy(r => r.id).ToListAsync();
+                var linesByOrder = lines.ToLookup(r => r.order_id);
+                foreach (var order in paged)
+                {
+                    order.restaurantLines = linesByOrder[order.id].ToList();
+                    order.restaurantInfo = order.restaurantLines.FirstOrDefault();
+                }
+            }
             List<int> punchOrderIds = await _db.punchCardUsed
                 .Where(u => u.valid && pagedIds.Contains(u.order_id))
                 .AsNoTracking().Select(u => u.order_id).Distinct().ToListAsync();
@@ -1740,10 +1811,10 @@ namespace SnowmeetApi.Controllers
             return discounts;
         }
         [NonAction]
-        public async Task<bool> InvalidatePendingOrderPayments(Models.Order order, int? staffId, string scene)
+        public async Task<bool> InvalidatePendingOrderPayments(Models.Order order, int? staffId, string scene, int? onlyPaymentId = null)
         {
-            List<OrderPayment> pendings = await _db.orderPayment
-                .Where(p => p.order_id == order.id && p.valid == 1
+            List<OrderPayment> pendings = await _db.orderPayment.AsTracking()
+                .Where(p => p.order_id == order.id && p.valid == 1 && (onlyPaymentId == null || p.id == onlyPaymentId)
                     && p.status.Trim().Equals(OrderPayment.PaymentStatus.待支付.ToString()))
                 .ToListAsync();
             if (pendings.Count == 0)
@@ -1759,13 +1830,28 @@ namespace SnowmeetApi.Controllers
                 if (payment.pay_method != null)
                 {
                     string pm = payment.pay_method.Trim();
-                    if (pm.Equals("支付宝") && payment.ali_qr_code != null)
+                    bool restaurant = order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource;
+                    if (pm.Equals("支付宝") && restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))
+                    {
+                        // 小程序 trade.create 即使超时也可能已在渠道建单，必须先按商户单号确认关闭。
+                        try
+                        {
+                            var close = new Aop.Api.Request.AlipayTradeCloseRequest();
+                            close.SetBizModel(new Aop.Api.Domain.AlipayTradeCloseModel { OutTradeNo = payment.out_trade_no });
+                            var client = string.IsNullOrWhiteSpace(payment.ali_qr_code) ? _getAlipayMiniClientForOrder() : _aliHelper.client;
+                            var response = client.CertificateExecute(close);
+                            canceled = !response.IsError && response.Code == "10000";
+                        }
+                        catch { canceled = false; }
+                    }
+                    else if (pm.Equals("支付宝") && payment.ali_qr_code != null)
                     {
                         canceled = await _aliHelper.ClosePayment(payment);
                     }
-                    else if (pm.Equals("微信支付") && payment.prepay_id != null)
+                    else if (pm.Equals("微信支付") && (payment.prepay_id != null || (restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))))
                     {
-                        canceled = await _weHelper.ClosePayment(payment);
+                        try { canceled = await _weHelper.ClosePayment(payment); }
+                        catch { canceled = false; }
                     }
                 }
                 if (!canceled)
@@ -1882,9 +1968,22 @@ namespace SnowmeetApi.Controllers
             }
         }
 
+        private async Task<T> WithRestaurantPaymentLock<T>(int orderId, Func<Task<T>> action)
+        {
+            bool restaurant = await _db.order.AsNoTracking().AnyAsync(o => o.id == orderId && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource);
+            return restaurant ? await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, orderId, action) : await action();
+        }
+
+        private async Task<T> WithRestaurantPaymentIdLock<T>(int paymentId, Func<Task<T>> action)
+        {
+            int? orderId = await _db.orderPayment.AsNoTracking().Where(p => p.id == paymentId).Select(p => (int?)p.order_id).FirstOrDefaultAsync();
+            return orderId.HasValue ? await WithRestaurantPaymentLock(orderId.Value, action) : await action();
+        }
+
         private static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
         {
             if (order?.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource) return null;
+            if (order.availablePayments.Any(p => p.refunds.Any(r => r.state != 1))) return "退款结果尚未确认，请先核查";
             if (order.paying_amount == null || order.paying_amount <= 0) return "本单无需在线支付";
             if (amount != null && (!double.IsFinite(amount.Value) || Math.Abs(amount.Value - order.paying_amount.Value) > 0.000001))
                 return "付款金额与实收金额不一致";
@@ -1894,6 +1993,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ActionResult<OrderPayment?>>> GetWepayPayment(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithRestaurantPaymentLock(orderId, () => GetWepayPaymentCore(orderId, amount, sessionKey, sessionType));
+
+        private async Task<ActionResult<ActionResult<OrderPayment?>>> GetWepayPaymentCore(int orderId, double? amount,
+            string sessionKey, string sessionType)
         {
             Models.Order order = await GetOrder(orderId);
             var restaurantPaymentError = RestaurantOnlinePaymentError(order, amount);
@@ -1974,6 +2077,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<OrderPayment>>> GetAlipayPaymentQrCode(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithRestaurantPaymentLock(orderId, () => GetAlipayPaymentQrCodeCore(orderId, amount, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<OrderPayment>>> GetAlipayPaymentQrCodeCore(int orderId, double? amount,
+            string sessionKey, string sessionType)
         {
             Models.Order order = await GetOrder(orderId);
             var restaurantPaymentError = RestaurantOnlinePaymentError(order, amount);
@@ -2052,6 +2159,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{paymentId}")]
         public async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPayment(int paymentId,
             string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithRestaurantPaymentIdLock(paymentId, () => WechatPayByOrderPaymentCore(paymentId, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPaymentCore(int paymentId,
+            string sessionKey, string sessionType)
         {
             MemberController _memberHelper = new MemberController(_db, _config);
             var (member, payerOpenId) = await _memberHelper.GetWechatPayerBySessionKey(sessionKey, sessionType);
@@ -2080,6 +2191,10 @@ namespace SnowmeetApi.Controllers
                 });
             }
             Models.Order order = await GetOrder(payment.order_id);
+            if (order?.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource && payment.status?.Trim() != OrderPayment.PaymentStatus.待支付.ToString())
+                return Ok(new ApiResult<OrderPayment?> { code = 1, message = "支付单已完成或已取消" });
+            var restaurantError = RestaurantOnlinePaymentError(order, payment.amount);
+            if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
             ///////正式上线时去掉注释
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "微信支付", member.id, true);
             if (careCardError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careCardError, data = null });
@@ -2215,6 +2330,9 @@ namespace SnowmeetApi.Controllers
         // 返回 paymentId，店员小程序拿它编进支付宝小程序唤起 URL 做成二维码给顾客扫
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<OrderPayment?>>> GetAlipayMiniPayment(int orderId, double? amount, string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithRestaurantPaymentLock(orderId, () => GetAlipayMiniPaymentCore(orderId, amount, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<OrderPayment?>>> GetAlipayMiniPaymentCore(int orderId, double? amount, string sessionKey, string sessionType)
         {
             Models.Order order = await GetOrder(orderId);
             var restaurantPaymentError = RestaurantOnlinePaymentError(order, amount);
@@ -2278,6 +2396,9 @@ namespace SnowmeetApi.Controllers
 
         [HttpGet("{paymentId}")]
         public async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPayment(int paymentId, string sessionKey)
+            => await WithRestaurantPaymentIdLock(paymentId, () => AlipayPayByOrderPaymentCore(paymentId, sessionKey));
+
+        private async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPaymentCore(int paymentId, string sessionKey)
         {
             // 2026-06-03: 用户原则 alipay 路径推迟建会员到支付成功 notify。
             // 2026-06-06: 用户要求后续下单只提交支付宝 open_id，不再依赖 payer_id。
@@ -2315,6 +2436,8 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<OrderPayment?>() { code = 1, message = "订单已支付或已取消", data = null });
             }
             Models.Order order = await GetOrder(payment.order_id);
+            var restaurantError = RestaurantOnlinePaymentError(order, payment.amount);
+            if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
 
             // 计算新 out_trade_no：用订单下所有 payment 的最大序号+1（与 wechat 版同算法）
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "支付宝", sessionMemberId, true);
@@ -2497,6 +2620,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrder(int orderId,
             string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithRestaurantPaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrderCore(int orderId,
+            string? payMethod, bool payLater, string sessionKey, string sessionType)
         {
             StaffController _staffHelper = new StaffController(_db);
             Staff staff = await _staffHelper.GetStaffBySessionKey(sessionKey, sessionType);
@@ -2512,6 +2639,9 @@ namespace SnowmeetApi.Controllers
             Models.Order order = await GetOrder(orderId);
             if (order != null)
             {
+                if (order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource
+                    && order.availablePayments.Any(p => p.refunds.Any(r => r.state != 1)))
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = "退款结果尚未确认，请先核查" });
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, order.paying_amount, payLater ? "挂账" : payMethod);
                 if (cardError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = cardError, data = null });
             }
@@ -2616,7 +2746,12 @@ namespace SnowmeetApi.Controllers
                 await UpdateOrder(order, null, staff.id, "手动确认支付");
             }
 
-            await DealSuccessPaidOrder(order.id, payment.id);
+            if (order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource)
+            {
+                // 外层已持餐饮订单锁，不能再次进入同一个非重入锁。
+                await DealSuccessPaidOrderCore(order, payment.id);
+            }
+            else await DealSuccessPaidOrder(order.id, payment.id);
             return Ok(new ApiResult<Models.Order>()
             {
                 code = 0,
@@ -2688,6 +2823,11 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task DealSuccessPaidOrder(int orderId, int? paymentId = null)
         {
+            await WithRestaurantPaymentLock(orderId, async () => { await DealSuccessPaidOrderUnlocked(orderId, paymentId); return true; });
+        }
+
+        private async Task DealSuccessPaidOrderUnlocked(int orderId, int? paymentId)
+        {
             if (await new CareCardSaleService(_db, _config, _http).CompletePaidAsync(orderId, paymentId)) return;
             Models.Order order = await _db.order.Where(o => o.id == orderId)
                 .AsNoTracking().FirstOrDefaultAsync();
@@ -2711,6 +2851,17 @@ namespace SnowmeetApi.Controllers
             order.dealed = 1;
             order.pay_flow_status = Models.Order.PayFlowStatus.已支付.ToString();
             order.paying_amount = null;
+            if (order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource)
+            {
+                var current = await GetOrder(order.id);
+                var outstanding = Math.Max(0, Math.Round(current.totalCharge - current.surplusAmount, 2, MidpointRounding.AwayFromZero));
+                if (outstanding > 0)
+                {
+                    order.dealed = 0;
+                    order.paying_amount = outstanding;
+                    order.pay_flow_status = Models.Order.PayFlowStatus.待支付.ToString();
+                }
+            }
             // PaymentIdentity 决策时机：用户在 payment_entry 选完后仅暂存到 OrderPayment（member_id/is_proxy_pay），
             // Order.member_id 与 wechat_unverified 在此处支付真正成功后才同步，避免中途放弃导致归属错乱。
             if (paymentId != null)
@@ -2873,11 +3024,15 @@ namespace SnowmeetApi.Controllers
 
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order>>> CancelPaying(int orderId, string sessionKey,
-        string sessionType = "wechat_mini_openid")
+        string sessionType = "wechat_mini_openid", int? paymentId = null)
+            => await WithRestaurantPaymentLock(orderId, () => CancelPayingCore(orderId, sessionKey, sessionType, paymentId));
+
+        private async Task<ActionResult<ApiResult<Models.Order>>> CancelPayingCore(int orderId, string sessionKey,
+        string sessionType, int? paymentId)
         {
             StaffController _staffHelper = new StaffController(_db);
             Staff staff = await _staffHelper.GetStaffBySessionKey(sessionKey, sessionType);
-            if (staff == null && staff.title_level < 100)
+            if (staff == null || staff.title_level < 100)
             {
                 return Ok(new ApiResult<object?>()
                 {
@@ -2887,6 +3042,8 @@ namespace SnowmeetApi.Controllers
                 });
             }
             Models.Order order = await GetOrder(orderId);
+            if (paymentId != null && !await _db.orderPayment.AsNoTracking().AnyAsync(p => p.id == paymentId && p.order_id == orderId && p.valid == 1 && p.status == "待支付"))
+                return Ok(new ApiResult<Models.Order> { code = 0, message = "", data = order });
             bool needOrderUpdate = false;
             bool isFirstSetPayMethod = true;
             if (order.current_pay_method != null)
@@ -2900,7 +3057,7 @@ namespace SnowmeetApi.Controllers
                 order.pay_flow_status = null;
                 needOrderUpdate = true;
             }
-            bool canceled = await InvalidatePendingOrderPayments(order, staff.id, "重新选择支付方式");
+            bool canceled = await InvalidatePendingOrderPayments(order, staff.id, "重新选择支付方式", paymentId);
             await _db.SaveChangesAsync();
             if (canceled)
             {
@@ -3456,6 +3613,32 @@ namespace SnowmeetApi.Controllers
                 return Ok(checkedResult);
             }
             Models.Order order = await GetOrder(orderId);
+            if (order?.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource)
+            {
+                var restaurantResult = await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, orderId, async () =>
+                {
+                    Models.Order latest = await GetOrder(orderId);
+                    if (latest == null || latest.valid != 1 || latest.type != "餐饮" || latest.order_source != RestaurantOrder.OrderSource)
+                        return new ApiResult<Models.Order?> { code = 1, message = "订单不存在或已失效" };
+                    if (latest.availablePayments.Any(p => p.refunds.Any(r => r.state != 1)))
+                        return new ApiResult<Models.Order?> { code = 1, message = "退款结果尚未确认，请先核查" };
+                    if (refunds == null || refunds.Count == 0 || refunds.Any(r => r == null || !double.IsFinite(r.amount)
+                        || r.amount <= 0 || r.amount > 10000000 || Math.Abs(r.amount * 100 - Math.Round(r.amount * 100)) > 0.000001
+                        || string.IsNullOrWhiteSpace(r.reason) || r.reason.Trim().Length > 100)
+                        || refunds.Select(r => r.payment_id).Distinct().Count() != refunds.Count)
+                        return new ApiResult<Models.Order?> { code = 1, message = "退款金额或备注无效，请检查后重试" };
+                    foreach (var refund in refunds)
+                    {
+                        var payment = latest.availablePayments.FirstOrDefault(p => p.id == refund.payment_id);
+                        if (payment == null || Math.Round(refund.amount, 2) > Math.Round(payment.unRefundedAmount, 2))
+                            return new ApiResult<Models.Order?> { code = 1, message = "可退款金额已变化，请刷新后重试" };
+                        if (!new[] { "微信支付", "支付宝", "现金", "POS机刷卡", "京东收银" }.Contains(payment.pay_method?.Trim()))
+                            return new ApiResult<Models.Order?> { code = 1, message = "该支付方式暂不支持退款" };
+                    }
+                    return await RefundCore(latest, staff, refunds);
+                });
+                return Ok(restaurantResult);
+            }
             ApiResult<Models.Order?> result = await RefundCore(order, staff, refunds);
             return Ok(result);
         }

@@ -31,6 +31,8 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
         var name = (request.customerName ?? "").Trim();
         var cell = (request.customerCell ?? "").Trim();
         var gender = (request.gender ?? "").Trim();
+        var memo = (request.memo ?? "").Trim();
+        if (memo.Length > 200) throw new InvalidOperationException("备注不能超过200字");
         if (name.Length > 20 || cell.Length > 20 || (gender != "" && gender != "男" && gender != "女"))
             throw new InvalidOperationException("顾客信息不正确");
 
@@ -45,11 +47,13 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
         {
             var saved = await db.order.AsNoTracking().SingleAsync(x => x.id == existing.order_id);
             saved.discounts = await db.discount.AsNoTracking().Where(d => d.order_id == saved.id && d.valid == 1).ToListAsync();
-            if (saved.staff_id != staffId || saved.type != "餐饮" || saved.valid != 1 || existing.table_no != table
-                || (decimal)saved.total_amount != request.amount || saved.is_test != (request.isTest || staffId == 28 || staffId == 31 || staffId == 34 ? 1 : 0)
-                || existing.discount_amount != request.discount || (decimal)saved.discountAmount != request.discount
+            if (!existing.is_original || saved.staff_id != staffId || saved.type != "餐饮" || saved.valid != 1 || existing.table_no != table
+                || (existing.amount ?? (decimal)saved.total_amount) != request.amount || saved.is_test != (request.isTest || staffId == 28 || staffId == 31 || staffId == 34 ? 1 : 0)
+                || existing.discount_amount != request.discount
+                || (existing.entertain ?? (saved.entertain == 1)) != request.entertain
                 || (requestedCheckout != null && existing.checkout_time != requestedCheckout)
                 || (saved.contact_name ?? "") != name || (saved.contact_num ?? "") != cell || (saved.contact_gender ?? "") != gender
+                || (existing.memo ?? saved.memo ?? "") != memo
                 || (request.memberId != null && saved.member_id != request.memberId))
                 throw new InvalidOperationException("下单内容已变化，请重新开单");
             saved.restaurantInfo = existing;
@@ -66,7 +70,9 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
             shop = "多呆一会儿吧", type = "餐饮", code = prefix + sequence.ToString("D5"),
             order_source = RestaurantOrder.OrderSource, source_order_no = requestId,
             member_id = request.memberId, staff_id = staffId, contact_name = name, contact_num = cell,
-            contact_gender = gender, total_amount = (double)request.amount, paying_amount = (double)(request.amount - request.discount),
+            memo = memo,
+            contact_gender = gender, total_amount = (double)request.amount, paying_amount = request.entertain ? 0 : (double)(request.amount - request.discount),
+            entertain = request.entertain ? 1 : 0, dealed = request.entertain ? 1 : 0,
             create_date = now, biz_date = now, valid = 1, recepting = 0,
             is_test = request.isTest || staffId == 28 || staffId == 31 || staffId == 34 ? 1 : 0
         };
@@ -74,7 +80,9 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
         db.order.Add(order);
         await db.SaveChangesAsync();
         var checkoutTime = requestedCheckout ?? new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0);
-        var info = new RestaurantOrder { order_id = order.id, table_no = table, discount_amount = request.discount, checkout_time = checkoutTime, request_id = requestId, create_date = now };
+        var info = new RestaurantOrder { order_id = order.id, is_original = true, table_no = table, amount = request.amount,
+            discount_amount = request.discount, entertain = request.entertain, memo = memo, staff_id = staffId,
+            checkout_time = checkoutTime, request_id = requestId, create_date = now };
         db.restaurantOrder.Add(info);
         await db.SaveChangesAsync();
         if (request.discount > 0)
@@ -84,7 +92,7 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
                 amount = (double)request.discount, staff_id = staffId, valid = 1, memo = "餐饮开单减免", create_date = now };
             db.discount.Add(discount);
         }
-        db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "OrderState", order.id, "餐饮开单", null, staffId, null, "待支付", "桌号 " + table));
+        db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "OrderState", order.id, "餐饮开单", null, staffId, null, request.entertain ? "已下单" : "待支付", "桌号 " + table));
         if (linked) db.coreDataModLog.Add(ReceptOrderMemberService.ChangeLog(order.id, order.member_id!.Value, staffId, request.receptCheckinId!.Value));
         await db.SaveChangesAsync();
         await tx.CommitAsync();

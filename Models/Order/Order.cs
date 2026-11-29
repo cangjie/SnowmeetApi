@@ -156,6 +156,8 @@ namespace SnowmeetApi.Models
         public List<FdOrder> fdOrders { get; set; } = new List<FdOrder>();
         [NotMapped]
         public RestaurantOrder? restaurantInfo { get; set; }
+        [NotMapped]
+        public List<RestaurantOrder> restaurantLines { get; set; } = new();
         public List<OrderPayment>? payments { get; set; } = new List<OrderPayment>();
         public List<OrderPaymentRefund>? refunds { get; set; } = new List<OrderPaymentRefund>();
         //public List<PaymentShare>? shares { get; set; } = new List<PaymentShare>();
@@ -203,10 +205,27 @@ namespace SnowmeetApi.Models
             }
         }
         [NotMapped]
+        public double restaurantManualDiscountAmount => type == "餐饮" && order_source == RestaurantOrder.OrderSource
+            ? Math.Round((discounts ?? new List<Discount>()).Where(d => d.valid == 1 && d.biz_type != SnowmeetApi.Services.RestaurantOrderAppendService.EntertainDiscountType).Sum(d => d.amount), 2)
+            : discountAmount;
+        [NotMapped]
+        public double restaurantEntertainAmount
+        {
+            get
+            {
+                if (type != "餐饮" || order_source != RestaurantOrder.OrderSource || entertain != 1) return 0;
+                var waivers = (discounts ?? new List<Discount>()).Where(d => d.valid == 1 && d.biz_type == SnowmeetApi.Services.RestaurantOrderAppendService.EntertainDiscountType).ToList();
+                return waivers.Count > 0 ? Math.Round(waivers.Sum(d => d.amount), 2) : Math.Max(0, Math.Round(total_amount - restaurantManualDiscountAmount, 2));
+            }
+        }
+        [NotMapped]
         public double totalCharge
         {
             get
             {
+                if (order_source == RestaurantOrder.OrderSource && type == "餐饮" && entertain == 1
+                    && !(discounts?.Any(d => d.valid == 1 && d.biz_type == SnowmeetApi.Services.RestaurantOrderAppendService.EntertainDiscountType) ?? false))
+                    return 0;
                 var total = total_amount - discountAmount;
                 // 餐饮减免按分计价，避免浮点误差把实收相等的订单误判为部分支付。
                 return order_source == RestaurantOrder.OrderSource
@@ -627,6 +646,9 @@ namespace SnowmeetApi.Models
             {
                 if (entertain == 1)
                 {
+                    if (type == "餐饮" && order_source == RestaurantOrder.OrderSource
+                        && (discounts?.Any(d => d.valid == 1 && d.biz_type == SnowmeetApi.Services.RestaurantOrderAppendService.EntertainDiscountType) ?? false))
+                        return totalCharge == 0;
                     return true;
                 }
                 bool allEntrtain = true;
@@ -806,6 +828,8 @@ namespace SnowmeetApi.Models
                         }
                     }
                 }
+                if (type == "餐饮" && order_source == RestaurantOrder.OrderSource && paying_amount > 0 && paidAmount > 0)
+                    status = OrderStatus.部分支付.ToString();
                 return status;
             }
         }

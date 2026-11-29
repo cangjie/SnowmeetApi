@@ -19,9 +19,11 @@ namespace SnowmeetApi.Data
         }
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.Entity<RestaurantOrder>().HasIndex(x => x.order_id).IsUnique();
+            modelBuilder.Entity<RestaurantOrder>().HasIndex(x => new { x.order_id, x.id });
+            modelBuilder.Entity<RestaurantOrder>().HasIndex(x => new { x.order_id, x.is_original }).IsUnique().HasFilter("[is_original] = 1");
             modelBuilder.Entity<RestaurantOrder>().HasIndex(x => x.request_id).IsUnique();
             modelBuilder.Entity<RestaurantOrder>().Property(x => x.discount_amount).HasPrecision(18, 2);
+            modelBuilder.Entity<RestaurantOrder>().Property(x => x.amount).HasPrecision(18, 2);
             FnbSchemaConfiguration.Configure(modelBuilder, Database.IsSqlServer());
             CoachSchemaConfiguration.Configure(modelBuilder);
             TrialReservationSchemaConfiguration.Configure(modelBuilder);
