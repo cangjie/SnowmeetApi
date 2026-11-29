@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Helpers
@@ -32,9 +33,39 @@ namespace SnowmeetApi.Helpers
             return diffs;
         }
 
+        /// <summary>
+        /// 订单里这件装备该和装备列表里的哪一条对（用户 2026-11-29）：
+        /// 关联的那条在类型、品牌、长度上和订单对不上，而列表里另有一条这三项都和订单一样，就认那一条
+        /// （有多条时序列号对得上的优先，其次取最新建的）；否则仍认关联的那条。
+        /// records 只能传本单会员名下的有效档案。
+        /// </summary>
+        public static MemberEquipment Counterpart(Care care, MemberEquipment linked, IEnumerable<MemberEquipment> records)
+        {
+            if (!Compare(care, linked).Any(d => d.field != "serials"))
+            {
+                return linked;
+            }
+            return records
+                .Where(r => r.id != linked.id && IsSameItem(care, r))
+                .OrderBy(r => Compare(care, r).Count)
+                .ThenByDescending(r => r.id)
+                .FirstOrDefault() ?? linked;
+        }
+
+        // 类型、品牌、长度三项都一样；订单没填类型或品牌时认不出是哪一件
+        private static bool IsSameItem(Care care, MemberEquipment record)
+        {
+            return Text(care.equipment) != null && Text(care.brand) != null
+                && Same(Text(care.equipment), Text(record.equipment))
+                && Same(Text(care.brand), Text(record.brand))
+                && Same(Text(care.scale), Text(record.scale));
+        }
+
+        private static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
         private static void Add(List<CareEquipmentDiff> diffs, string field, string? orderValue, string? listValue)
         {
-            if (orderValue == null || string.Equals(orderValue, listValue, StringComparison.OrdinalIgnoreCase))
+            if (orderValue == null || Same(orderValue, listValue))
             {
                 return;
             }

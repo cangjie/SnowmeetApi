@@ -11,8 +11,10 @@ namespace SnowmeetApi.Services
 {
     /// <summary>
     /// 员工查看养护订单时，给和顾客装备列表对不上的装备填上差异（只读，比较口径见 Helpers/CareEquipmentDiffRules）。
-    /// 「匹配到」只认装备号：装备带着 member_equipment_id，且这条档案还有效、属于订单会员。
-    /// 匹配不到就什么都不填，不按品牌、长度另找一件来比（用户 2026-11-28）。
+    /// 装备要带着 member_equipment_id，且这条档案还有效、属于订单会员，否则什么都不填，
+    /// 不按品牌、长度另找一件来比（用户 2026-11-28）。
+    /// 关联的那条类型、品牌、长度对不上，而列表里另有一条三项都一样时，改和那一条比（用户 2026-11-29），
+    /// 见 CareEquipmentDiffRules.Counterpart。
     /// </summary>
     public static class CareEquipmentDiffService
     {
@@ -30,15 +32,16 @@ namespace SnowmeetApi.Services
                     return;
                 }
                 int memberId = order.member_id.Value;
-                List<int> ids = linked.Select(c => c.member_equipment_id!.Value).Distinct().ToList();
-                Dictionary<int, MemberEquipment> records = await db.memberEquipment.AsNoTracking()
-                    .Where(e => ids.Contains(e.id) && e.valid == 1 && e.member_id == memberId)
-                    .ToDictionaryAsync(e => e.id);
+                List<MemberEquipment> records = await db.memberEquipment.AsNoTracking()
+                    .Where(e => e.member_id == memberId && e.valid == 1)
+                    .ToListAsync();
                 foreach (Care care in linked)
                 {
-                    if (records.TryGetValue(care.member_equipment_id!.Value, out MemberEquipment? record))
+                    MemberEquipment? record = records.FirstOrDefault(e => e.id == care.member_equipment_id);
+                    if (record != null)
                     {
-                        List<CareEquipmentDiff> diffs = CareEquipmentDiffRules.Compare(care, record);
+                        MemberEquipment counterpart = CareEquipmentDiffRules.Counterpart(care, record, records);
+                        List<CareEquipmentDiff> diffs = CareEquipmentDiffRules.Compare(care, counterpart);
                         care.equipmentDiffs = diffs.Count > 0 ? diffs : null;
                     }
                 }

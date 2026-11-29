@@ -35,8 +35,11 @@ namespace SnowmeetApi.Controllers
             // 「标签上印的修刃角度」只由 SetEdgeDegree / MarkEdgeLabelPrinted 改：页面上较早读到的装备整份回传时，
             // 不能把「角度改过、标签还没重打」的状态冲掉（也不留下一条假的修改日志）。
             care.label_edge_degree = oriCare?.label_edge_degree;
-            // 旧版详情页整份回传不含 member_equipment_id 时保留原关联
-            care.member_equipment_id ??= oriCare?.member_equipment_id;
+            // 旧版详情页整份回传不含 member_equipment_id（或传回 <= 0）时保留原关联
+            if ((care.member_equipment_id == null || care.member_equipment_id <= 0) && oriCare?.member_equipment_id > 0)
+            {
+                care.member_equipment_id = oriCare.member_equipment_id;
+            }
             List<CoreDataModLog> logs = Util.GetUpdateDifferenceLog<Care>(oriCare, care, memberId, staffId, scene);
             foreach (CoreDataModLog log in logs)
             {
@@ -64,6 +67,10 @@ namespace SnowmeetApi.Controllers
                 care.update_date = DateTime.Now;
                 _db.care.Entry(care).State = EntityState.Modified;
                 await _db.SaveChangesAsync();
+            }
+            if (oriCare != null)
+            {
+                await new MemberEquipmentService(_db, _config).SyncCareDetailEditAsync(oriCare, care, staffId);
             }
             care.tasks = await _db.careTask.Where(c => c.care_id == care.id && c.valid == 1).OrderBy(t => t.id)
                 .Include(t => t.staff).AsNoTracking().ToListAsync();

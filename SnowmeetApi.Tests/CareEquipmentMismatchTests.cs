@@ -231,6 +231,8 @@ public class CareEquipmentMismatchTests
         await ChangeListScaleAsync(f, ski.member_equipment_id!.Value, "180");
         var db = f.NewContext();
         (await db.care.AsTracking().SingleAsync(c => c.id == board.id)).member_equipment_id = ski.member_equipment_id;
+        // 单板自己那条档案要从列表里去掉：还在的话会认那一条（见下面「列表里另有一条一样的」）
+        (await db.memberEquipment.AsTracking().SingleAsync(e => e.id == board.member_equipment_id)).valid = 0;
         await db.SaveChangesAsync();
 
         var cares = await ReadCaresAsync(f, orderId);
@@ -251,6 +253,116 @@ public class CareEquipmentMismatchTests
 
         Assert.Equal(2, cares.Count);
         Assert.All(cares, c => Assert.Null(c.equipmentDiffs));
+    }
+
+    // ---------- 关联的那条对不上，列表里另有一条一样的（用户 2026-11-29） ----------
+
+    private static async Task<int> AddRecordAsync(CoachFixture f, int memberId, string equipment, string brand, string scale,
+        string? serials = null, int valid = 1)
+    {
+        var db = f.NewContext();
+        var record = new MemberEquipment
+        {
+            member_id = memberId, equipment = equipment, brand = brand, scale = scale, serials = serials, valid = valid
+        };
+        db.memberEquipment.Add(record);
+        await db.SaveChangesAsync();
+        return record.id;
+    }
+
+    /// <summary>双板那件开单时关联「APO 178」，订单上后来改成了 Atomic 165，关联没换（线上订单 WF_YH_261128_00034 的情形）。</summary>
+    private static async Task<(int orderId, int careId)> PlaceMislinkedSkiAsync(CoachFixture f, string serials = "")
+    {
+        var (orderId, ski, _) = await PlaceTwoCaresAsync(f);
+        await EditCareAsync(f, ski.id, c => { c.brand = "Atomic"; c.scale = "165"; c.serials = serials; });
+        return (orderId, ski.id);
+    }
+
+    private static async Task<string[]> DiffTextOfAsync(CoachFixture f, int orderId, int careId)
+        => DiffText((await ReadCaresAsync(f, orderId)).Single(c => c.id == careId));
+
+    [Fact]
+    public async Task 订单详情_列表里另有一条类型品牌长度都一样的_认那一条不标()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, careId) = await PlaceMislinkedSkiAsync(f);
+        // 对照：列表里还没有一样的那条时是标的
+        Assert.Equal(new[] { "brand:Atomic>APO", "scale:165>178", }, (await DiffTextOfAsync(f, orderId, careId)));
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "atomic", " 165 ");
+        int? linkBefore = (await StoredCaresAsync(f, orderId)).Single(c => c.id == careId).member_equipment_id;
+
+        Assert.Empty(await DiffTextOfAsync(f, orderId, careId));
+        // 查看订单只读：关联不在这里改
+        Assert.Equal(linkBefore, (await StoredCaresAsync(f, orderId)).Single(c => c.id == careId).member_equipment_id);
+    }
+
+    [Fact]
+    public async Task 订单详情_认另一条以后只剩序列号差异_按那一条的值提示()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, careId) = await PlaceMislinkedSkiAsync(f, "A-1");
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "Atomic", "165", "X-9");
+
+        Assert.Equal(new[] { "serials:A-1>X-9" }, await DiffTextOfAsync(f, orderId, careId));
+    }
+
+    [Fact]
+    public async Task 订单详情_一样的有两条时认序列号对得上的那条()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, careId) = await PlaceMislinkedSkiAsync(f, "A-1");
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "Atomic", "165", "A-1");
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "Atomic", "165", "X-9");
+
+        Assert.Empty(await DiffTextOfAsync(f, orderId, careId));
+    }
+
+    [Fact]
+    public async Task 订单详情_关联的那条三项对得上_只有序列号不同时仍和它比()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, ski, _) = await PlaceTwoCaresAsync(f);
+        // 客人有两块一样的板：另一块的序列号正好是订单上改后的号
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "APO", "178", "X-9");
+        await EditCareAsync(f, ski.id, c => c.serials = "X-9");
+
+        Assert.Equal(new[] { "serials:X-9>S-1" }, await DiffTextOfAsync(f, orderId, ski.id));
+    }
+
+    [Theory]
+    [InlineData("长度不一样")]
+    [InlineData("类型不一样")]
+    [InlineData("已从列表删除")]
+    [InlineData("在别的会员名下")]
+    public async Task 订单详情_另一条不是三项都一样或不可用时_仍按关联的那条标(string scenario)
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, careId) = await PlaceMislinkedSkiAsync(f);
+        await AddRecordAsync(f,
+            scenario == "在别的会员名下" ? CoachFixture.StudentB : CoachFixture.StudentA,
+            scenario == "类型不一样" ? "单板" : "双板",
+            "Atomic",
+            scenario == "长度不一样" ? "170" : "165",
+            valid: scenario == "已从列表删除" ? 0 : 1);
+
+        Assert.Equal(new[] { "brand:Atomic>APO", "scale:165>178" }, await DiffTextOfAsync(f, orderId, careId));
+    }
+
+    [Theory]
+    [InlineData("关联的那条已删除")]
+    [InlineData("没有装备号")]
+    public async Task 订单详情_没有可用的关联时_列表里有一样的也不另外比对(string scenario)
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, careId) = await PlaceMislinkedSkiAsync(f, "A-1");
+        await AddRecordAsync(f, CoachFixture.StudentA, "双板", "Atomic", "165", "X-9");
+        var db = f.NewContext();
+        var care = await db.care.AsTracking().SingleAsync(c => c.id == careId);
+        if (scenario == "没有装备号") care.member_equipment_id = null;
+        else (await db.memberEquipment.AsTracking().SingleAsync(e => e.id == care.member_equipment_id)).valid = 0;
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await DiffTextOfAsync(f, orderId, careId));
     }
 
     // 和 MVC 绑定 [FromBody] 之后做的验证一样（同 RentalPostBackValidationTests）

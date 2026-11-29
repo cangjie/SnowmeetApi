@@ -415,23 +415,8 @@ namespace SnowmeetApi.Services
 
                     if (existing != null)
                     {
-                        DateTime now = DateTime.Now;
-                        List<CoreDataModLog> logs = BuildUpdateLogs(
-                            existing, equipType, normBrand, normScale, normSerials, existing.image_id,
-                            includeImage: false, staffId: staffId,
-                            scene: scenePrefix + "修改装备", memo: memoOrNull, now: now);
-
-                        if (logs.Count > 0)
-                        {
-                            existing.equipment = equipType;
-                            existing.brand = normBrand;
-                            existing.scale = normScale;
-                            existing.serials = normSerials;
-                            existing.update_date = now;
-                            _db.memberEquipment.Entry(existing).State = EntityState.Modified;
-                            await _db.coreDataModLog.AddRangeAsync(logs);
-                            await _db.SaveChangesAsync();
-                        }
+                        await ApplyEquipmentUpdateAsync(existing, equipType, normBrand, normScale, normSerials,
+                            staffId, scenePrefix + "修改装备", memoOrNull);
                         continue;
                     }
                     // 原选装备已被删除或不属于当前会员（如中途换了会员残留）：降级按新装备入库
@@ -456,39 +441,215 @@ namespace SnowmeetApi.Services
                 }
 
                 // 新建装备（首次开单时的照片作为装备照片）
-                DateTime createdNow = DateTime.Now;
-                MemberEquipment created = new MemberEquipment
-                {
-                    member_id = memberId,
-                    equipment = equipType,
-                    brand = normBrand,
-                    scale = normScale,
-                    serials = normSerials,
-                    image_id = firstPhotoId,
-                    source_care_id = care.id > 0 ? care.id : null,
-                    valid = 1,
-                    create_date = createdNow,
-                    update_date = null
-                };
-                await _db.memberEquipment.AddAsync(created);
-                await _db.SaveChangesAsync();
-
-                CoreDataModLog createLog = CoreDataModLog.CreateManualLog(
-                    MemberEquipmentHistoryRules.TABLE_NAME,
-                    "create",
-                    created.id,
-                    scenePrefix + "新增装备",
-                    memberId,
-                    staffId,
-                    null,
-                    SummaryText(created),
-                    memoOrNull);
-                createLog.create_date = createdNow;
-                await _db.coreDataModLog.AddAsync(createLog);
-                await _db.SaveChangesAsync();
-
-                await UpdateCareEquipmentLinkAsync(care, created.id);
+                await CreateAndLinkEquipmentAsync(
+                    memberId, care, equipType, normBrand, normScale, normSerials,
+                    ResolveFirstPhotoId(care, firstPhotoByCareId),
+                    staffId, scenePrefix + "新增装备", memoOrNull);
             }
+        }
+
+        /// <summary>
+        /// 养护订单详情页修改装备信息（仅类型、品牌、长度、序列号）时同步顾客装备列表：
+        ///   · 只改备注/鞋长/雪包雪杖等订单信息时不动装备列表；
+        ///   · 已关联有效档案，但订单上的类型+品牌+长度和它对不上、列表里另有一条三项都一样（例如开单时选错了板，后来改过来）：
+        ///     把关联换到那一条，原档案不动；这次填了序列号才记到那一条上（用户 2026-11-29，认哪一条和查看时的标注同一口径）；
+        ///   · 其余已关联有效档案的情况：仅把本次修改的装备字段同步过去（同时顺手补填档案里原本为空的字段），避免旧单未改字段覆盖新档案；
+        ///   · 尚未关联、或原关联档案已在列表删除：按开单规则自动匹配同类型+品牌+长度的有效档案或新建档案并关联。
+        /// </summary>
+        public async Task SyncCareDetailEditAsync(Care? oriCare, Care? care, int? staffId)
+        {
+            if (oriCare == null || care == null || care.is_cancel)
+            {
+                return;
+            }
+
+            string? oriEquip = NormalizeEquipmentType(oriCare.equipment);
+            string? newEquip = NormalizeEquipmentType(care.equipment);
+            string? oriBrand = NormalizeText(oriCare.brand);
+            string? newBrand = NormalizeText(care.brand);
+            string? oriScale = NormalizeText(oriCare.scale);
+            string? newScale = NormalizeText(care.scale);
+            string? oriSerials = NormalizeSerials(oriCare.serials);
+            string? newSerials = NormalizeSerials(care.serials);
+
+            bool equipChanged = !string.Equals(oriEquip, newEquip, StringComparison.Ordinal);
+            bool brandChanged = !string.Equals(oriBrand, newBrand, StringComparison.Ordinal);
+            bool scaleChanged = !string.Equals(oriScale, newScale, StringComparison.Ordinal);
+            bool serialsChanged = !string.Equals(oriSerials, newSerials, StringComparison.Ordinal);
+
+            if (!equipChanged && !brandChanged && !scaleChanged && !serialsChanged)
+            {
+                return;
+            }
+            if (newEquip == null)
+            {
+                return;
+            }
+
+            int? orderId = care.order_id ?? oriCare.order_id;
+            if (orderId == null || orderId <= 0)
+            {
+                return;
+            }
+
+            Models.Order? order = await _db.order.AsNoTracking()
+                .FirstOrDefaultAsync(o => o.id == orderId.Value && o.valid == 1);
+            if (order == null || order.type != "养护" || order.member_id == null)
+            {
+                return;
+            }
+
+            int memberId = order.member_id.Value;
+            string orderMemo = !string.IsNullOrWhiteSpace(order.code)
+                ? ("关联养护单 " + order.code.Trim())
+                : ("关联养护单 #" + order.id);
+
+            int? refId = care.member_equipment_id;
+            if (refId != null && refId > 0)
+            {
+                MemberEquipment? existing = await _db.memberEquipment.AsTracking()
+                    .FirstOrDefaultAsync(e => e.id == refId.Value && e.member_id == memberId && e.valid == 1);
+                if (existing != null)
+                {
+                    List<MemberEquipment> records = await _db.memberEquipment.AsTracking()
+                        .Where(e => e.member_id == memberId && e.valid == 1)
+                        .ToListAsync();
+                    MemberEquipment counterpart = CareEquipmentDiffRules.Counterpart(care, existing, records);
+                    if (counterpart.id != existing.id)
+                    {
+                        await UpdateCareEquipmentLinkAsync(care, counterpart.id);
+                        await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("care", "member_equipment_id", care.id,
+                            "养护订单详情修改装备", memberId, staffId, existing.id.ToString(), counterpart.id.ToString(), orderMemo));
+                        await _db.SaveChangesAsync();
+                        // 只带过去这次填的序列号：原来那件的序列号不拿来填它，订单上清空了也不清掉它自己的
+                        if (serialsChanged && newSerials != null)
+                        {
+                            await ApplyEquipmentUpdateAsync(counterpart,
+                                NormalizeEquipmentType(counterpart.equipment) ?? newEquip,
+                                NormalizeText(counterpart.brand), NormalizeText(counterpart.scale), newSerials,
+                                staffId, "养护订单详情修改装备", orderMemo);
+                        }
+                        return;
+                    }
+                    string targetEquip = equipChanged ? newEquip : (NormalizeEquipmentType(existing.equipment) ?? newEquip);
+                    string? targetBrand = brandChanged ? newBrand : (NormalizeText(existing.brand) ?? newBrand);
+                    string? targetScale = scaleChanged ? newScale : (NormalizeText(existing.scale) ?? newScale);
+                    string? targetSerials = serialsChanged ? newSerials : (NormalizeSerials(existing.serials) ?? newSerials);
+                    await ApplyEquipmentUpdateAsync(existing, targetEquip, targetBrand, targetScale, targetSerials,
+                        staffId, "养护订单详情修改装备", orderMemo);
+                    return;
+                }
+            }
+
+            // 未关联或原关联档案已删除：按开单规则匹配同类型+品牌+长度有效档案或新建并关联
+            if (newBrand != null)
+            {
+                List<MemberEquipment> candidates = await _db.memberEquipment.AsTracking()
+                    .Where(e => e.member_id == memberId && e.valid == 1 && e.equipment == newEquip)
+                    .OrderByDescending(e => e.id)
+                    .ToListAsync();
+                string scaleKey = newScale ?? "";
+                MemberEquipment? matched = candidates.FirstOrDefault(e =>
+                    string.Equals(NormalizeText(e.brand), newBrand, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(NormalizeText(e.scale) ?? "", scaleKey, StringComparison.OrdinalIgnoreCase));
+                if (matched != null)
+                {
+                    await UpdateCareEquipmentLinkAsync(care, matched.id);
+                    string? targetSerials = serialsChanged ? newSerials : (NormalizeSerials(matched.serials) ?? newSerials);
+                    await ApplyEquipmentUpdateAsync(
+                        matched,
+                        newEquip,
+                        NormalizeText(matched.brand) ?? newBrand,
+                        NormalizeText(matched.scale) ?? newScale,
+                        targetSerials,
+                        staffId,
+                        "养护订单详情修改装备",
+                        orderMemo);
+                    return;
+                }
+            }
+
+            Dictionary<int, int?> firstPhotoByCareId = care.id > 0
+                ? await LoadFirstEquipmentPhotoIdsAsync(new List<int> { care.id })
+                : new Dictionary<int, int?>();
+            await CreateAndLinkEquipmentAsync(
+                memberId, care, newEquip, newBrand, newScale, newSerials,
+                ResolveFirstPhotoId(care, firstPhotoByCareId),
+                staffId, "养护订单详情新增装备", orderMemo);
+        }
+
+        private async Task ApplyEquipmentUpdateAsync(
+            MemberEquipment target,
+            string equipType,
+            string? normBrand,
+            string? normScale,
+            string? normSerials,
+            int? staffId,
+            string scene,
+            string? memo)
+        {
+            DateTime now = DateTime.Now;
+            List<CoreDataModLog> logs = BuildUpdateLogs(
+                target, equipType, normBrand, normScale, normSerials, target.image_id,
+                includeImage: false, staffId: staffId, scene: scene, memo: memo, now: now);
+            if (logs.Count == 0)
+            {
+                return;
+            }
+            target.equipment = equipType;
+            target.brand = normBrand;
+            target.scale = normScale;
+            target.serials = normSerials;
+            target.update_date = now;
+            _db.memberEquipment.Entry(target).State = EntityState.Modified;
+            await _db.coreDataModLog.AddRangeAsync(logs);
+            await _db.SaveChangesAsync();
+        }
+
+        private async Task CreateAndLinkEquipmentAsync(
+            int memberId,
+            Care care,
+            string equipType,
+            string? normBrand,
+            string? normScale,
+            string? normSerials,
+            int? firstPhotoId,
+            int? staffId,
+            string scene,
+            string? memo)
+        {
+            DateTime createdNow = DateTime.Now;
+            MemberEquipment created = new MemberEquipment
+            {
+                member_id = memberId,
+                equipment = equipType,
+                brand = normBrand,
+                scale = normScale,
+                serials = normSerials,
+                image_id = firstPhotoId,
+                source_care_id = care.id > 0 ? care.id : null,
+                valid = 1,
+                create_date = createdNow,
+                update_date = null
+            };
+            await _db.memberEquipment.AddAsync(created);
+            await _db.SaveChangesAsync();
+
+            CoreDataModLog createLog = CoreDataModLog.CreateManualLog(
+                MemberEquipmentHistoryRules.TABLE_NAME,
+                "create",
+                created.id,
+                scene,
+                memberId,
+                staffId,
+                null,
+                SummaryText(created),
+                memo);
+            createLog.create_date = createdNow;
+            await _db.coreDataModLog.AddAsync(createLog);
+            await _db.SaveChangesAsync();
+
+            await UpdateCareEquipmentLinkAsync(care, created.id);
         }
 
         private async Task UpdateCareEquipmentLinkAsync(Care care, int equipmentId)
