@@ -1198,6 +1198,9 @@ namespace SnowmeetApi.Controllers
             public List<SnowmeetApi.Models.Order> items { get; set; } = new();
             public int total { get; set; } = 0;
             public double? totalEarnAmount { get; set; }
+            public double? totalChargeAmount { get; set; }
+            public double? totalCardAmount { get; set; }
+            public double? totalDiscountAmount { get; set; }
 
             public static PagedOrderResult Create(List<SnowmeetApi.Models.Order> filtered, int pageIndex, int pageSize, bool includeEarnTotal)
             {
@@ -1300,15 +1303,23 @@ namespace SnowmeetApi.Controllers
             // 养护订单列表「新」标识：该顾客第一次下有效养护订单的那一单
             if (type == "养护")
             {
+                HashSet<int> pagedIdSet = pagedIds.ToHashSet();
+                List<SnowmeetApi.Models.Order> amountOrders = filtered
+                    .Where(o => pagedIdSet.Contains(o.id)
+                        || ((!isEntertain.GetValueOrDefault() || o.dealed == 1) && !CareAmountRules.ShouldSkipOrderAmounts(o)))
+                    .ToList();
                 await MarkNewCareCustomersAsync(paged);
                 // 每件装备的「金额」「减免」（招待 / 质保的装备也要显示：按所做项目算标准价，减免到 0 元）
-                await FillCareDisplayAmountsAsync(paged);
+                // 除了本页展示用，也给全部筛选结果里的有效单填充，用来汇总全结果集的「应收」「减免」
+                await FillCareDisplayAmountsAsync(amountOrders);
                 // 用次卡的装备：用的是哪张卡、还剩几次
                 await FillCareCardInfoAsync(paged);
                 // 用了券 / 学员卡的装备：券名、学员卡名（和次卡一起显示在装备块里）
                 await FillCareTicketAndCoachCardNamesAsync(paged);
-                // 养护购卡单里卖出的卡款（列表汇总行「卡类零售」）
-                await FillCareCardAmountsAsync(paged);
+                // 养护购卡单里卖出的卡款（本页卡片展示 + 全结果集汇总行「卡类零售」）
+                await FillCareCardAmountsAsync(amountOrders);
+                (result.totalChargeAmount, result.totalCardAmount, result.totalDiscountAmount, result.totalEarnAmount) =
+                    CareAmountRules.SummarizeOrders(filtered, effectiveOnly: isEntertain == true);
             }
             SnowmeetApi.Models.Order.RendOrderList(paged);
             return Ok(new ApiResult<PagedOrderResult>()
@@ -1433,14 +1444,16 @@ namespace SnowmeetApi.Controllers
             }
         }
 
-        // 给本页养护订单的每件装备填展示用的金额 / 减免（Care.displayCharge / displayDiscount，规则见 CareAmountRules）。
+        // 给养护订单的每件装备填展示用的金额 / 减免（Care.displayCharge / displayDiscount，规则见 CareAmountRules）。
         // 招待 / 质保的装备库里是 0 / 0，这里把「去掉招待 / 质保标记」的副本交给开单时同一个定价（CareController.CalcCharge）算标准价，
         // 所以特价、一口价（如万龙只刮蜡）、加急、非雪季等规则只有一份。不改库。
+        // 同一请求内按「门店 + 商品 + 是否单刮蜡 +（单刮蜡时的会员）」缓存标准价，大跨度查询多页汇总也不反复查库。
         // 价目读不出来只是这件装备没有展示金额（客户端退回显示库里的值），不能把整个列表弄坏。
-        private async Task FillCareDisplayAmountsAsync(List<SnowmeetApi.Models.Order> pageOrders)
+        private async Task FillCareDisplayAmountsAsync(List<SnowmeetApi.Models.Order> orders)
         {
             CareController careHelper = new CareController(_db, _config, _http);
-            foreach (SnowmeetApi.Models.Order order in pageOrders)
+            var freePriceCache = new Dictionary<(string shop, string product, bool scrapeOnly, int memberKey), (bool ok, double standardCharge)>();
+            foreach (SnowmeetApi.Models.Order order in orders)
             {
                 if (order.cares == null)
                 {
@@ -1448,24 +1461,44 @@ namespace SnowmeetApi.Controllers
                 }
                 foreach (Care care in order.cares)
                 {
+                    if (!CareAmountRules.IsFreeCare(care))
+                    {
+                        (care.displayCharge, care.displayDiscount) = CareAmountRules.FromStored(care);
+                        continue;
+                    }
+                    Care priced = care.ShallowCopy();
+                    priced.warranty = false;
+                    priced.entertain = false;
+                    priced.use_card = false;
+                    priced.coach_card_id = null;
+                    priced.ticket_code = null;
+                    string shopKey = CarePricingRules.ResolveCareShop(order.shop);
+                    bool scrapeOnly = CarePricingRules.AppliesScrapeOnlyPrice(order.shop, priced);
+                    string productKey = CarePricingRules.ResolveProductName(priced) ?? "";
+                    int memberKey = scrapeOnly ? (order.member_id ?? 0) : 0;
+                    var cacheKey = (shopKey, productKey, scrapeOnly, memberKey);
+                    if (freePriceCache.TryGetValue(cacheKey, out var cached))
+                    {
+                        if (!cached.ok)
+                        {
+                            care.displayCharge = null;
+                            care.displayDiscount = null;
+                        }
+                        else
+                        {
+                            (care.displayCharge, care.displayDiscount) = CareAmountRules.ForFreeCare(care, cached.standardCharge);
+                        }
+                        continue;
+                    }
                     try
                     {
-                        if (!CareAmountRules.IsFreeCare(care))
-                        {
-                            (care.displayCharge, care.displayDiscount) = CareAmountRules.FromStored(care);
-                            continue;
-                        }
-                        Care priced = care.ShallowCopy();
-                        priced.warranty = false;
-                        priced.entertain = false;
-                        priced.use_card = false;
-                        priced.coach_card_id = null;
-                        priced.ticket_code = null;
                         var (standardCharge, _) = await careHelper.CalcCharge(order.shop, priced, null, null, order.member_id);
+                        freePriceCache[cacheKey] = (true, standardCharge);
                         (care.displayCharge, care.displayDiscount) = CareAmountRules.ForFreeCare(care, standardCharge);
                     }
                     catch (Exception ex)
                     {
+                        freePriceCache[cacheKey] = (false, 0);
                         care.displayCharge = null;
                         care.displayDiscount = null;
                         Console.WriteLine("养护订单列表装备金额计算失败 care=" + care.id + "：" + ex.Message);
