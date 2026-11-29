@@ -1516,6 +1516,60 @@ namespace SnowmeetApi.Controllers
             return Ok(new ApiResult<List<CareEdgeHistoryItem>?> { code = 0, message = "", data = CareEdgeHistoryRules.Build(care.edge_degree, logs) });
         }
 
+        /// <summary>
+        /// 养护装备单项备注（care.memo）的修改历史（新的在前，来自审计日志 core_data_mod_log）。
+        /// </summary>
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<List<CareMemoHistoryItem>?>>> GetCareMemoHistory(int careId, string sessionKey,
+            string sessionType = "wechat_mini_openid")
+        {
+            ActionResult<ApiResult<List<CareMemoHistoryItem>?>> Fail(string message)
+                => Ok(new ApiResult<List<CareMemoHistoryItem>?> { code = 1, message = message, data = null });
+            Staff? staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null)
+            {
+                return Fail("没有权限");
+            }
+            bool exists = await _db.care.AsNoTracking().AnyAsync(c => c.id == careId);
+            if (!exists)
+            {
+                return Fail("未找到养护装备");
+            }
+            List<CoreDataModLog> logs = await _db.coreDataModLog.AsNoTracking().Include(l => l.staff)
+                .Where(l => l.key_value == careId
+                    && (l.table_name == "Care" || l.table_name == "care")
+                    && l.field_name == "memo")
+                .ToListAsync();
+            return Ok(new ApiResult<List<CareMemoHistoryItem>?> { code = 0, message = "", data = CareMemoHistoryRules.Build("care", logs) });
+        }
+
+        /// <summary>
+        /// 养护订单备注（order.memo）的修改历史（新的在前，来自审计日志 core_data_mod_log）。
+        /// </summary>
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<List<CareMemoHistoryItem>?>>> GetOrderMemoHistory(int orderId, string sessionKey,
+            string sessionType = "wechat_mini_openid")
+        {
+            ActionResult<ApiResult<List<CareMemoHistoryItem>?>> Fail(string message)
+                => Ok(new ApiResult<List<CareMemoHistoryItem>?> { code = 1, message = message, data = null });
+            Staff? staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null)
+            {
+                return Fail("没有权限");
+            }
+            bool exists = await _db.order.AsNoTracking().AnyAsync(o => o.id == orderId && o.valid == 1);
+            if (!exists)
+            {
+                return Fail("未找到订单");
+            }
+            List<CoreDataModLog> logs = await _db.coreDataModLog.AsNoTracking().Include(l => l.staff)
+                .Where(l => l.key_value == orderId
+                    && (l.table_name == "Order" || l.table_name == "order")
+                    && l.field_name == "memo")
+                .ToListAsync();
+            return Ok(new ApiResult<List<CareMemoHistoryItem>?> { code = 0, message = "", data = CareMemoHistoryRules.Build("order", logs) });
+        }
+
         [HttpGet("{taskId}")]
         public async Task<ActionResult<ApiResult<Care?>>> SetTaskStatus(int taskId, string status,
             string scene, string sessionKey, string sessionType = "wechat_mini_openid",
