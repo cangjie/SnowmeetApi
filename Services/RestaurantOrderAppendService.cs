@@ -45,9 +45,10 @@ public sealed class RestaurantOrderAppendService(ApplicationDBContext db)
         var memo = (request.memo ?? "").Trim();
         if (table.Length == 0 || table.Length > 30) throw new InvalidOperationException("请输入正确桌号");
         if (memo.Length > 200) throw new InvalidOperationException("备注不能超过200字");
-        if (request.amount <= 0 || request.amount > 10000000m || decimal.Round(request.amount, 2) != request.amount)
+        var requestAmount = request.amount ?? throw new InvalidOperationException("请输入正确金额");
+        if (requestAmount < 0 || requestAmount > 10000000m || decimal.Round(requestAmount, 2) != requestAmount)
             throw new InvalidOperationException("请输入正确金额");
-        if (request.discount < 0 || request.discount > request.amount || decimal.Round(request.discount, 2) != request.discount)
+        if (request.discount < 0 || request.discount > requestAmount || decimal.Round(request.discount, 2) != request.discount)
             throw new InvalidOperationException("请输入正确的减免金额");
         DateTime? checkout = null;
         if (request.checkoutTime != null)
@@ -99,8 +100,8 @@ public sealed class RestaurantOrderAppendService(ApplicationDBContext db)
                 checkout_time = checkout ?? new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0),
                 memo = memo, request_id = requestId, staff_id = staffId, create_date = now });
             if (request.discount > 0) AddDiscount(request.discount, "餐饮", "餐饮追加减免", now);
-            if (request.entertain) AddDiscount(request.amount - request.discount, EntertainDiscountType, "餐饮追加招待", now);
-            order.total_amount = (double)((decimal)order.total_amount + request.amount);
+            if (request.entertain) AddDiscount(requestAmount - request.discount, EntertainDiscountType, "餐饮追加招待", now);
+            order.total_amount = (double)((decimal)order.total_amount + requestAmount);
             if (request.entertain) order.entertain = 1;
             await db.SaveChangesAsync();
             var newDiscount = await db.discount.AsNoTracking().Where(x => x.order_id == orderId && x.valid == 1).SumAsync(x => (double?)x.amount) ?? 0;
@@ -132,9 +133,10 @@ public sealed class RestaurantOrderAppendService(ApplicationDBContext db)
         {
             if (request == null || string.IsNullOrWhiteSpace(request.tableNo) || request.tableNo.Trim().Length > 30)
                 throw new InvalidOperationException("请输入正确桌号");
-            if (request.amount <= 0 || request.amount > 10000000m || decimal.Round(request.amount, 2) != request.amount)
+            var requestAmount = request.amount ?? throw new InvalidOperationException("请输入正确金额");
+            if (requestAmount < 0 || requestAmount > 10000000m || decimal.Round(requestAmount, 2) != requestAmount)
                 throw new InvalidOperationException("请输入正确金额");
-            if (request.discount < 0 || request.discount > request.amount || decimal.Round(request.discount, 2) != request.discount)
+            if (request.discount < 0 || request.discount > requestAmount || decimal.Round(request.discount, 2) != request.discount)
                 throw new InvalidOperationException("请输入正确的减免金额");
             if ((request.memo ?? "").Trim().Length > 200) throw new InvalidOperationException("备注不能超过200字");
             if (!DateTime.TryParseExact(request.checkoutTime, "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))

@@ -127,6 +127,28 @@ public class RestaurantRefundSafetyTests
     }
 
     [Fact]
+    public async Task RestaurantRefundHonorsSelectedAmountsForEachPayment()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var (orderId, firstPaymentId) = await PaidOrder(fixture);
+        var db = fixture.NewContext();
+        var second = new OrderPayment { order_id = orderId, amount = 50, pay_method = "现金", status = "支付成功", valid = 1, out_trade_no = "restaurant-multi-refund-test" };
+        db.orderPayment.Add(second);
+        await db.SaveChangesAsync();
+        var controller = new OrderController(fixture.NewContext(), fixture.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
+        var response = await controller.Refund(orderId, new() {
+            new() { payment_id = firstPaymentId, amount = 7, reason = "多笔退款" },
+            new() { payment_id = second.id, amount = 15, reason = "多笔退款" }
+        }, "session-1");
+        var result = Assert.IsType<ApiResult<Order?>>(Assert.IsType<OkObjectResult>(response.Result).Value);
+        Assert.Equal(0, result.code);
+        var rows = await fixture.NewContext().orderPaymentRefund.AsNoTracking().Where(r => r.order_id == orderId).ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.Contains(rows, r => r.payment_id == firstPaymentId && r.amount == 7 && r.reason == "多笔退款");
+        Assert.Contains(rows, r => r.payment_id == second.id && r.amount == 15 && r.reason == "多笔退款");
+    }
+
+    [Fact]
     public async Task PendingRefundOccupiesRefundableAmount()
     {
         await using var fixture = await CoachFixture.Create();

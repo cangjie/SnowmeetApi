@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel.DataAnnotations;
+using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace SnowmeetApi.Models;
@@ -30,7 +31,7 @@ public class RestaurantAppendRequest
 {
     public string requestId { get; set; } = "";
     public string tableNo { get; set; } = "";
-    public decimal amount { get; set; }
+    public decimal? amount { get; set; }
     public decimal discount { get; set; }
     public bool entertain { get; set; }
     public string? checkoutTime { get; set; }
@@ -51,8 +52,9 @@ public class RestaurantLineExpected
 public class RestaurantOrderRequest
 {
     public string requestId { get; set; } = "";
+    public List<RestaurantAppendRequest>? additionalLines { get; set; }
     public string tableNo { get; set; } = "";
-    public decimal amount { get; set; }
+    public decimal? amount { get; set; }
     public decimal discount { get; set; } = 0;
     public string? checkoutTime { get; set; }
     public string? memo { get; set; }

@@ -13,6 +13,72 @@ public class RestaurantOrderTests
     private static RestaurantOrderRequest Request(string token) => new() { requestId = token, tableNo = "卡1", amount = 38.50m, memberId = CoachFixture.StudentA, isTest = true };
 
     [Fact]
+    public async Task ZeroRestaurantAmountIsAcceptedButMissingAmountRejected()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var zero = Request(Guid.NewGuid().ToString()); zero.amount = 0;
+        var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(zero, 9);
+        Assert.Equal(0, order.total_amount);
+        var missing = new RestaurantOrderRequest { requestId = Guid.NewGuid().ToString(), tableNo = "厅1", entertain = true };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new RestaurantOrderService(fixture.NewContext()).CreateAsync(missing, 9));
+        var service = new RestaurantOrderAppendService(fixture.NewContext());
+        await service.AppendAsync(order.id, new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "厅2", amount = 0 }, 9);
+        var lines = await service.GetLinesAsync(order.id);
+        Assert.Equal(2, lines.Count);
+        await service.UpdateLineAsync(order.id, lines[1].id, new RestaurantAppendRequest { tableNo = "厅3", amount = 0, checkoutTime = "2026-11-30 13:00" }, 9);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.AppendAsync(order.id, new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "厅4" }, 9));
+    }
+
+    [Fact]
+    public async Task FirstTableEntertainedOtherTableStillRequiresPayment()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var request = Request(Guid.NewGuid().ToString());
+        request.entertain = true;
+        request.additionalLines = new() { new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "厅2", amount = 20 } };
+        var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
+        Assert.Equal(20, order.paying_amount);
+        Assert.Equal(0, order.dealed);
+        Assert.Equal(2, order.restaurantLines.Count);
+        var db = fixture.NewContext();
+        var log = await db.coreDataModLog.SingleAsync(x => x.key_value == order.id && x.table_name == "Order" && x.field_name == "OrderState");
+        Assert.Equal("待支付", log.current_value);
+    }
+
+    [Fact]
+    public async Task CreateMultipleRestaurantTablesAtomicallyAndRetry()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var request = Request(Guid.NewGuid().ToString());
+        request.amount = 100; request.discount = 10;
+        request.additionalLines = new() { new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "卡2", amount = 50, discount = 5, entertain = true, checkoutTime = "2026-11-30 18:20", memo = "招待" } };
+        var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
+        var same = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
+        Assert.Equal(order.id, same.id);
+        var lines = await new RestaurantOrderAppendService(fixture.NewContext()).GetLinesAsync(order.id);
+        Assert.Equal(2, lines.Count);
+        Assert.Equal("卡2", lines[1].table_no);
+        var loaded = await new OrderController(fixture.NewContext(), fixture.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).GetOrder(order.id);
+        Assert.Equal(150, loaded.total_amount);
+        Assert.Equal(90, loaded.totalCharge);
+        Assert.Equal(90, loaded.paying_amount);
+        request.additionalLines[0].amount = 51;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9));
+        request.additionalLines.Clear();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9));
+    }
+
+    [Fact]
+    public async Task InvalidAdditionalRestaurantTableDoesNotCreateAnyOrder()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var request = Request(Guid.NewGuid().ToString());
+        request.additionalLines = new() { new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "卡2" } };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9));
+        Assert.False(await fixture.NewContext().restaurantOrder.AnyAsync(r => r.request_id == request.requestId));
+    }
+
+    [Fact]
     public async Task RestaurantLineEditRecalculatesPayableAndKeepsActualPayments()
     {
         await using var fixture = await CoachFixture.Create();
@@ -755,7 +821,7 @@ public class RestaurantOrderTests
     public async Task FullyDiscountedOrderUsesFreeConfirmation()
     {
         await using var fixture = await CoachFixture.Create();
-        var request = Request(Guid.NewGuid().ToString()); request.discount = request.amount;
+        var request = Request(Guid.NewGuid().ToString()); request.discount = request.amount!.Value;
         var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
         var controller = new OrderController(fixture.NewContext(), fixture.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
         var payment = await controller.GetWepayPayment(order.id, null, "session-1");
@@ -821,7 +887,6 @@ public class RestaurantOrderTests
 
     [Theory]
     [InlineData("", 20)]
-    [InlineData("卡1", 0)]
     [InlineData("卡1", -1)]
     public async Task InvalidDataCannotCreateOrder(string table, decimal amount)
     {
