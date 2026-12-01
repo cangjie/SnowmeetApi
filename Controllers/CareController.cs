@@ -43,6 +43,15 @@ namespace SnowmeetApi.Controllers
             {
                 care.member_equipment_id = oriCare.member_equipment_id;
             }
+            // 品牌改没改按品牌算（写修改日志之前就归一）：同一个品牌换种写法保持原来显示的名字，换了且认得出的用该品牌现在的名字，
+            // 下面的修改日志、装备列表同步按字符串比才是对的。品牌编号保存时按名字定，不用页面带来的
+            if (oriCare != null)
+            {
+                BrandCatalog brandCatalog = await BrandCatalog.LoadAsync(_db);
+                care.brand = brandCatalog.Canonical(care.equipment, oriCare.equipment, oriCare.brand, care.brand);
+                care.brand_id = oriCare.brand_id;
+            }
+            _db.BrandStaffId = staffId;
             List<CoreDataModLog> logs = Util.GetUpdateDifferenceLog<Care>(oriCare, care, memberId, staffId, scene);
             foreach (CoreDataModLog log in logs)
             {
@@ -125,36 +134,63 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
-            await UpdateBrand(type, brandName + "/" + chineseName, staff.id);
-            return await GetBrands(type.Trim());
+            // 线上旧版小程序拿返回的列表按「英文名和刚输入的完全一样」认新品牌，所以英文名按输入原样传。
+            // 输入不合规时和以前一样返回 code 0 和原列表。
+            Brand used = await BrandWriter.FindOrCreateAsync(_db, type, brandName, ChinesePart(chineseName), staff.id);
+            return Ok(new ApiResult<List<Brand>>()
+            {
+                code = 0,
+                message = "",
+                data = await PickableBrandsAsync(type, used?.id)
+            });
         }
-        [NonAction]
-        public async Task<Brand> UpdateBrand(string type, string dispayedName, int? staffId)
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<BrandAddResult>>> AddBrandByStaff(string type, string brandName,
+            string chineseName, string sessionKey, string sessionType = "wechat_mini_openid")
         {
-            if (dispayedName.IndexOf("/") <= 0 || dispayedName.StartsWith("/") || dispayedName.EndsWith("/")
-                || dispayedName.IndexOf("未知") >= 0)
+            ActionResult<ApiResult<BrandAddResult>> Fail(string message)
+                => Ok(new ApiResult<BrandAddResult>() { code = 1, message = message, data = null });
+
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100)
             {
-                return null;
+                return Fail("没有权限");
             }
-            string[] dispayedNameArr = dispayedName.Split('/');
-            string name = dispayedNameArr[0];
-            string chineseName = dispayedNameArr[1];
-            List<Brand> brands = await _db.brand.Where(b => b.brand_type.Trim().Equals(type.Trim()) && b.brand_name.Trim().Equals(name.Trim()))
-                .AsNoTracking().ToListAsync();
-            if (brands.Count > 0)
+            if (!BrandMatchRules.IsSkiType(type))
             {
-                return brands[0];
+                return Fail("请先选择装备类型");
             }
-            Brand brand = new Brand()
+            string name = (brandName ?? "").Trim(' ');
+            if (name.Length == 0 || name.Contains('/') || BrandMatchRules.IsPlaceholder(name))
             {
-                brand_type = type,
-                brand_name = name,
-                chinese_name = chineseName.Trim(),
-                staff_id = staffId
-            };
-            await _db.brand.AddAsync(brand);
-            await _db.SaveChangesAsync();
-            return brand;
+                return Fail("请填写正确的英文名称");
+            }
+            Brand used = await BrandWriter.FindOrCreateAsync(_db, type, brandName, ChinesePart(chineseName), staff.id);
+            if (used == null)
+            {
+                return Fail("品牌名太长或保存失败，没有新增");
+            }
+            return Ok(new ApiResult<BrandAddResult>()
+            {
+                code = 0,
+                message = "",
+                data = new BrandAddResult()
+                {
+                    used = used,
+                    // 认到的品牌现在不叫这个名字，说明输入的是它的旧名字
+                    aliasName = string.Equals(used.brand_name.Trim(' '), name, StringComparison.OrdinalIgnoreCase) ? null : name,
+                    brands = await PickableBrandsAsync(type, used.id)
+                }
+            });
+        }
+        // 手动输入的中文名只取第一个「/」前的部分
+        private static string ChinesePart(string chineseName) => (chineseName ?? "").Split('/')[0].Trim();
+        // 选品牌的列表：该类型不隐藏的品牌，加上这次手动输入用上的那个（它可能是隐藏的）
+        private async Task<List<Brand>> PickableBrandsAsync(string type, int? usedId = null)
+        {
+            string brandType = (type ?? "").Trim();
+            return await _db.brand.Where(b => b.brand_type.Trim().Equals(brandType) && (!b.hidden || b.id == usedId))
+                .OrderBy(b => b.brand_name).AsNoTracking().ToListAsync();
         }
         [NonAction]
         public async Task<Series> UpdateSeries(Brand brand, string seriesName, int? staffId)
@@ -185,13 +221,11 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Brand>>>> GetBrands(string type)
         {
-            List<Brand> brands = await _db.brand.Where(b => b.brand_type.Trim().Equals(type.Trim()))
-                .OrderBy(b => b.brand_name).AsNoTracking().ToListAsync();
             return Ok(new ApiResult<List<Brand>>()
             {
                 code = 0,
                 message = "",
-                data = brands
+                data = await PickableBrandsAsync(type)
             });
         }
         [HttpGet]
@@ -262,10 +296,14 @@ namespace SnowmeetApi.Controllers
             if (pendingSale != null && pendingSale.dealed != 1)
                 return Ok(new ApiResult<Care?> { code = 1, message = "购卡尚未结算完成，请先完成购卡再修改装备", data = null });
             care = await UpdateCare(care, null, staff.id, scene);
-            Brand brand = await UpdateBrand(care.equipment, care.brand, staff.id);
-            if (brand != null && care.series != null)
+            // 新品牌在保存时已经按名字建好（见 Data/BrandIdStamping），这里只补录它名下的型号系列
+            if (care.brand_id != null && care.series != null)
             {
-                await UpdateSeries(brand, care.series, staff.id);
+                Brand brand = (await BrandCatalog.LoadAsync(_db)).Find(care.brand_id);
+                if (brand != null)
+                {
+                    await UpdateSeries(brand, care.series, staff.id);
+                }
             }
             return Ok(new ApiResult<Care>()
             {
@@ -1969,7 +2007,7 @@ namespace SnowmeetApi.Controllers
             List<Care> cares = await _db.care
                 .Where(c => c.valid == 1 && c.equipment != null && c.equipment.Trim() == equipment
                     && c.order.member_id == memberId
-                    && c.brand != null && c.brand.Trim() != "")
+                    && (c.brand_id != null || c.brand != null && c.brand.Trim() != ""))
                 .OrderByDescending(c => c.create_date)
                 .Include(c => c.careImages).ThenInclude(i => i.image)
                 .AsNoTracking().ToListAsync();
@@ -2085,12 +2123,17 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<PagedCareItemResult>() { code = 1, message = "不是管理员", data = null });
             }
 
+            // 库里有编号的记录不再存品牌文字：先把搜索词换成品牌编号。
+            // 查询里用 EF.Constant 把编号直接写进语句：当一个参数传的话，读任务的拆分子查询要多读近一倍数据
+            List<int> brandIds = brand == null ? new() : (await BrandCatalog.LoadAsync(_db)).SearchIds(brand);
             List<Care> candidates = await _db.care
                 .Where(c => c.valid == 1 && c.task_flow_code != null
                     && c.order.valid == 1 && c.order.type == "养护"
                     && (allShops || shopList.Contains(c.order.shop.Trim()))
                     && (equipment == null || c.equipment.Trim().Equals(equipment.Trim()))
-                    && (brand == null || (c.brand != null && c.brand.Contains(brand)))
+                    && (brand == null
+                        || (c.brand_id != null && EF.Constant(brandIds).Contains(c.brand_id.Value))
+                        || (c.brand_id == null && c.brand != null && c.brand.Contains(brand)))
                     && (cell == null ||
                         (c.order.contact_num != null && c.order.contact_num.Contains(cell)) ||
                         (c.order.member != null && c.order.member.memberSocialAccounts.Any(msa =>
@@ -2154,12 +2197,17 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<PagedCareProgressItemResult>() { code = 1, message = "不是管理员", data = null });
             }
 
+            // 库里有编号的记录不再存品牌文字：先把搜索词换成品牌编号。
+            // 查询里用 EF.Constant 把编号直接写进语句：当一个参数传的话，读任务的拆分子查询要多读近一倍数据
+            List<int> brandIds = brand == null ? new() : (await BrandCatalog.LoadAsync(_db)).SearchIds(brand);
             List<Care> candidates = await _db.care
                 .Where(c => c.valid == 1 && c.task_flow_code != null && c.is_cancel != true
                     && c.order.valid == 1 && c.order.type == "养护"
                     && (allShops || shopList.Contains(c.order.shop.Trim()))
                     && (equipment == null || c.equipment != null && c.equipment.Trim().Equals(equipment.Trim()))
-                    && (brand == null || (c.brand != null && c.brand.Contains(brand)))
+                    && (brand == null
+                        || (c.brand_id != null && EF.Constant(brandIds).Contains(c.brand_id.Value))
+                        || (c.brand_id == null && c.brand != null && c.brand.Contains(brand)))
                     && (startDate == null || c.create_date.Date >= ((DateTime)startDate).Date)
                     && (endDate == null || c.create_date.Date <= ((DateTime)endDate).Date)
                     && (cell == null ||
@@ -2316,6 +2364,7 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            _db.BrandStaffId = staff.id;
             // 草稿店名保持开单门店，不再把体验中心改记成服务中心（见 OrderController.PlaceCareOrder 的同款说明）。
             // 与选卡、提交、付款共用订单锁，避免迟到的草稿保存覆盖已经提交的主订单。
             await using var draftTransaction = (order.id != 0 || receptCheckinId != null) && _db.Database.CurrentTransaction == null

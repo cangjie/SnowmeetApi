@@ -3804,6 +3804,7 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            _db.BrandStaffId = staff.id;
             Models.Order order = await _db.order.Include(o => o.cares)
                 .Where(o => o.id == tempOrderId && o.valid == 0 && o.type == "养护")
                 .AsNoTracking().FirstOrDefaultAsync();

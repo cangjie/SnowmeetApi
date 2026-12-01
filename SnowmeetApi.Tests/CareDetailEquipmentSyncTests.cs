@@ -27,14 +27,14 @@ public class CareDetailEquipmentSyncTests
         public HttpContext? HttpContext { get; set; } = new DefaultHttpContext();
     }
 
-    private const string Clerk = "session-7"; // 店员（职级 100，staff 10）
+    internal const string Clerk = "session-7"; // 店员（职级 100，staff 10）
     private static readonly JsonSerializerOptions MvcJson = new(JsonSerializerDefaults.Web) { ReferenceHandler = ReferenceHandler.IgnoreCycles };
 
     private static MemberEquipmentController EquipCtl(CoachFixture f) => new(f.NewContext(), f.Config);
     private static CareController CareCtl(CoachFixture f) => new(f.NewContext(), f.Config, new Http());
     private static OrderController OrderCtl(CoachFixture f) => new(f.NewContext(), f.Config, new Http());
 
-    private static Care NewCare(string equipment, string brand, string scale, string serials, int? uploadId = null)
+    internal static Care NewCare(string equipment, string brand, string scale, string serials, int? uploadId = null)
     {
         var c = new Care
         {
@@ -62,7 +62,7 @@ public class CareDetailEquipmentSyncTests
         return uf.id;
     }
 
-    private static async Task<SnowmeetApi.Models.Order> SaveAndPlaceAsync(CoachFixture f, int? memberId, params Care[] cares)
+    internal static async Task<SnowmeetApi.Models.Order> SaveAndPlaceAsync(CoachFixture f, int? memberId, params Care[] cares)
     {
         var draft = new SnowmeetApi.Models.Order
         {
@@ -71,18 +71,21 @@ public class CareDetailEquipmentSyncTests
             type = "养护",
             cares = cares.ToList()
         };
-        var saved = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(draft, Clerk)).Result!).Value!).data!;
+        var saved = await SaveDraftAsync(f, draft);
         return ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).PlaceCareOrder(saved.id, Clerk)).Result!).Value!).data!;
     }
 
-    private static async Task<Care> LoadOrderCareAsync(CoachFixture f, int orderId, int? careId = null)
+    internal static async Task<SnowmeetApi.Models.Order> SaveDraftAsync(CoachFixture f, SnowmeetApi.Models.Order draft)
+        => ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(draft, Clerk)).Result!).Value!).data!;
+
+    internal static async Task<Care> LoadOrderCareAsync(CoachFixture f, int orderId, int? careId = null)
     {
         var res = (ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).GetOrderByStaff(orderId, Clerk)).Result!).Value!;
         Assert.Equal(0, res.code);
         return careId == null ? res.data!.cares!.Single() : res.data!.cares!.Single(c => c.id == careId.Value);
     }
 
-    private static Care StripNavsForPost(Care care)
+    internal static Care StripNavsForPost(Care care)
     {
         string json = JsonSerializer.Serialize(care, MvcJson);
         var node = JsonNode.Parse(json)!.AsObject();
@@ -99,7 +102,7 @@ public class CareDetailEquipmentSyncTests
         return JsonSerializer.Deserialize<Care>(node.ToJsonString(), MvcJson)!;
     }
 
-    private static Task<Care> SaveEditByStaffAsync(CoachFixture f, Care editedCare)
+    internal static Task<Care> SaveEditByStaffAsync(CoachFixture f, Care editedCare)
         => SaveByStaffAsync(f, editedCare, "养护订单详情页修改装备信息");
 
     private static async Task<Care> SaveByStaffAsync(CoachFixture f, Care care, string scene)

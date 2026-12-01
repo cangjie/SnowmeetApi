@@ -22,6 +22,9 @@ namespace SnowmeetApi.Models
         public string? biz_type { get; set; }
         public string equipment { get; set; }
         public string? brand { get; set; }
+        // 品牌编号（brand_list.id，2026-11-30 加列）。有编号时以品牌表现在的名字为准：读出来的 brand 由
+        // Data/BrandNameFillInterceptor 填成该名字；保存时只按 brand 认品牌（Data/BrandIdStamping），客户端带来的编号不看。
+        public int? brand_id { get; set; }
         public string? series { get; set; }
         public string? scale { get; set; }
         public string? year { get; set; }

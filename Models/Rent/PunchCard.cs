@@ -18,6 +18,8 @@ namespace SnowmeetApi.Models
         // 季卡绑定装备（2026-07-09 起）：type/brand/scale 全非空即「限装备」季卡；serial 暂不参与限制
         public string? equip_type { get; set; }    // 双板/单板
         public string? equip_brand { get; set; }
+        // equip_brand 的品牌编号（brand_list.id），读写规则同 Care.brand_id
+        public int? equip_brand_id { get; set; }
         public string? equip_scale { get; set; }
         public string? equip_serial { get; set; }
         public DateTime? update_date { get; set; }

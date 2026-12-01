@@ -2,10 +2,14 @@
 using SnowmeetApi.Models;
 using wechat_miniapp_base.Models;
 using System;
+using System.Data.Common;
+using System.Threading;
+using System.Threading.Tasks;
 using SKIT.FlurlHttpClient.Wechat.TenpayV3.Models;
 using SnowmeetApi.Models.UTV;
 using SnowmeetApi.Models.Rent;
 using SnowmeetApi.Models.Fnb;
+using SnowmeetApi.Services;
 
 //using Aop.Api.Domain;
 namespace SnowmeetApi.Data
@@ -17,6 +21,50 @@ namespace SnowmeetApi.Data
         {
 
         }
+        // 最近一次读到的品牌清单，读实体时按编号填名字用（见 BrandNameFillInterceptor）
+        internal BrandCatalog? ReadCatalog { get; set; }
+        // 这个上下文读过几次品牌清单（测试用来确认读取次数不随记录条数增长）
+        internal int CatalogLoads { get; set; }
+        // 调用方开着事务时写品牌用的单独连接。只有测试设它：SQLite 默认不单开（见 BrandWriter.SeparateConnection）
+        internal Func<DbConnection>? BrandConnectionFactory { get; set; }
+        /// <summary>这个上下文里保存时新建的品牌记在哪个员工名下；知道操作员工的保存入口先设它。</summary>
+        public int? BrandStaffId { get; set; }
+
+        // 无参的 SaveChanges / SaveChangesAsync 也走下面两个
+        public override int SaveChanges(bool acceptAllChangesOnSuccess)
+        {
+            // 保存前按品牌名定品牌编号；保存失败时内存里的实体恢复原样（见 BrandIdStamping）
+            var brands = BrandIdStamping.Apply(this);
+            bool saved = false;
+            try
+            {
+                int rows = base.SaveChanges(acceptAllChangesOnSuccess);
+                saved = true;
+                return rows;
+            }
+            finally { brands.Complete(saved); }
+        }
+
+        public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+        {
+            var brands = await BrandIdStamping.ApplyAsync(this, cancellationToken);
+            bool saved = false;
+            try
+            {
+                int rows = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+                saved = true;
+                return rows;
+            }
+            finally { brands.Complete(saved); }
+        }
+
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        {
+            base.OnConfiguring(optionsBuilder);
+            // 读养护记录、顾客装备、季卡时，按品牌编号填名字
+            optionsBuilder.AddInterceptors(BrandNameFillInterceptor.Instance);
+        }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             // 万龙自动分账成功后禁止隐匿：这三张表有数据库触发器，SQL Server 写入不能直接使用 OUTPUT。
@@ -42,6 +90,7 @@ namespace SnowmeetApi.Data
                 .IsUnique().HasFilter("[valid] = 1");
             IntroducerSchemaConfiguration.Configure(modelBuilder);
             ShareBatchSchemaConfiguration.Configure(modelBuilder, Database.IsSqlite());
+            BrandIdSchemaConfiguration.Configure(modelBuilder, Database.IsSqlite());
             // 会员列表「只看 VIP」走这个索引：WHERE is_vip = 1 ORDER BY id DESC（线上由 sql/2026-11-09_member_is_vip.sql 建）
             modelBuilder.Entity<Member>().HasIndex(m => new { m.is_vip, m.id }).HasDatabaseName("ix_member_is_vip");
             // 养护首单：member 表上两个可空列，用与 Member 共用 member 表的另一个实体读写（见 MemberCareFirstOrder）
@@ -198,6 +247,7 @@ namespace SnowmeetApi.Data
         public DbSet<Models.Care> care { get; set; }
         public DbSet<Models.CareTask> careTask { get; set; }
         public DbSet<Brand> brand { get; set; }
+        public DbSet<BrandAlias> brandAlias { get; set; }
         public DbSet<Series> series { get; set; }
         public DbSet<RentCategory> rentCategory { get; set; }
         public DbSet<RentPrice> rentPrice { get; set; }

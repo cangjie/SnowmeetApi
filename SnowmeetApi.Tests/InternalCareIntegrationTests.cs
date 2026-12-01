@@ -42,6 +42,10 @@ public class InternalCareIntegrationTests
         var cares = await read.care.Where(c => c.order_id == order.id).Include(c => c.tasks).Include(c => c.careImages).ToListAsync();
         Assert.Equal(2, cares.Count);
         Assert.Equal(2, cares.Select(c => c.task_flow_code).Distinct().Count());
+        // 品牌表原来是空的：两个品牌是在内部开单的可串行化事务里建的，两件装备各指向自己的
+        var brands = await read.brand.ToListAsync();
+        Assert.Equal(new[] { "A:单板 Burton", "B:双板 Head" }, cares.OrderBy(c => c.serials)
+            .Select(c => c.serials + ":" + string.Join("", brands.Where(b => b.id == c.brand_id).Select(b => b.brand_type + " " + b.brand_name))).ToArray());
         Assert.All(cares, c => { Assert.Single(c.careImages); Assert.DoesNotContain(c.tasks, t => t.task_name == "发板"); });
         Assert.Contains(cares.Single(c => c.serials == "A").tasks, t => t.task_name == "修刃");
         Assert.Contains(cares.Single(c => c.serials == "B").tasks, t => t.task_name == "刮蜡");

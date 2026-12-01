@@ -40,26 +40,10 @@ namespace SnowmeetApi.Controllers
         [NonAction]
         public async Task UpdateBrand(string brand, string type)
         {
-            string[] brandArr = brand.Split('/');
-            string brandName = brandArr[0].Trim();
-            string brandChineseName = brandArr.Length == 2? brandArr[1].Trim() : "";
-            List<Brand> brands = await _context.brand
-                .Where(b => b.brand_type.Trim().Equals(type.Trim()) && b.brand_name.Trim().Equals(brandName.Trim()))
-                .AsNoTracking().ToListAsync();
-            if (brands != null && brands.Count > 0)
-            {
-                return;
-            }
-            Brand newBrand = new Brand()
-            {
-                brand_type = type.Trim(),
-                brand_name = brandName.Trim(),
-                chinese_name = brandChineseName.Trim(),
-                origin = ""
-
-            };
-            await _context.brand.AddAsync(newBrand);
-            await _context.SaveChangesAsync();
+            // 和开单一样认品牌：认得出现名、旧名字就用现成的，认不出才新建
+            string[] brandArr = (brand ?? "").Split('/');
+            await SnowmeetApi.Services.BrandWriter.FindOrCreateAsync(_context, type, brandArr[0].Trim(),
+                brandArr.Length > 1 ? brandArr[1].Trim() : "", null);
         }
 /*
         [NonAction]
@@ -818,7 +802,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<IEnumerable<Brand>>> GetBrand(string type)
         {
-            return await _context.brand.Where(b => b.brand_type.Trim().Equals(type.Trim()))
+            return await _context.brand.Where(b => b.brand_type.Trim().Equals(type.Trim()) && !b.hidden)
                 .OrderBy(b => b.brand_name).ToListAsync();
         }
 

@@ -72,6 +72,7 @@ namespace SnowmeetApi.Controllers
             var staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             ApiResult<object> Fail(string message) => new() { code = 1, message = message, data = null };
             if (staff == null || staff.title_level < 100) return Ok(Fail("没有权限"));
+            _db.BrandStaffId = staff.id;
             if (input == null || !Guid.TryParse(input.requestId, out _) || string.IsNullOrWhiteSpace(input.shop)
                 || input.equipment == null || input.equipment.Count == 0 || input.equipment.Count > 50)
                 return Ok(Fail("请填写门店并添加装备"));

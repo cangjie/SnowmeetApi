@@ -131,13 +131,14 @@ namespace SnowmeetApi.Services
             var cares = await _db.care.Where(c => ids.Contains(c.id))
                 .Select(c => new
                 {
-                    c.id, c.order_id, c.equipment, c.brand, c.scale,
+                    c.id, c.order_id, c.equipment, c.brand, c.brand_id, c.scale,
                     orderCode = c.order!.code, shop = c.order!.shop, orderDate = c.order!.biz_date,
                     contactName = c.order!.contact_name, contactGender = c.order!.contact_gender,
                     memberName = c.order!.member != null ? c.order!.member.real_name : null,
                     memberGender = c.order!.member != null ? c.order!.member.gender : null
                 }).AsNoTracking().ToListAsync();
             var careById = cares.ToDictionary(c => c.id);
+            BrandCatalog brands = await BrandCatalog.LoadAsync(_db);   // 只取部分字段的查询不会按编号填名字
             var tasks = (await _db.careTask.Where(t => t.valid == 1 && ids.Contains(t.care_id))
                     .Select(t => new { t.id, t.care_id, t.task_name, t.status, t.sort }).AsNoTracking().ToListAsync())
                 .ToLookup(t => t.care_id);
@@ -148,7 +149,7 @@ namespace SnowmeetApi.Services
                 result.items.Add(new CareWorkloadItem
                 {
                     careId = care.id, orderId = care.order_id ?? 0, orderCode = care.orderCode ?? "", shop = (care.shop ?? "").Trim(),
-                    equipment = care.equipment ?? "", brand = care.brand, scale = care.scale,
+                    equipment = care.equipment ?? "", brand = brands.Display(care.brand_id, care.brand), scale = care.scale,
                     customerName = CalledName(care.contactName, care.contactGender, care.memberName, care.memberGender),
                     orderDate = care.orderDate, enteredAt = match.care.entered!.Value, finishedAt = match.care.finished,
                     isCancel = match.care.isCancel,

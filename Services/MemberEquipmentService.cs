@@ -17,6 +17,7 @@ namespace SnowmeetApi.Services
         public int member_id { get; set; }
         public string equipment { get; set; } = "";
         public string? brand { get; set; }
+        public int? brand_id { get; set; }
         public string? scale { get; set; }
         public string? serials { get; set; }
         public int? image_id { get; set; }
@@ -121,7 +122,7 @@ namespace SnowmeetApi.Services
             if (rows.Count == 0) return new List<MemberEquipmentView>();
 
             // 关联查询该会员历次有效非取消养护单时间，兼容回填前的历史单（按类型+品牌+长度匹配）与新单（按 member_equipment_id 匹配）
-            var careDates = await (
+            var careRows = await (
                 from c in _db.care.AsNoTracking()
                 join o in _db.order.AsNoTracking() on c.order_id equals o.id
                 where o.member_id == memberId && o.valid == 1 && c.valid == 1 && !c.is_cancel
@@ -131,12 +132,16 @@ namespace SnowmeetApi.Services
                     c.member_equipment_id,
                     c.equipment,
                     c.brand,
+                    c.brand_id,
                     c.scale,
                     c.create_date,
                     orderType = o.type,
                     o.is_test
                 }
             ).ToListAsync();
+            // 只取部分字段的查询不会按编号填名字，自己换：下面要和装备档案上显示的品牌比
+            BrandCatalog brandNames = await BrandCatalog.LoadAsync(_db);
+            var careDates = careRows.Select(c => c with { brand = brandNames.Display(c.brand_id, c.brand) }).ToList();
 
             string baseUrl = BaseUrl;
             DateTime now = asOf ?? DateTime.Now;
@@ -230,6 +235,7 @@ namespace SnowmeetApi.Services
             string? normSerials = NormalizeSerials(serials);
             int? validImageId = await ValidateImageIdAsync(imageId);
 
+            _db.BrandStaffId = staffId;
             DateTime now = DateTime.Now;
             MemberEquipment row = new MemberEquipment
             {
@@ -282,6 +288,8 @@ namespace SnowmeetApi.Services
             string? normScale = NormalizeText(scale);
             string? normSerials = NormalizeSerials(serials);
             int? validImageId = await ValidateImageIdAsync(imageId);
+            normBrand = (await BrandCatalog.LoadAsync(_db)).Canonical(equipType, row.equipment, row.brand, normBrand);
+            _db.BrandStaffId = staffId;
 
             DateTime now = DateTime.Now;
             List<CoreDataModLog> logs = BuildUpdateLogs(
@@ -424,14 +432,16 @@ namespace SnowmeetApi.Services
                 else if (refId == null && normBrand != null)
                 {
                     // 旧版客户端未传 member_equipment_id（或散客单付款后绑定会员）：同类型+品牌+长度已有记录则直接关联，避免重复建档
-                    string scaleKey = normScale ?? "";
-                    MemberEquipment? matched = await _db.memberEquipment.AsNoTracking()
-                        .Where(e => e.member_id == memberId && e.valid == 1
-                            && e.equipment == equipType
-                            && e.brand == normBrand
-                            && (e.scale ?? "") == scaleKey)
+                    // 品牌可能只存了编号，不能在库里按文字比：库里按会员、类型取候选，品牌按是不是同一个在内存里认
+                    string scaleKey = (normScale ?? "").TrimEnd(' ');
+                    List<MemberEquipment> sameType = await _db.memberEquipment.AsNoTracking()
+                        .Where(e => e.member_id == memberId && e.valid == 1 && e.equipment == equipType)
                         .OrderByDescending(e => e.id)
-                        .FirstOrDefaultAsync();
+                        .ToListAsync();
+                    BrandCatalog brands = await BrandCatalog.LoadAsync(_db);
+                    // 长度照旧按生产库的比法：不分大小写、不计末尾空格
+                    MemberEquipment? matched = sameType.FirstOrDefault(e => brands.SameBrand(equipType, e.brand, normBrand)
+                        && string.Equals((e.scale ?? "").TrimEnd(' '), scaleKey, StringComparison.OrdinalIgnoreCase));
 
                     if (matched != null)
                     {
@@ -513,6 +523,8 @@ namespace SnowmeetApi.Services
             }
 
             int memberId = order.member_id.Value;
+            // 订单上的品牌这次没改、存完还是没有编号（认不出）：下面往装备列表照抄这段文字时不替店员建品牌
+            string? carriedUnknownBrand = !brandChanged && care.brand_id == null ? newBrand : null;
             string orderMemo = !string.IsNullOrWhiteSpace(order.code)
                 ? ("关联养护单 " + order.code.Trim())
                 : ("关联养护单 #" + order.id);
@@ -548,6 +560,7 @@ namespace SnowmeetApi.Services
                     string? targetBrand = brandChanged ? newBrand : (NormalizeText(existing.brand) ?? newBrand);
                     string? targetScale = scaleChanged ? newScale : (NormalizeText(existing.scale) ?? newScale);
                     string? targetSerials = serialsChanged ? newSerials : (NormalizeSerials(existing.serials) ?? newSerials);
+                    existing.carriedUnknownBrand = carriedUnknownBrand;
                     await ApplyEquipmentUpdateAsync(existing, targetEquip, targetBrand, targetScale, targetSerials,
                         staffId, "养护订单详情修改装备", orderMemo);
                     return;
@@ -562,8 +575,9 @@ namespace SnowmeetApi.Services
                     .OrderByDescending(e => e.id)
                     .ToListAsync();
                 string scaleKey = newScale ?? "";
+                BrandCatalog brands = await BrandCatalog.LoadAsync(_db);
                 MemberEquipment? matched = candidates.FirstOrDefault(e =>
-                    string.Equals(NormalizeText(e.brand), newBrand, StringComparison.OrdinalIgnoreCase)
+                    brands.SameBrand(newEquip, e.brand, newBrand)
                     && string.Equals(NormalizeText(e.scale) ?? "", scaleKey, StringComparison.OrdinalIgnoreCase));
                 if (matched != null)
                 {
@@ -588,7 +602,7 @@ namespace SnowmeetApi.Services
             await CreateAndLinkEquipmentAsync(
                 memberId, care, newEquip, newBrand, newScale, newSerials,
                 ResolveFirstPhotoId(care, firstPhotoByCareId),
-                staffId, "养护订单详情新增装备", orderMemo);
+                staffId, "养护订单详情新增装备", orderMemo, carriedUnknownBrand);
         }
 
         private async Task ApplyEquipmentUpdateAsync(
@@ -601,6 +615,8 @@ namespace SnowmeetApi.Services
             string scene,
             string? memo)
         {
+            // 同一个品牌换种写法不算改（以档案现在显示的名字为原值）
+            normBrand = (await BrandCatalog.LoadAsync(_db)).Canonical(equipType, target.equipment, target.brand, normBrand);
             DateTime now = DateTime.Now;
             List<CoreDataModLog> logs = BuildUpdateLogs(
                 target, equipType, normBrand, normScale, normSerials, target.image_id,
@@ -629,11 +645,13 @@ namespace SnowmeetApi.Services
             int? firstPhotoId,
             int? staffId,
             string scene,
-            string? memo)
+            string? memo,
+            string? carriedUnknownBrand = null)
         {
             DateTime createdNow = DateTime.Now;
             MemberEquipment created = new MemberEquipment
             {
+                carriedUnknownBrand = carriedUnknownBrand,
                 member_id = memberId,
                 equipment = equipType,
                 brand = normBrand,
@@ -801,6 +819,7 @@ namespace SnowmeetApi.Services
                 member_id = e.member_id,
                 equipment = e.equipment,
                 brand = e.brand,
+                brand_id = e.brand_id,
                 scale = e.scale,
                 serials = e.serials,
                 image_id = e.image_id,

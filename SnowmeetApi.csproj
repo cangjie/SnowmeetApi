@@ -129,4 +129,9 @@
     <Content Remove="wwwroot\background\wepay\" />
     <Content Remove="wwwroot\background\js\" />
   </ItemGroup>
+  <!-- 品牌读取次数等内部成员给测试项目看 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="SnowmeetApi.Tests" />
+  </ItemGroup>
+
 </Project>

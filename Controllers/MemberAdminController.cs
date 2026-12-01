@@ -910,9 +910,11 @@ namespace SnowmeetApi.Controllers
             var cards = await q
                 .OrderByDescending(c => c.id)
                 .Select(c => new { c.id, c.biz_type, c.card_name, c.total, c.punches,
-                    c.equip_type, c.equip_brand, c.equip_scale, c.equip_serial,
+                    c.equip_type, c.equip_brand, c.equip_brand_id, c.equip_scale, c.equip_serial,
                     c.care_project_count })   // 1=单项 / 2=双项，历史卡为 NULL；开单页自动选卡据此先选双项
                 .AsNoTracking().ToListAsync();
+            // 只取部分字段的查询不会按编号填名字；只存了编号的季卡库里品牌文字是空的，换完名字再判断绑没绑装备
+            var brands = await SnowmeetApi.Services.BrandCatalog.LoadAsync(_db);
             List<int> cardIds = cards.Select(c => c.id).ToList();
             var lastUsed = await _db.punchCardUsed
                 .Where(u => cardIds.Contains(u.card_id) && u.valid)
@@ -929,13 +931,14 @@ namespace SnowmeetApi.Controllers
                 remaining = c.total == null ? (int?)null : c.total - (c.punches ?? 0),
                 isSeason = c.total == null,   // total=NULL 即季卡（不限次数）
                 c.equip_type,
-                c.equip_brand,
+                equip_brand = brands.Display(c.equip_brand_id, c.equip_brand),
+                c.equip_brand_id,
                 c.equip_scale,
                 c.equip_serial,
                 // 限装备季卡：三个展示字段全非空即绑定（serial 暂不参与限制，未来启用序列号校验再加）
                 equipBound = SnowmeetApi.Helpers.CareCardRules.RequiresEquipmentBinding(c.total, c.card_name)
                     && !string.IsNullOrWhiteSpace(c.equip_type)
-                    && !string.IsNullOrWhiteSpace(c.equip_brand)
+                    && !string.IsNullOrWhiteSpace(brands.Display(c.equip_brand_id, c.equip_brand))
                     && !string.IsNullOrWhiteSpace(c.equip_scale),
                 lastUsedDate = lastUsed.Where(l => l.card_id == c.id)
                     .Select(l => (DateTime?)l.lastUsedDate).FirstOrDefault(),

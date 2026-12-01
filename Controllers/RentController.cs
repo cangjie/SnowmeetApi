@@ -7499,6 +7499,9 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            // 同一个品牌换种写法不算改；换了且认得出的用该品牌现在的名字
+            newBrand = (await BrandCatalog.LoadAsync(_db)).Canonical(newType, card.equip_type, card.equip_brand, newBrand) ?? "";
+            _db.BrandStaffId = staff.id;
             string prev = (card.equip_type ?? "") + " / " + (card.equip_brand ?? "") + " / " + (card.equip_scale ?? "");
             card.equip_type = newType == "" ? null : newType;
             card.equip_brand = newBrand == "" ? null : newBrand;

@@ -14,6 +14,8 @@ namespace SnowmeetApi.Models
         public string equipment { get; set; } = "";
         [MaxLength(100)]
         public string? brand { get; set; }
+        // 品牌编号（brand_list.id），读写规则同 Care.brand_id
+        public int? brand_id { get; set; }
         [MaxLength(50)]
         public string? scale { get; set; }
         [MaxLength(200)]
@@ -26,5 +28,10 @@ namespace SnowmeetApi.Models
 
         [ForeignKey("image_id")]
         public UploadFile? image { get; set; }
+
+        // 装备列表同步时从养护单照抄来的品牌文字：店员这次没改、也认不出。保存时不为它建品牌。
+        // 只在这次保存里用，不入库；internal，接口不收也不发
+        [NotMapped]
+        internal string? carriedUnknownBrand { get; set; }
     }
 }
