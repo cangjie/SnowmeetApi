@@ -54,6 +54,7 @@
     <div id="dailyTotals" style="white-space: pre-line;"></div>
     <div style="color:#555;font-size:14px">退款按系统记录统计：状态为成功或已有渠道退款单号；结余＝收款－退款。</div>
     <div style="color:#555;font-size:14px">租金列沿用原口径，已扣除减免；赔偿、超时费和减免为单独展示的明细，减免包含赔偿减免。</div>
+    <div style="color:#555;font-size:14px">查询和每日汇总按最后一笔成功退款时间；没有成功退款时按关单时间。标“约”的时间来自系统记录，可能与渠道成功时间有差异。</div>
     <div style="text-align:center;display:flex;justify-content:left;margin-top:50px;overflow-x:auto;width:100%">
         <table style="border:solid;border-width:1px;width:100%;min-width:max-content">
             <thead>
@@ -129,7 +130,7 @@
         btnCtrl.disabled = true;
         btnCtrl.innerText = "查询中……";
         var getUrl = '../../api/Rent/GetConfirmedRentOrder?sessionKey=' + encodeURIComponent(sessionKey)
-            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true';
+            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true&reportByRefundTime=true';
         if (shopNames.length) getUrl += '&shop=' + encodeURIComponent(shopNames.join(','));
         $.ajax({
             url: getUrl,
@@ -147,7 +148,11 @@
                 resultStartDate = queryStartDate;
                 resultEndDate = queryEndDate;
                 tHead = tHeadTemplate.slice();
-                var orders = msg.data
+                var orders = msg.data;
+                if (msg.reportDateMode !== 'refund' || !Array.isArray(orders) || orders.some(function (o) { return !o.reportSettlementAt; })) {
+                    document.getElementById('total').innerText = '报表数据不可用，请确认服务端已更新后重试';
+                    return;
+                }
                 console.log('get orders', orders);
                 var index = 1;
                 var paymentRows = [];
@@ -188,10 +193,10 @@
                                         lineData[k] = formatDate(rental.realStartDate);
                                         break;
                                     case '退租日期':
-                                        lineData[k] = formatDate(rental.realEndDate);
+                                        lineData[k] = reportDateTime(order);
                                         break;
                                     case '结算日期':
-                                        lineData[k] = formatDate(order.close_date);
+                                        lineData[k] = formatDate(order.reportSettlementAt);
                                         break;
                                     case '租金':
                                         var amount = rental.totalRentalAmount - rental.totalDiscountAmount;
@@ -217,7 +222,7 @@
                             if (rental.totalRentalAmount - rental.totalDiscountAmount >= 1 || Number(rental.totalRepairationAmount || 0) > 0 || Number(rental.totalOvertimeAmount || 0) > 0 || Number(rental.totalDiscountAmount || 0) > 0) {
                                 tData.push(lineData);
                                 totalAmount +=  (rental.totalRentalAmount - rental.totalDiscountAmount);
-                                addDailyAmount(order.close_date, rental.totalRentalAmount - rental.totalDiscountAmount);
+                                addDailyAmount(order.reportSettlementAt, rental.totalRentalAmount - rental.totalDiscountAmount);
                                 index++;
                             }
                         }
@@ -248,15 +253,10 @@
                                     lineData[k] = formatDate(order.biz_date);
                                     break;
                                 case '退租日期':
-                                    lineData[k] = formatDate(order.biz_date);
+                                    lineData[k] = reportDateTime(order);
                                     break;
                                 case '结算日期':
-                                    if (order.availableRefunds.length > 0) {
-                                        lineData[k] = formatDate(order.availableRefunds[order.availableRefunds.length - 1].create_date);
-                                    }
-                                    else {
-                                        lineData[k] = '--';
-                                    }
+                                    lineData[k] = formatDate(order.reportSettlementAt);
                                     break;
                                 case '租金':
                                     var amount = order.paidAmount - order.refundAmount;
@@ -278,7 +278,7 @@
                         if (order.paidAmount - order.refundAmount >= 1) {
                             tData.push(lineData);
                             totalAmount += (order.paidAmount - order.refundAmount);
-                            addDailyAmount(order.close_date, order.paidAmount - order.refundAmount);
+                            addDailyAmount(order.reportSettlementAt, order.paidAmount - order.refundAmount);
                             index++;
                         }
 
@@ -289,7 +289,7 @@
                             staffNames.push(staffName);
                         }
                         var payments = summarizePayments(order.availablePayments || []);
-                        addDailyPayments(order.close_date, payments);
+                        addDailyPayments(order.reportSettlementAt, payments);
                         Object.keys(payments).forEach(function (method) {
                             if (method !== '微信支付' && method !== '支付宝') otherPaymentMethods.add(method);
                         });
@@ -328,6 +328,11 @@
                 document.getElementById('total').innerText = '查询失败，请重试';
             }
         })
+    }
+    function reportDateTime(order) {
+        var prefix = order.reportSettlementSource === 'estimated' ? '约 ' : '';
+        var suffix = order.reportSettlementSource === 'closed' ? '（关单）' : '';
+        return prefix + formatDate(order.reportSettlementAt) + ' ' + formatTime(order.reportSettlementAt) + suffix;
     }
     function paymentLabels(payments) {
         var labels = [];
@@ -410,7 +415,7 @@
         if (resultStartDate && resultStartDate < resultEndDate) {
             var parts = resultStartDate.split('-');
             var day = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-            var lines = ['每日汇总（结算日期）：'];
+            var lines = ['每日汇总（退租日期）：'];
             while (formatDate(day) <= resultEndDate) {
                 var date = formatDate(day);
                 var line = date + '：租金 ' + (dailyAmounts[date] || 0).toFixed(2);

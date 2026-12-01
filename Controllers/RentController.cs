@@ -8395,7 +8395,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Models.Order>?>>> GetConfirmedRentOrder(string shop,
             DateTime startDate, DateTime endDate, string sessionKey, string sessionType = "wechat_mini_openid",
-            bool includeOtherPaymentMethods = false, bool includePaymentMerchant = false)
+            bool includeOtherPaymentMethods = false, bool includePaymentMerchant = false, bool reportByRefundTime = false)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff.title_level == 50)
@@ -8413,8 +8413,15 @@ namespace SnowmeetApi.Controllers
                 });
             }
             OrderController _orderHelper = new OrderController(_db, _oriConfig, _httpContextAccessor);
+            var reportDates = new RentalReportDateService(_db);
+            DateTime reportStart = startDate.Date;
+            DateTime reportEnd = !reportByRefundTime || endDate.Date == DateTime.MaxValue.Date
+                ? DateTime.MaxValue : endDate.Date.AddDays(1);
+            List<int>? reportOrderIds = reportByRefundTime ? await reportDates.CandidateOrderIdsAsync(reportStart, reportEnd) : null;
             List<Models.Order> orders = (await _orderHelper.GetCommonOrders(null, shop, null, null, "租赁",
-                null, null, null, false, null, false, false, null, null, startDate, endDate))
+                null, null, null, false, null, false, false, null, null,
+                reportByRefundTime ? null : startDate, reportByRefundTime ? null : endDate,
+                reportOrderIds: reportOrderIds))
                 .OrderByDescending(o => o.biz_date).ToList();
             List<Models.Order> confirmedOrders = new List<Models.Order>();
             for (int i = 0; i < orders.Count; i++)
@@ -8441,6 +8448,11 @@ namespace SnowmeetApi.Controllers
                     }
                 }
             }
+            if (reportByRefundTime)
+            {
+                await reportDates.SetReportDatesAsync(confirmedOrders);
+                confirmedOrders = confirmedOrders.Where(o => o.reportSettlementAt >= reportStart && o.reportSettlementAt < reportEnd).ToList();
+            }
             if (includePaymentMerchant)
             {
                 var merchantIds = confirmedOrders.SelectMany(o => o.availablePayments)
@@ -8452,6 +8464,8 @@ namespace SnowmeetApi.Controllers
                     if (payment.pay_method?.Trim() == "微信支付" && payment.mch_id.HasValue && merchants.TryGetValue(payment.mch_id.Value, out var number))
                         payment.reportMerchantNumber = number;
             }
+            if (reportByRefundTime)
+                return Ok(new { code = 0, message = "", data = confirmedOrders, reportDateMode = "refund" });
             return Ok(new ApiResult<List<Models.Order>>()
             {
                 code = 0,

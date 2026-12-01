@@ -29,11 +29,12 @@ function page() {
     vm.createContext(context);
     vm.runInContext(script, context);
     return { context, elements, body, start() { context.getData(); return request; },
-        query(orders) { context.getData(); request.success({ data: orders }, 'success'); } };
+        query(orders) { context.getData(); request.success({ data: orders, reportDateMode: 'refund' }, 'success'); } };
 }
 
 function normal(date, amounts, extra = {}) {
     return { code: 'WT', biz_date: date + 'T10:00:00', close_date: date + 'T20:00:00',
+        reportSettlementAt: date + 'T20:00:00', reportSettlementSource: 'closed',
         rentals: amounts.map(amount => ({ entertain: 0, name: '装备', realStartDate: date, realEndDate: date,
             totalRentalAmount: amount, totalDiscountAmount: 0 })), ...extra };
 }
@@ -74,6 +75,52 @@ test('租金全额减免的装备仍能显示减免金额', () => {
     assert.equal(p.context.tData[0][p.context.tHead.indexOf('减免')], '40.00');
 });
 
+test('跨日订单使用退款统计时间显示退租日期、结算日期及每日汇总', () => {
+    const p = page();
+    const o = normal('2026-10-22', [110], {
+        code: 'CROSS', close_date: '2026-10-22T12:00:00',
+        reportSettlementAt: '2026-10-21T22:17:04', reportSettlementSource: 'wechat_bill',
+        availablePayments: [{ pay_method: '微信支付', amount: 2000, refundedAmount: 1890 }]
+    });
+    p.context.startDate = '2026-10-21';
+    p.context.endDate = '2026-10-22';
+    p.query([o]);
+    const head = [...p.context.tHead], row = p.context.tData[0];
+    assert.match(p.context.lastRequestUrl, /reportByRefundTime=true/);
+    assert.equal(row[head.indexOf('退租日期')], '2026-10-21 22:17:04');
+    assert.equal(row[head.indexOf('结算日期')], '2026-10-21');
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-21[^\n]*110\.00/);
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-22[^\n]*0\.00/);
+    p.context.download();
+    const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+    assert.match(csv, /2026-10-21 22:17:04/);
+});
+
+test('估算退款时间和无退款关单时间有明确标记', () => {
+    const p = page();
+    p.query([
+        normal('2026-10-28', [20], { reportSettlementAt: '2026-10-28T14:25:36', reportSettlementSource: 'estimated' }),
+        normal('2026-10-28', [30], { reportSettlementAt: '2026-10-28T16:10:02', reportSettlementSource: 'closed' })
+    ]);
+    const col = p.context.tHead.indexOf('退租日期');
+    assert.equal(p.context.tData[0][col], '约 2026-10-28 14:25:36');
+    assert.equal(p.context.tData[1][col], '2026-10-28 16:10:02（关单）');
+});
+
+test('旧后端缺失统计时间时不展示错误汇总', () => {
+    const p = page();
+    p.query([normal('2026-10-28', [110], { reportSettlementAt: undefined })]);
+    assert.equal(p.context.tData.length, 0);
+    assert.match(p.elements.total.innerText, /服务端已更新/);
+});
+
+test('旧后端返回空结果也提示版本不兼容', () => {
+    const p = page();
+    const request = p.start();
+    request.success({ data: [] }, 'success');
+    assert.match(p.elements.total.innerText, /服务端已更新/);
+});
+
 test('门店筛选对查询、明细、汇总和下载使用相同范围', () => {
     const orders = [
         normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' }),
@@ -108,8 +155,8 @@ test('切换门店后清除旧结果，并忽略迟到的旧查询', () => {
     p.elements.shopFilter.value = 'flagship';
     const current = p.start();
     assert.equal(p.elements.tBody.children.length, 0);
-    current.success({ data: [normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' })] }, 'success');
-    old.success({ data: [normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })] }, 'success');
+    current.success({ data: [normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' })], reportDateMode: 'refund' }, 'success');
+    old.success({ data: [normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })], reportDateMode: 'refund' }, 'success');
     assert.deepEqual(Array.from(p.context.tData, row => row[2]), ['CL']);
     assert.match(p.elements.total.innerText, /^总计：30\.00/);
 });
@@ -118,6 +165,7 @@ test('结算日期位于订单号之前，正常订单、临时订单和下载�
     const p = page();
     p.query([normal('2026-10-28', [70]), {
         code: 'TEMP', biz_date: '2026-10-27T09:00:00', close_date: '2026-10-30',
+        reportSettlementAt: '2026-10-29T12:00:00', reportSettlementSource: 'estimated',
         rentals: [], paidAmount: 40, refundAmount: 10,
         availableRefunds: [{ create_date: '2026-10-29T12:00:00' }]
     }]);
@@ -147,6 +195,7 @@ test('开单人始终在最后一列，覆盖多装备、临时订单、缺失�
         staff: { name: ' 张三 ' }, availablePayments: [{ pay_method: '现金', amount: 100, refundedAmount: 10 }]
     }), {
         code: 'TEMP', biz_date: '2026-10-27T09:00:00', close_date: '2026-10-30',
+        reportSettlementAt: '2026-10-29T12:00:00', reportSettlementSource: 'estimated',
         rentals: [], paidAmount: 40, refundAmount: 10, staff: { name: '李四' },
         availableRefunds: [{ create_date: '2026-10-29T12:00:00' }]
     }, normal('2026-10-30', [20])]);
@@ -167,6 +216,7 @@ test('开单人始终在最后一列，覆盖多装备、临时订单、缺失�
 test('跨天查询按关单日期汇总可见行，包括空白日期与临时订单', () => {
     const p = page();
     const temporary = { code: 'TEMP', biz_date: '2026-10-27', close_date: '2026-10-30', rentals: [],
+        reportSettlementAt: '2026-10-30T10:00:00', reportSettlementSource: 'closed',
         paidAmount: 40, refundAmount: 10, availableRefunds: [{ create_date: '2026-10-29' }] };
     const ignored = normal('2026-10-30', [100]);
     ignored.rentals[0].entertain = 1;
@@ -195,7 +245,7 @@ test('空结果跨月查询显示每天的零金额', () => {
     p.query([]);
     assert.match(p.elements.total.innerText, /^总计：0\.00/);
     assert.equal(p.elements.dailyTotals.innerText,
-        '每日汇总（结算日期）：\n' +
+        '每日汇总（退租日期）：\n' +
         '2026-10-31：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
         '2026-11-01：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
         '2026-11-02：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00');

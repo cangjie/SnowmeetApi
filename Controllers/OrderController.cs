@@ -191,7 +191,8 @@ namespace SnowmeetApi.Controllers
             bool? haveDiscount = null, string? status = null, DateTime? closeStartDate = null, DateTime? closeEndDate = null,
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? cell = null, string? rentStatus = null,
-            bool? hasRetail = null, bool crossShopOnly = false, bool includeCareTaskStaff = false)
+            bool? hasRetail = null, bool crossShopOnly = false, bool includeCareTaskStaff = false,
+            List<int>? reportOrderIds = null)
         {
             startDate = startDate == null ? DateTime.MinValue : startDate;
             endDate = endDate == null ? DateTime.MaxValue : endDate;
@@ -217,6 +218,7 @@ namespace SnowmeetApi.Controllers
                                 && (allShops || shopList.Contains(o.shop.Trim()) || shopList.Contains(i.pickup_shop.Trim()))))))
                         && (type == null || o.type.Trim().Equals(type.Trim()))
                         && o.valid == 1 && (orderId == null || o.id == orderId)
+                        && (reportOrderIds == null || reportOrderIds.Contains(o.id))
                         && (closeStartDate == null || (o.close_date != null && ((DateTime)o.close_date).Date >= ((DateTime)closeStartDate).Date))
                         && (closeEndDate == null || (o.close_date != null && ((DateTime)o.close_date).Date <= ((DateTime)closeEndDate).Date))
                         && (rentCategoryId == null || rentItemName == null || (
