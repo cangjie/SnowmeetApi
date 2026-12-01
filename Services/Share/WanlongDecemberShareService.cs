@@ -18,8 +18,14 @@ public sealed class WanlongDecemberShareService(ApplicationDBContext db)
     public const string ManualMethod = "wl_manual";
     public static readonly DateTime Start = new(2026, 12, 1);
 
+    public static bool IsWanlongRental(Order order) => order.type == "租赁" && WanlongShareRules.IsWanlongShop(order.shop);
     public static bool Applies(Order order) => order.valid == 1 && order.type == "租赁"
         && order.create_date >= Start && WanlongShareRules.IsWanlongShop(order.shop);
+
+    // 成功代表渠道已实际受理；即使后来作废记录也不能据此再隐藏订单。
+    public Task<bool> HasSucceededAutoShareAsync(int orderId) => db.paymentShare.AsNoTracking().AnyAsync(p => p.success == true
+        && p.orderShare.order_id == orderId && p.orderShare.auto_share
+        && (p.orderShare.share_method == null || p.orderShare.share_method == "auto" || p.orderShare.share_method == AutoMethod));
 
     public static bool AlwaysHidden(Order order) => order.is_test != 0 || order.entertain == 1
         || (order.pay_option ?? "").Trim() == "招待" || (order.rentals ?? new List<Rental>()).Any(r => r.entertain);
@@ -101,7 +107,8 @@ public sealed class WanlongDecemberShareService(ApplicationDBContext db)
             bool eligible = await EligibleAsync(order, closedAt);
             if (!eligible)
             {
-                order.hide = true;
+                // 已隐匿的历史订单不批量改动；原本可见且已自动分账成功的订单不能再隐匿。
+                order.hide = originalHide || !await HasSucceededAutoShareAsync(order.id);
                 var hideLog = LogHideChange(order, originalHide, closedAt);
                 if (hideLog != null) created.Add(hideLog);
                 db.order.Entry(order).State = EntityState.Modified;

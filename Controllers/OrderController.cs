@@ -393,6 +393,9 @@ namespace SnowmeetApi.Controllers
                 && (oriOrder.closed == 0 || WanlongDecemberShareService.AlwaysHidden(oriOrder)
                     || WanlongDecemberShareService.AlwaysHidden(order)))
                 order.hide = true;
+            if (oriOrder != null && !oriOrder.hide && order.hide && WanlongDecemberShareService.IsWanlongRental(oriOrder)
+                && await new WanlongDecemberShareService(_db).HasSucceededAutoShareAsync(oriOrder.id))
+                order.hide = false;
             if (order.code == null && order.valid == 1)
             {
                 await GenerateOrderCode(order);

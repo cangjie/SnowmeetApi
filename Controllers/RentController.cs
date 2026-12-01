@@ -6259,7 +6259,8 @@ namespace SnowmeetApi.Controllers
                 if (entertain)
                 {
                     Models.Order sourceOrder = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == rental.order_id);
-                    if (sourceOrder != null && WanlongDecemberShareService.Applies(sourceOrder) && !sourceOrder.hide)
+                    if (sourceOrder != null && WanlongDecemberShareService.Applies(sourceOrder) && !sourceOrder.hide
+                        && !await new WanlongDecemberShareService(_db).HasSucceededAutoShareAsync(sourceOrder.id))
                     {
                         sourceOrder.hide = true;
                         _db.order.Attach(sourceOrder);

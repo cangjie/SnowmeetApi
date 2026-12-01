@@ -19,6 +19,13 @@ namespace SnowmeetApi.Data
         }
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            // 万龙自动分账成功后禁止隐匿：这三张表有数据库触发器，SQL Server 写入不能直接使用 OUTPUT。
+            if (Database.IsSqlServer())
+            {
+                modelBuilder.Entity<Order>().ToTable(t => t.UseSqlOutputClause(false));
+                modelBuilder.Entity<OrderShare>().ToTable(t => t.UseSqlOutputClause(false));
+                modelBuilder.Entity<PaymentShare>().ToTable(t => t.UseSqlOutputClause(false));
+            }
             modelBuilder.Entity<RestaurantOrder>().HasIndex(x => new { x.order_id, x.id });
             modelBuilder.Entity<RestaurantOrder>().HasIndex(x => new { x.order_id, x.is_original }).IsUnique().HasFilter("[is_original] = 1");
             modelBuilder.Entity<RestaurantOrder>().HasIndex(x => x.request_id).IsUnique();

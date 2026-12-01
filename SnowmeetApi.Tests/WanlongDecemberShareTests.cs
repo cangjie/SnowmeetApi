@@ -314,4 +314,67 @@ public class WanlongDecemberShareTests
         db.ChangeTracker.Clear();
         Assert.True((await db.order.AsNoTracking().SingleAsync(o => o.id == 1)).hide);
     }
+
+    [Fact]
+    public async Task A_successful_automatic_share_overrides_test_hide_in_order_updates()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        var row = await db.paymentShare.SingleAsync(); row.success = true; row.submit_time = ClosedAt; db.paymentShare.Update(row);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var controller = new OrderController(db, ShareFixture.Config, ShareFixture.Http);
+        var order = await controller.GetOrder(1); order.is_test = 1; order.hide = true;
+        await controller.UpdateOrder(order, null, 1, "设为测试");
+        db.ChangeTracker.Clear();
+        Assert.False((await db.order.AsNoTracking().SingleAsync()).hide);
+    }
+
+    [Fact]
+    public async Task A_successful_automatic_share_overrides_entertainment_hide()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        var row = await db.paymentShare.SingleAsync(); row.success = true; row.submit_time = ClosedAt; db.paymentShare.Update(row);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        await ShareFixture.AddStaffSessionAsync(db, 30, 300, "manager-session");
+        var response = await new RentController(db, ShareFixture.Config, ShareFixture.Http)
+            .SetRentalEntertainByStaff(2, true, "设为招待", "manager-session");
+        var result = Assert.IsType<ApiResult<Rental?>>(Assert.IsType<OkObjectResult>(response.Result).Value);
+        Assert.Equal(0, result.code);
+        db.ChangeTracker.Clear();
+        Assert.False((await db.order.AsNoTracking().SingleAsync()).hide);
+    }
+
+    [Fact]
+    public async Task Successful_manual_share_does_not_prevent_hiding()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        var share = await db.orderShare.SingleAsync(s => s.share_method == WanlongDecemberShareService.AutoMethod);
+        share.auto_share = false; share.share_method = "manual"; db.orderShare.Update(share);
+        var row = await db.paymentShare.SingleAsync(); row.success = true; db.paymentShare.Update(row);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var controller = new OrderController(db, ShareFixture.Config, ShareFixture.Http);
+        var order = await controller.GetOrder(1); order.is_test = 1; order.hide = true;
+        await controller.UpdateOrder(order, null, 1, "设为测试");
+        db.ChangeTracker.Clear();
+        Assert.True((await db.order.AsNoTracking().SingleAsync()).hide);
+    }
+
+    [Fact]
+    public async Task Old_successful_automatic_share_still_prevents_hiding_even_if_records_are_invalid()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        var share = await db.orderShare.SingleAsync(s => s.share_method == WanlongDecemberShareService.AutoMethod);
+        share.valid = false; db.orderShare.Update(share);
+        var row = await db.paymentShare.SingleAsync(); row.valid = false; row.success = true; db.paymentShare.Update(row);
+        var stored = await db.order.SingleAsync(); stored.create_date = new DateTime(2026, 11, 1); db.order.Update(stored);
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var controller = new OrderController(db, ShareFixture.Config, ShareFixture.Http);
+        var order = await controller.GetOrder(1); order.hide = true;
+        await controller.UpdateOrder(order, null, 1, "隐匿");
+        db.ChangeTracker.Clear();
+        Assert.False((await db.order.AsNoTracking().SingleAsync()).hide);
+    }
 }
