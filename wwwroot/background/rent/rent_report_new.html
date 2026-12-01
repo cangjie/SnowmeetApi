@@ -163,6 +163,9 @@
                     if (shopNames.length && shopNames.indexOf((order.shop || '').trim()) < 0) continue;
                     var firstRowIndex = tData.length;
                     if (order.rentals != null && order.rentals.length > 0) {
+                        var includeZeroRentals = !order.rentals.some(function (rental) {
+                            return rental.entertain == 0 && hasReportableRentalCharges(rental);
+                        });
                         for (var j = 0; j < order.rentals.length; j++) {
                             var rental = order.rentals[j]
                             if (rental.entertain != 0) {
@@ -219,7 +222,8 @@
                                 }
 
                             }
-                            if (rental.totalRentalAmount - rental.totalDiscountAmount >= 1 || Number(rental.totalRepairationAmount || 0) > 0 || Number(rental.totalOvertimeAmount || 0) > 0 || Number(rental.totalDiscountAmount || 0) > 0) {
+                            if (hasReportableRentalCharges(rental) || (includeZeroRentals
+                                && Number(rental.totalRentalAmount || 0) === 0 && Number(rental.totalDiscountAmount || 0) === 0)) {
                                 tData.push(lineData);
                                 totalAmount +=  (rental.totalRentalAmount - rental.totalDiscountAmount);
                                 addDailyAmount(order.reportSettlementAt, rental.totalRentalAmount - rental.totalDiscountAmount);
@@ -328,6 +332,12 @@
                 document.getElementById('total').innerText = '查询失败，请重试';
             }
         })
+    }
+    function hasReportableRentalCharges(rental) {
+        return rental.totalRentalAmount - rental.totalDiscountAmount >= 1
+            || Number(rental.totalRepairationAmount || 0) > 0
+            || Number(rental.totalOvertimeAmount || 0) > 0
+            || Number(rental.totalDiscountAmount || 0) > 0;
     }
     function reportDateTime(order) {
         var prefix = order.reportSettlementSource === 'estimated' ? '约 ' : '';

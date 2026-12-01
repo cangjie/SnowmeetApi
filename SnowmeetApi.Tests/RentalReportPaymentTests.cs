@@ -40,17 +40,22 @@ public class RentalReportPaymentTests
                 new MiniSession { session_key = "test", session_type = "wechat_mini_openid", member_id = 8, valid = 1, expire_date = DateTime.Now.AddHours(1) });
             db.wepayKeys.Add(new WepayKey { id = 3, mch_id = "1604236346", mch_name = "old", key_serial = "", private_key = "", api_key = "" });
             db.order.AddRange(
-                new Order { id = 1, code = "CROSS", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 22, 12, 0, 0), biz_date = new DateTime(2026, 11, 21) },
+                new Order { id = 1, code = "CROSS", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, is_package = 1, close_date = new DateTime(2026, 11, 22, 12, 0, 0), biz_date = new DateTime(2026, 11, 21) },
                 new Order { id = 2, code = "NOREFUND", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 15, 0, 0), biz_date = new DateTime(2026, 11, 21) },
                 new Order { id = 3, code = "LATER", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 16, 0, 0), biz_date = new DateTime(2026, 11, 20) },
                 new Order { id = 4, code = "ESTIMATED", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 22, 12, 0, 0), biz_date = new DateTime(2026, 11, 21) },
-                new Order { id = 5, code = "PENDING", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 18, 0, 0), biz_date = new DateTime(2026, 11, 21) });
+                new Order { id = 5, code = "PENDING", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 18, 0, 0), biz_date = new DateTime(2026, 11, 21) },
+                new Order { id = 6, code = "PACKAGE_NONZERO", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, is_package = 1, close_date = new DateTime(2026, 11, 21, 19, 0, 0), biz_date = new DateTime(2026, 11, 21) });
+            db.rental.AddRange(new Rental { id = 41, order_id = 1, valid = 1, name = "次卡装备" },
+                new Rental { id = 42, order_id = 6, valid = 1, name = "有租金装备" });
+            db.rentalDetail.Add(new RentalDetail { id = 43, rental_id = 42, valid = 1, charge_type = "租金", amount = 80 });
             db.orderPayment.AddRange(
                 new OrderPayment { id = 11, order_id = 1, pay_method = "微信支付", status = "支付成功", amount = 2000, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 12, order_id = 2, pay_method = "现金", status = "支付成功", amount = 100, valid = 1 },
                 new OrderPayment { id = 13, order_id = 3, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 14, order_id = 4, pay_method = "支付宝", status = "支付成功", amount = 200, valid = 1 },
-                new OrderPayment { id = 15, order_id = 5, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 });
+                new OrderPayment { id = 15, order_id = 5, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
+                new OrderPayment { id = 16, order_id = 6, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 });
             db.orderPaymentRefund.AddRange(
                 new OrderPaymentRefund { id = 21, order_id = 1, payment_id = 11, amount = 1890, refund_id = "R1", state = 0, create_date = new DateTime(2026,11,21,22,17,3), update_date = new DateTime(2026,11,23) },
                 new OrderPaymentRefund { id = 22, order_id = 3, payment_id = 13, amount = 30, refund_id = "R2", state = 1, create_date = new DateTime(2026,11,21,9,0,0), update_date = new DateTime(2026,11,21,9,0,0) },
@@ -68,6 +73,8 @@ public class RentalReportPaymentTests
         using var oldResult = JsonDocument.Parse(await client.GetStringAsync(url));
         Assert.False(oldResult.RootElement.TryGetProperty("reportDateMode", out _));
         Assert.Equal(new[] { "LATER", "NOREFUND", "PENDING" }, oldResult.RootElement.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("code").GetString()).OrderBy(x => x).ToArray());
+        using var oldNextDay = JsonDocument.Parse(await client.GetStringAsync("/api/Rent/GetConfirmedRentOrder?sessionKey=test&startDate=2026-11-22&endDate=2026-11-22&includeOtherPaymentMethods=true"));
+        Assert.DoesNotContain(oldNextDay.RootElement.GetProperty("data").EnumerateArray(), o => o.GetProperty("code").GetString() == "CROSS");
         using var report = JsonDocument.Parse(await client.GetStringAsync(url + "&reportByRefundTime=true"));
         Assert.Equal("refund", report.RootElement.GetProperty("reportDateMode").GetString());
         var rows = report.RootElement.GetProperty("data").EnumerateArray().ToDictionary(x => x.GetProperty("code").GetString()!);

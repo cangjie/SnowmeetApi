@@ -8419,7 +8419,7 @@ namespace SnowmeetApi.Controllers
                 ? DateTime.MaxValue : endDate.Date.AddDays(1);
             List<int>? reportOrderIds = reportByRefundTime ? await reportDates.CandidateOrderIdsAsync(reportStart, reportEnd) : null;
             List<Models.Order> orders = (await _orderHelper.GetCommonOrders(null, shop, null, null, "租赁",
-                null, null, null, false, null, false, false, null, null,
+                null, null, null, false, null, reportByRefundTime ? null : false, false, null, null,
                 reportByRefundTime ? null : startDate, reportByRefundTime ? null : endDate,
                 reportOrderIds: reportOrderIds))
                 .OrderByDescending(o => o.biz_date).ToList();
@@ -8427,6 +8427,10 @@ namespace SnowmeetApi.Controllers
             for (int i = 0; i < orders.Count; i++)
             {
                 Models.Order order = orders[i];
+                // 复合订单原本被整体排除；仅为零租金租赁放开，保留其他复合订单的原有范围。
+                if (reportByRefundTime && order.is_package == 1
+                    && !order.rentals.Any(r => !r.entertain && r.totalRentalAmount == 0))
+                    continue;
                 for (int j = 0; j < order.orderShares.Count; j++)
                 {
                     OrderShare orderShare = order.orderShares[j];

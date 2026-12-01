@@ -75,6 +75,40 @@ test('租金全额减免的装备仍能显示减免金额', () => {
     assert.equal(p.context.tData[0][p.context.tHead.indexOf('减免')], '40.00');
 });
 
+test('零租金次卡订单仍显示，并且收款、退款和结余计入页面与导出', () => {
+    const p = page();
+    const order = normal('2026-10-28', [0], {
+        code: 'WT_ZL_261122_00002',
+        availablePayments: [{ pay_method: '微信支付', reportMerchantNumber: '1604236346', amount: 5000, refundedAmount: 3500 }]
+    });
+    p.query([order]);
+    const head = [...p.context.tHead];
+    const row = p.context.tData[0];
+    assert.equal(p.context.tData.length, 1);
+    assert.equal(row[head.indexOf('租金')], '0.00');
+    assert.equal(row[head.indexOf('微信支付收款')], '5000.00');
+    assert.equal(row[head.indexOf('微信支付退款')], '3500.00');
+    assert.equal(row[head.indexOf('微信支付结余')], '1500.00');
+    assert.match(p.elements.total.innerText, /总计：0\.00.*微信支付结余：1500\.00/);
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-28[^\n]*微信支付结余：1500\.00/);
+    p.context.download();
+    const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+    assert.match(csv, /WT_ZL_261122_00002/);
+    assert.match(csv, /5000\.00,3500\.00,1500\.00/);
+});
+
+test('零租金多件装备不重复统计支付，全额退款订单也显示', () => {
+    const p = page();
+    p.query([
+        normal('2026-10-28', [0, 0], { code: 'MULTI', availablePayments: [{ pay_method: '微信支付', amount: 100, refundedAmount: 60 }] }),
+        normal('2026-10-28', [0], { code: 'REFUNDED', availablePayments: [{ pay_method: '微信支付', amount: 30, refundedAmount: 30 }] })
+    ]);
+    const head = [...p.context.tHead], rows = Array.from(p.context.tData, row => [...row]);
+    assert.deepEqual(rows.map(r => r[head.indexOf('订单号')]), ['MULTI', 'MULTI', 'REFUNDED']);
+    assert.deepEqual(rows.map(r => r[head.indexOf('微信支付结余')]), ['40.00', '', '0.00']);
+    assert.match(p.elements.total.innerText, /微信支付结余：40\.00/);
+});
+
 test('跨日订单使用退款统计时间显示退租日期、结算日期及每日汇总', () => {
     const p = page();
     const o = normal('2026-10-22', [110], {
