@@ -13,6 +13,9 @@ public class WanlongTriggerCompatibilityTests
             .UseSqlServer("Server=localhost;Database=unused;User Id=unused;Password=unused;TrustServerCertificate=True")
             .Options;
         using var db = new ApplicationDBContext(options);
+        Assert.Equal("order", db.Model.FindEntityType(typeof(Order))!.GetTableName());
+        Assert.Equal("order_share", db.Model.FindEntityType(typeof(OrderShare))!.GetTableName());
+        Assert.Equal("payment_share", db.Model.FindEntityType(typeof(PaymentShare))!.GetTableName());
         Assert.False(db.Model.FindEntityType(typeof(Order))!.IsSqlOutputClauseUsed());
         Assert.False(db.Model.FindEntityType(typeof(OrderShare))!.IsSqlOutputClauseUsed());
         Assert.False(db.Model.FindEntityType(typeof(PaymentShare))!.IsSqlOutputClauseUsed());
