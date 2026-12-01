@@ -11,7 +11,8 @@ function page() {
         .map(match => match[1]).find(body => body.includes('function download()'));
     const elements = {};
     function element() {
-        return { innerText: '', innerHTML: '', children: [], disabled: false,
+        return { innerText: '', children: [], disabled: false,
+            set innerHTML(value) { this.children = []; },
             attributes: { setNamedItem() {} }, appendChild(child) { this.children.push(child); }, click() {} };
     }
     const body = { lastChild: null, appendChild(child) { this.lastChild = child; }, removeChild() {} };
@@ -27,7 +28,8 @@ function page() {
         $: { ajax(options) { request = options; context.lastRequestUrl = options.url; } } };
     vm.createContext(context);
     vm.runInContext(script, context);
-    return { context, elements, body, query(orders) { context.getData(); request.success({ data: orders }, 'success'); } };
+    return { context, elements, body, start() { context.getData(); return request; },
+        query(orders) { context.getData(); request.success({ data: orders }, 'success'); } };
 }
 
 function normal(date, amounts, extra = {}) {
@@ -70,6 +72,46 @@ test('租金全额减免的装备仍能显示减免金额', () => {
     p.query([order]);
     assert.equal(p.context.tData.length, 1);
     assert.equal(p.context.tData[0][p.context.tHead.indexOf('减免')], '40.00');
+});
+
+test('门店筛选对查询、明细、汇总和下载使用相同范围', () => {
+    const orders = [
+        normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' }),
+        normal('2026-10-28', [20], { code: 'WF', shop: '万龙服务中心' }),
+        normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' }),
+        normal('2026-10-28', [40], { code: 'OTHER', shop: '其他门店' })
+    ];
+    for (const [filter, shop, expected, total] of [
+        ['all', null, ['WT', 'WF', 'CL', 'OTHER'], '100.00'],
+        ['wanlong', '万龙体验中心,万龙服务中心', ['WT', 'WF'], '30.00'],
+        ['flagship', '崇礼旗舰店', ['CL'], '30.00']
+    ]) {
+        const p = page();
+        p.elements.shopFilter = { value: filter };
+        // 模拟接口因权限返回了超出所选门店的结果。
+        p.query(orders);
+        const params = new URL(p.context.lastRequestUrl, 'https://test.invalid').searchParams;
+        assert.equal(params.get('shop'), shop);
+        assert.deepEqual(Array.from(p.context.tData, row => row[2]), expected);
+        assert.match(p.elements.total.innerText, new RegExp('^总计：' + total));
+        p.context.download();
+        const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+        for (const order of orders) assert.equal(csv.includes(',' + order.code + ','), expected.includes(order.code));
+    }
+});
+
+test('切换门店后清除旧结果，并忽略迟到的旧查询', () => {
+    const p = page();
+    p.elements.shopFilter = { value: 'wanlong' };
+    p.query([normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })]);
+    const old = p.start();
+    p.elements.shopFilter.value = 'flagship';
+    const current = p.start();
+    assert.equal(p.elements.tBody.children.length, 0);
+    current.success({ data: [normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' })] }, 'success');
+    old.success({ data: [normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })] }, 'success');
+    assert.deepEqual(Array.from(p.context.tData, row => row[2]), ['CL']);
+    assert.match(p.elements.total.innerText, /^总计：30\.00/);
 });
 
 test('结算日期位于订单号之前，正常订单、临时订单和下载内容保持对齐', () => {

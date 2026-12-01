@@ -43,6 +43,11 @@
     <div class="row_view" style="align-items:center;justify-content:center; margin-top:20px">
         日期：从&nbsp;<input type="date" id="date_from" oninput="setDate()" />&nbsp;到&nbsp;<input type="date" id="date_to"
             oninput="setDate()" />
+        &nbsp;门店：<select id="shopFilter" onchange="getData()" aria-label="门店筛选">
+            <option value="all">全部</option>
+            <option value="wanlong">万龙</option>
+            <option value="flagship">旗舰</option>
+        </select>
         &nbsp;<button id="btn" onclick="getData()"> 查 询 </button>&nbsp;<button onclick="download()"> 下 载 </button>
     </div>
     <div id="total" ></div>
@@ -101,6 +106,7 @@
     var resultPaymentMethods = [];
     var resultStartDate = '';
     var resultEndDate = '';
+    var latestQueryId = 0;
     render();
 
     function getData() {
@@ -110,17 +116,26 @@
         tData = [];
         dailyAmounts = {};
         dailyPaymentAmounts = Object.create(null);
+        document.getElementById('tBody').innerHTML = '';
+        document.getElementById('total').innerText = '查询中……';
+        document.getElementById('dailyTotals').innerText = '';
         var queryStartDate = formatDate(startDate);
         var queryEndDate = formatDate(endDate);
+        var queryId = ++latestQueryId;
+        var shopSelection = document.getElementById('shopFilter').value;
+        var shopNames = shopSelection === 'wanlong' ? ['万龙体验中心', '万龙服务中心']
+            : shopSelection === 'flagship' ? ['崇礼旗舰店'] : [];
         var btnCtrl = document.getElementById('btn');
         btnCtrl.disabled = true;
         btnCtrl.innerText = "查询中……";
         var getUrl = '../../api/Rent/GetConfirmedRentOrder?sessionKey=' + encodeURIComponent(sessionKey)
             + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true';
+        if (shopNames.length) getUrl += '&shop=' + encodeURIComponent(shopNames.join(','));
         $.ajax({
             url: getUrl,
             type: 'GET',
             success: function (msg, status) {
+                if (queryId !== latestQueryId) return;
                 console.log('get data msg', msg)
                 console.log('get data status', status)
                 btnCtrl.disabled = false;
@@ -140,6 +155,7 @@
                 var otherPaymentMethods = new Set();
                 for (var i = 0; i < orders.length; i++) {
                     var order = orders[i];
+                    if (shopNames.length && shopNames.indexOf((order.shop || '').trim()) < 0) continue;
                     var firstRowIndex = tData.length;
                     if (order.rentals != null && order.rentals.length > 0) {
                         for (var j = 0; j < order.rentals.length; j++) {
@@ -305,9 +321,11 @@
                 console.log('get head', tHead);
                 render();
             },
-            finally: function (msg, status) {
+            error: function () {
+                if (queryId !== latestQueryId) return;
                 btnCtrl.disabled = false;
                 btnCtrl.innerText = " 查 询 ";
+                document.getElementById('total').innerText = '查询失败，请重试';
             }
         })
     }
