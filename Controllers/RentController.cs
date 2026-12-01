@@ -6256,6 +6256,18 @@ namespace SnowmeetApi.Controllers
                 rental.entertain = entertain;
                 rental.update_date = DateTime.Now;
                 _db.rental.Entry(rental).State = EntityState.Modified;
+                if (entertain)
+                {
+                    Models.Order sourceOrder = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == rental.order_id);
+                    if (sourceOrder != null && WanlongDecemberShareService.Applies(sourceOrder) && !sourceOrder.hide)
+                    {
+                        sourceOrder.hide = true;
+                        _db.order.Attach(sourceOrder);
+                        _db.order.Entry(sourceOrder).Property(o => o.hide).IsModified = true;
+                        await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("Order", "hide", sourceOrder.id,
+                            "万龙租赁设为招待", null, staff.id, "0", "1", "租赁项目设为招待，订单保持隐匿"));
+                    }
+                }
                 await _db.SaveChangesAsync();
             }
             return Ok(new ApiResult<Models.Rental?>() { code = 0, message = "", data = await GetRental(rentalId) });

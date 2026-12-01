@@ -388,6 +388,11 @@ namespace SnowmeetApi.Controllers
         public async Task<SnowmeetApi.Models.Order> UpdateOrder(SnowmeetApi.Models.Order order, int? memberId, int? staffId, string scene)
         {
             SnowmeetApi.Models.Order oriOrder = await GetOrder(order.id);
+            // 万龙未关单订单、招待单和测试单不能由普通订单更新意外解除隐匿。
+            if (oriOrder != null && WanlongDecemberShareService.Applies(oriOrder)
+                && (oriOrder.closed == 0 || WanlongDecemberShareService.AlwaysHidden(oriOrder)
+                    || WanlongDecemberShareService.AlwaysHidden(order)))
+                order.hide = true;
             if (order.code == null && order.valid == 1)
             {
                 await GenerateOrderCode(order);

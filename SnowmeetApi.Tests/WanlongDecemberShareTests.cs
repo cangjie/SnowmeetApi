@@ -286,4 +286,32 @@ public class WanlongDecemberShareTests
         Assert.True(result.can_not_share);
         Assert.Null(result.submit_time);
     }
+
+    [Fact]
+    public async Task Marking_a_closed_rental_as_entertainment_hides_its_order()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        await ShareFixture.AddStaffSessionAsync(db, 30, 300, "manager-session");
+        var response = await new RentController(db, ShareFixture.Config, ShareFixture.Http)
+            .SetRentalEntertainByStaff(2, true, "设为招待", "manager-session");
+        var result = Assert.IsType<ApiResult<Rental?>>(Assert.IsType<OkObjectResult>(response.Result).Value);
+        Assert.Equal(0, result.code);
+        db.ChangeTracker.Clear();
+        Assert.True((await db.order.AsNoTracking().SingleAsync(o => o.id == 1)).hide);
+    }
+
+    [Fact]
+    public async Task Updating_a_december_order_as_test_cannot_leave_it_visible()
+    {
+        await using var db = await SetupAsync();
+        await ProcessAsync(db);
+        var controller = new OrderController(db, ShareFixture.Config, ShareFixture.Http);
+        var order = await controller.GetOrder(1);
+        order.is_test = 1;
+        order.hide = false;
+        await controller.UpdateOrder(order, null, 1, "设为测试");
+        db.ChangeTracker.Clear();
+        Assert.True((await db.order.AsNoTracking().SingleAsync(o => o.id == 1)).hide);
+    }
 }

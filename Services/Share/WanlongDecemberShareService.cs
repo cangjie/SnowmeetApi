@@ -21,11 +21,13 @@ public sealed class WanlongDecemberShareService(ApplicationDBContext db)
     public static bool Applies(Order order) => order.valid == 1 && order.type == "租赁"
         && order.create_date >= Start && WanlongShareRules.IsWanlongShop(order.shop);
 
+    public static bool AlwaysHidden(Order order) => order.is_test != 0 || order.entertain == 1
+        || (order.pay_option ?? "").Trim() == "招待" || (order.rentals ?? new List<Rental>()).Any(r => r.entertain);
+
     public async Task<bool> EligibleAsync(Order order, DateTime closedAt)
     {
         if (!Applies(order)) return false;
-        if (order.is_test != 0 || order.entertain == 1 || (order.pay_option ?? "").Trim() == "招待"
-            || (order.rentals ?? new List<Rental>()).Any(r => r.entertain)) return false;
+        if (AlwaysHidden(order)) return false;
         if ((order.rentals ?? new List<Rental>()).Any(r => r.use_card || r.coach_card_id != null)) return false;
         if ((order.pay_option ?? "").Contains("次卡") || (order.pay_option ?? "").Contains("季卡")) return false;
         var payments = (order.payments ?? new List<OrderPayment>())
