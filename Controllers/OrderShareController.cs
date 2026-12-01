@@ -36,6 +36,9 @@ namespace SnowmeetApi.Controllers
             {
                 return null;
             }
+            if (WanlongDecemberShareService.Applies(order))
+                return await _db.orderShare.AsNoTracking().Where(s => s.valid && s.order_id == order.id
+                    && s.relation_id == WanlongShareRules.WanlongRelationId).ToListAsync();
             List<OrderPayment> paymentsWithShare = await _db.orderPayment
                 .Where(p => p.order_id == order.id && p.valid == 1 && p.status == "支付成功")
                 .Include(p => p.paymentShares.Where(s => s.valid)).AsNoTracking().ToListAsync();
@@ -87,6 +90,9 @@ namespace SnowmeetApi.Controllers
         [NonAction]
         public async Task<List<PaymentShare>> CreatePaymentShare(OrderShare orderShare)
         {
+            if (orderShare.share_method == WanlongDecemberShareService.AutoMethod
+                || orderShare.share_method == WanlongDecemberShareService.ManualMethod)
+                return await _db.paymentShare.AsNoTracking().Where(p => p.valid && p.share_id == orderShare.id).ToListAsync();
             if (orderShare.share_method == ShareWorkflowRules.Bank) return new List<PaymentShare>();
             if (orderShare.share_method != null)
             {
@@ -213,6 +219,23 @@ namespace SnowmeetApi.Controllers
                     || !current.orderShare.valid || current.orderShare.batch_id != null || current.orderShare.order == null)
                     return current ?? share;
                 OrderShare orderShare = current.orderShare;
+                if (orderShare.share_method == WanlongDecemberShareService.ManualMethod) return current;
+                if (orderShare.share_method == WanlongDecemberShareService.AutoMethod)
+                {
+                    if (orderShare.plan_date == null || orderShare.plan_date.Value.Date > DateTime.Today) return current;
+                    Models.Order checkedOrder = await new OrderController(_db, _config, _http).GetOrder(orderShare.order_id);
+                    string? problem = await new WanlongDecemberShareService(_db).AutoProblemAsync(checkedOrder, orderShare, current);
+                    if (problem != null)
+                    {
+                        current.can_not_share = true;
+                        current.memo = problem;
+                        current.update_date = DateTime.Now;
+                        _db.paymentShare.Entry(current).State = EntityState.Modified;
+                        await _db.SaveChangesAsync();
+                        await tx.CommitAsync();
+                        return current;
+                    }
+                }
                 bool systemTicket = orderShare.order.type == "雪票" && orderShare.amount == 1 && orderShare.share_method == null;
                 // 已生成但尚未提交的员工雪票分账，也必须在提交时重新核对是否在职。
                 if (systemTicket && orderShare.relation?.staff_id is int staffId
@@ -364,6 +387,11 @@ namespace SnowmeetApi.Controllers
                      && s.orderShare.order.type == "租赁"
                      && (s.orderShare.order.shop == "万龙体验中心" || s.orderShare.order.shop == "万龙服务中心")
                      && s.orderShare.order.close_date != null && s.orderShare.order.close_date.Value.Date <= shareDate.Date)
+                    || (s.orderShare.relation_id == WanlongShareRules.WanlongRelationId
+                        && s.orderShare.share_method == WanlongDecemberShareService.AutoMethod
+                        && s.orderShare.plan_date != null && s.orderShare.order.closed == 1
+                        && s.orderShare.order.type == "租赁"
+                        && (s.orderShare.order.shop.Trim() == "万龙体验中心" || s.orderShare.order.shop.Trim() == "万龙服务中心"))
                     || (distributorRelations.Contains(s.orderShare.relation_id) && s.orderShare.approved_at != null
                         && s.orderShare.approved_by_staff_id != null
                         && (s.orderShare.share_method == ShareWorkflowRules.Auto || (s.orderShare.share_method == null && s.orderShare.auto_share)))))

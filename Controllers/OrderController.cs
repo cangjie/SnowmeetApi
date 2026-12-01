@@ -6,6 +6,7 @@ using SnowmeetApi.Data;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Models;
 using SnowmeetApi.Services;
+using SnowmeetApi.Services.Share;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -870,6 +871,7 @@ namespace SnowmeetApi.Controllers
             order.valid = 1;
             order.biz_date = DateTime.Now;
             order.create_date = DateTime.Now;
+            if (WanlongDecemberShareService.Applies(order)) order.hide = true;
             if (order.shop == null || order.shop.Trim().Equals(""))
             {
                 return Ok(new ApiResult<Models.Order?>()
@@ -3756,6 +3758,7 @@ namespace SnowmeetApi.Controllers
             order.update_date = DateTime.Now;
             order.staff_id = staff.id;
             order.paying_amount = paidAmount;
+            if (WanlongDecemberShareService.Applies(order)) order.hide = true;
             await GenerateOrderCode(order);
             _db.order.Entry(order).State = EntityState.Modified;
             await _db.SaveChangesAsync();

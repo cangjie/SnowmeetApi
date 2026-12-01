@@ -16,6 +16,7 @@
     <script type="text/javascript" src="../../js/bootstrap.js"></script>
     <script type="text/javascript" src="../../js/util.js"></script>
     <script type="text/javascript" src="../../js/get_sessionkey.js?rnd=dfsdf" +></script>
+    <script type="text/javascript" src="wl_share_breakdown.js?v=20261201"></script>
     <script type="text/javascript">//alert(sessionKey);</script>
     <style>
         td {
@@ -179,22 +180,12 @@
                                     lineSumData[k] = order.totalRentalSummaryAmount.toFixed(2);
                                     break;
                                 case 8:
-                                    if (order.orderShares == null || order.orderShares.length == 0) {
-                                        lineSumData[k] = (order.totalRentalSummaryAmount * 0.5).toFixed(2);
-                                        needToShare += parseFloat(lineSumData[k])
-                                    }
-                                    else {
-                                        lineSumData[k] = 0;
-                                    }
+                                    lineSumData[k] = wlShareBreakdown(order).manual.toFixed(2);
+                                    needToShare += parseFloat(lineSumData[k]);
                                     break;
                                 case 9:
-                                    if (order.orderShares == null || order.orderShares.length == 0) {
-                                        lineSumData[k] = 0;
-                                    }
-                                    else {
-                                        lineSumData[k] = order.totalShareAmount.toFixed(2);
-                                        needToShare += parseFloat(lineSumData[k])
-                                    }
+                                    lineSumData[k] = wlShareBreakdown(order).system.toFixed(2);
+                                    needToShare += parseFloat(lineSumData[k]);
                                     break;
                                 case 10:
                                     if (order.orderShares == null || order.orderShares.length == 0) {
@@ -234,7 +225,7 @@
                                                     lineShareData[m] = formatDate(new Date(pShare.response_time));
                                                     break;
                                                 case 6:
-                                                    lineShareData[m] = pShare.out_trade_no;
+                                                    lineShareData[m] = wlShareTradeLabel(order.orderShares[k], pShare);
                                                     break;
                                                 case 8:
                                                     if (pShare.payment.pay_method != '微信支付' && pShare.payment.pay_method != '支付宝') {

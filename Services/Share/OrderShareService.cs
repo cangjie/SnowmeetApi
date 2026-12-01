@@ -245,6 +245,8 @@ public sealed class OrderShareService(ApplicationDBContext db, IConfiguration co
             OrderPayment? payment = payments.FirstOrDefault(p => p.id == row.payment_id);
             if (payment == null) continue;
             OrderShare share = shares.First(s => s.id == row.share_id);
+            if (share.share_method == WanlongDecemberShareService.AutoMethod || share.share_method == WanlongDecemberShareService.ManualMethod)
+                continue; // 新万龙分账在提交时重新验证，不套用旧的“一律不自动分”标志。
             if (share.batch_id != null || (ticket && share.share_method == null && share.amount == 1)) continue;
             string? problem = relations.TryGetValue(share.relation_id, out OrderShareRelation? relation)
                 ? ShareReceiverRules.Problem(relation, relation.binds ?? new List<ShareRelationBind>(), payment.pay_method) : null;

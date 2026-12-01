@@ -94,6 +94,21 @@ public class ManualCloseRentOrderTests
     // ---------------- 关单接口 ----------------
 
     [Fact]
+    public async Task 十二月万龙租赁手动关单_应用新的自动和手动分账规则()
+    {
+        await using var f = await Fixture.Create(paid: 180, refunded: 0, rent: 180, shop: "万龙体验中心");
+        var order = await f.Db.order.SingleAsync(o => o.id == 1);
+        order.create_date = new DateTime(2026, 12, 1); order.hide = true;
+        f.Db.order.Update(order); await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear();
+        var result = await f.Close("staff-session");
+        Assert.Equal(0, result.code);
+        Assert.False((await f.Db.order.AsNoTracking().SingleAsync(o => o.id == 1)).hide);
+        var shares = await f.Db.orderShare.AsNoTracking().Where(s => s.valid && s.relation_id == 4).ToListAsync();
+        Assert.Contains(shares, s => s.share_method == "wl_auto" && s.amount == 54);
+        Assert.Contains(shares, s => s.share_method == "wl_manual" && s.amount == 36);
+    }
+
+    [Fact]
     public async Task 店员关单_订单变成了结关闭_记下关闭时间和员工()
     {
         await using var f = await Fixture.Create(paid: 500, refunded: 430, rent: 70);

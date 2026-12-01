@@ -11,6 +11,7 @@ using SnowmeetApi.Data;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Services.CoachPlatform;
 using SnowmeetApi.Services.Rent;
+using SnowmeetApi.Services.Share;
 using SnowmeetApi.Services.Tickets;
 using SnowmeetApi.Services;
 using SnowmeetApi.Models;
@@ -4333,6 +4334,9 @@ namespace SnowmeetApi.Controllers
             }
             if (order.id == 0)
             {
+                if (order.type == "租赁" && WanlongShareRules.IsWanlongShop(order.shop)
+                    && DateTime.Now >= WanlongDecemberShareService.Start)
+                    order.hide = true;
                 if (!isTest && _httpContextAccessor.HttpContext.Request.Host.Value != null
                 && _httpContextAccessor.HttpContext.Request.Host.Value.Equals("mini.snowmeet.top"))
                 {
@@ -4372,6 +4376,12 @@ namespace SnowmeetApi.Controllers
             }
             else
             {
+                // 草稿保存的客户端数据不能覆盖服务端设置的隐匿状态。
+                var savedOrder = await _db.order.AsNoTracking().Where(o => o.id == order.id)
+                    .Select(o => new { o.type, o.shop, o.create_date, o.valid, o.hide }).FirstOrDefaultAsync();
+                if (savedOrder != null && savedOrder.type == "租赁" && savedOrder.create_date >= WanlongDecemberShareService.Start
+                    && WanlongShareRules.IsWanlongShop(savedOrder.shop))
+                    order.hide = savedOrder.valid == 0 || savedOrder.hide;
                 if (verified != prevVerified)
                 {
                     await _db.coreDataModLog.AddAsync(
@@ -8573,6 +8583,11 @@ namespace SnowmeetApi.Controllers
         {
             try
             {
+                if (WanlongDecemberShareService.Applies(order))
+                {
+                    await new WanlongDecemberShareService(_db).ProcessAtCloseAsync(order, DateTime.Now);
+                    return;
+                }
                 if (order.type == "租赁" && WanlongShareRules.IsWanlongShop(order.shop) && order.hide == false
                     && order.paidAmount > 0)
                 {
