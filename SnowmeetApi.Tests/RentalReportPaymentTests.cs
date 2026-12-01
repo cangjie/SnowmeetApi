@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SnowmeetApi.Controllers;
 using SnowmeetApi.Data;
 using SnowmeetApi.Models;
+using wechat_miniapp_base.Models;
 
 namespace SnowmeetApi.Tests;
 
@@ -42,8 +43,9 @@ public class RentalReportPaymentTests
                 new Order { id = 1, code = "WECHAT", type = "租赁", shop = "测试店", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 4), biz_date = new DateTime(2026, 11, 4) },
                 new Order { id = 2, code = "CASH", type = "租赁", shop = "测试店", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 4), biz_date = new DateTime(2026, 11, 4) });
             db.orderPayment.AddRange(
-                new OrderPayment { id = 11, order_id = 1, pay_method = "微信支付", status = "支付成功", amount = 100, valid = 1 },
+                new OrderPayment { id = 11, order_id = 1, pay_method = "微信支付", status = "支付成功", amount = 100, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 12, order_id = 2, pay_method = "现金", status = "支付成功", amount = 200, valid = 1 });
+            db.wepayKeys.Add(new WepayKey { id = 3, mch_id = "1604236346", mch_name = "old", key_serial = "", private_key = "secret", api_key = "secret" });
             db.Set<OrderPaymentRefund>().AddRange(
                 new OrderPaymentRefund { id = 13, order_id = 2, payment_id = 12, amount = 40, state = 1, refund_id = "" },
                 new OrderPaymentRefund { id = 14, order_id = 2, payment_id = 12, amount = 30, state = 0, refund_id = "accepted" },
@@ -54,6 +56,7 @@ public class RentalReportPaymentTests
         const string url = "/api/Rent/GetConfirmedRentOrder?sessionKey=test&startDate=2026-11-04&endDate=2026-11-04";
         using var oldResult = JsonDocument.Parse(await client.GetStringAsync(url));
         Assert.Equal(new[] { "WECHAT" }, oldResult.RootElement.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("code").GetString()).ToArray());
+        Assert.False(oldResult.RootElement.GetProperty("data")[0].GetProperty("availablePayments")[0].TryGetProperty("reportMerchantNumber", out _));
         using var reportResult = JsonDocument.Parse(await client.GetStringAsync(url + "&includeOtherPaymentMethods=true"));
         var orders = reportResult.RootElement.GetProperty("data").EnumerateArray().ToArray();
         Assert.Equal(2, orders.Length);
@@ -62,5 +65,9 @@ public class RentalReportPaymentTests
         Assert.Equal("现金", payment.GetProperty("pay_method").GetString());
         Assert.Equal(200, payment.GetProperty("amount").GetDouble());
         Assert.Equal(70, payment.GetProperty("refundedAmount").GetDouble());
+        using var merchantResult = JsonDocument.Parse(await client.GetStringAsync(url + "&includeOtherPaymentMethods=true&includePaymentMerchant=true"));
+        var wechat = merchantResult.RootElement.GetProperty("data").EnumerateArray().Single(x => x.GetProperty("code").GetString() == "WECHAT");
+        Assert.Equal("1604236346", wechat.GetProperty("availablePayments")[0].GetProperty("reportMerchantNumber").GetString());
+        Assert.DoesNotContain("secret", merchantResult.RootElement.ToString());
     }
 }

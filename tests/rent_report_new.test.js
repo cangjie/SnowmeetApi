@@ -36,6 +36,42 @@ function normal(date, amounts, extra = {}) {
             totalRentalAmount: amount, totalDiscountAmount: 0 })), ...extra };
 }
 
+test('赔偿、超时费、减免及混合支付方式显示在明细和 CSV 中', () => {
+    const p = page();
+    const order = normal('2026-10-28', [100, 0], { availablePayments: [
+        { pay_method: '微信支付', reportMerchantNumber: '1604236346', amount: 50 },
+        { pay_method: '微信支付', reportMerchantNumber: '1234567890', amount: 40 },
+        { pay_method: '微信支付', reportMerchantNumber: null, amount: 10 },
+        { pay_method: '现金', amount: 20 }
+    ] });
+    Object.assign(order.rentals[0], { totalRepairationAmount: 30, totalOvertimeAmount: 10, totalDiscountAmount: 5 });
+    Object.assign(order.rentals[1], { totalRepairationAmount: 20, totalOvertimeAmount: 0, totalDiscountAmount: 0 });
+    p.query([order]);
+    const h = [...p.context.tHead], rows = p.context.tData;
+    const value = (row, title) => row[h.indexOf(title)];
+    assert.equal(rows.length, 2);
+    assert.equal(value(rows[0], '赔偿'), '30.00');
+    assert.equal(value(rows[0], '超时费'), '10.00');
+    assert.equal(value(rows[0], '减免'), '5.00');
+    assert.equal(value(rows[0], '租金'), '95.00');
+    assert.equal(value(rows[1], '赔偿'), '20.00');
+    assert.equal(value(rows[0], '支付方式'), '微信旧、微信新、微信（商户未知）、现金');
+    assert.equal(value(rows[1], '支付方式'), value(rows[0], '支付方式'));
+    assert.match(p.context.lastRequestUrl, /includePaymentMerchant=true/);
+    p.context.download();
+    const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+    assert.match(csv, /微信旧、微信新、微信（商户未知）、现金/);
+});
+
+test('租金全额减免的装备仍能显示减免金额', () => {
+    const p = page();
+    const order = normal('2026-10-28', [40]);
+    order.rentals[0].totalDiscountAmount = 40;
+    p.query([order]);
+    assert.equal(p.context.tData.length, 1);
+    assert.equal(p.context.tData[0][p.context.tHead.indexOf('减免')], '40.00');
+});
+
 test('结算日期位于订单号之前，正常订单、临时订单和下载内容保持对齐', () => {
     const p = page();
     p.query([normal('2026-10-28', [70]), {

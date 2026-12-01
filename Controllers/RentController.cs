@@ -8395,7 +8395,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Models.Order>?>>> GetConfirmedRentOrder(string shop,
             DateTime startDate, DateTime endDate, string sessionKey, string sessionType = "wechat_mini_openid",
-            bool includeOtherPaymentMethods = false)
+            bool includeOtherPaymentMethods = false, bool includePaymentMerchant = false)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff.title_level == 50)
@@ -8440,6 +8440,17 @@ namespace SnowmeetApi.Controllers
                         }
                     }
                 }
+            }
+            if (includePaymentMerchant)
+            {
+                var merchantIds = confirmedOrders.SelectMany(o => o.availablePayments)
+                    .Where(p => p.pay_method != null && p.pay_method.Trim() == "微信支付" && p.mch_id.HasValue)
+                    .Select(p => p.mch_id!.Value).Distinct().ToList();
+                var merchants = await _db.wepayKeys.AsNoTracking().Where(k => merchantIds.Contains(k.id))
+                    .Select(k => new { k.id, k.mch_id }).ToDictionaryAsync(k => k.id, k => k.mch_id);
+                foreach (var payment in confirmedOrders.SelectMany(o => o.availablePayments))
+                    if (payment.pay_method?.Trim() == "微信支付" && payment.mch_id.HasValue && merchants.TryGetValue(payment.mch_id.Value, out var number))
+                        payment.reportMerchantNumber = number;
             }
             return Ok(new ApiResult<List<Models.Order>>()
             {

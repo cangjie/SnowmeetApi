@@ -48,6 +48,7 @@
     <div id="total" ></div>
     <div id="dailyTotals" style="white-space: pre-line;"></div>
     <div style="color:#555;font-size:14px">退款按系统记录统计：状态为成功或已有渠道退款单号；结余＝收款－退款。</div>
+    <div style="color:#555;font-size:14px">租金列沿用原口径，已扣除减免；赔偿、超时费和减免为单独展示的明细，减免包含赔偿减免。</div>
     <div style="text-align:center;display:flex;justify-content:left;margin-top:50px;overflow-x:auto;width:100%">
         <table style="border:solid;border-width:1px;width:100%;min-width:max-content">
             <thead>
@@ -91,7 +92,7 @@
         var text = value == null ? '' : String(value);
         return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
     }
-    var tHeadTemplate = ['序号', '结算日期', '订单号', '订单类型', '商品名称','订单日期','订单时间', '起租日期', '退租日期', '租金'];
+    var tHeadTemplate = ['序号', '结算日期', '订单号', '订单类型', '商品名称','订单日期','订单时间', '起租日期', '退租日期', '租金', '赔偿', '超时费', '减免', '支付方式'];
     var tHead = tHeadTemplate.slice();
     var tData = [];
     var totalAmount = 0;
@@ -115,7 +116,7 @@
         btnCtrl.disabled = true;
         btnCtrl.innerText = "查询中……";
         var getUrl = '../../api/Rent/GetConfirmedRentOrder?sessionKey=' + encodeURIComponent(sessionKey)
-            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true';
+            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true';
         $.ajax({
             url: getUrl,
             type: 'GET',
@@ -180,12 +181,24 @@
                                         var amount = rental.totalRentalAmount - rental.totalDiscountAmount;
                                         lineData[k] = amount.toFixed(2);
                                         break;
+                                    case '赔偿':
+                                        lineData[k] = Number(rental.totalRepairationAmount || 0).toFixed(2);
+                                        break;
+                                    case '超时费':
+                                        lineData[k] = Number(rental.totalOvertimeAmount || 0).toFixed(2);
+                                        break;
+                                    case '减免':
+                                        lineData[k] = Number(rental.totalDiscountAmount || 0).toFixed(2);
+                                        break;
+                                    case '支付方式':
+                                        lineData[k] = paymentLabels(order.availablePayments || []);
+                                        break;
                                     default:
                                         break;
                                 }
 
                             }
-                            if (rental.totalRentalAmount - rental.totalDiscountAmount >= 1) {
+                            if (rental.totalRentalAmount - rental.totalDiscountAmount >= 1 || Number(rental.totalRepairationAmount || 0) > 0 || Number(rental.totalOvertimeAmount || 0) > 0 || Number(rental.totalDiscountAmount || 0) > 0) {
                                 tData.push(lineData);
                                 totalAmount +=  (rental.totalRentalAmount - rental.totalDiscountAmount);
                                 addDailyAmount(order.close_date, rental.totalRentalAmount - rental.totalDiscountAmount);
@@ -232,6 +245,14 @@
                                 case '租金':
                                     var amount = order.paidAmount - order.refundAmount;
                                     lineData[k] = amount.toFixed(2);
+                                    break;
+                                case '赔偿':
+                                case '超时费':
+                                case '减免':
+                                    lineData[k] = '--';
+                                    break;
+                                case '支付方式':
+                                    lineData[k] = paymentLabels(order.availablePayments || []);
                                     break;
                                 default:
                                     break;
@@ -289,6 +310,18 @@
                 btnCtrl.innerText = " 查 询 ";
             }
         })
+    }
+    function paymentLabels(payments) {
+        var labels = [];
+        payments.forEach(function (payment) {
+            var method = (payment.pay_method || '').trim() || '未标明支付方式';
+            if (method === '微信支付') {
+                var merchant = String(payment.reportMerchantNumber || '').trim();
+                method = !merchant ? '微信（商户未知）' : merchant === '1604236346' ? '微信旧' : '微信新';
+            }
+            if (labels.indexOf(method) < 0) labels.push(method);
+        });
+        return labels.join('、');
     }
     function summarizePayments(payments) {
         var totals = Object.create(null);

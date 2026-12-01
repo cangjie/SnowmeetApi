@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 using System.Threading.Tasks;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using SnowmeetApi.Models.Users;
 
@@ -28,6 +29,9 @@ namespace SnowmeetApi.Models
         public string? status { get; set; } = "待支付";
         public string? out_trade_no { get; set; }
         public int? mch_id { get; set; }
+        [NotMapped]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? reportMerchantNumber { get; set; }
         public string? open_id { get; set; }
         public string? open_id_type {get; set;}
         public int? member_id {get; set;}
