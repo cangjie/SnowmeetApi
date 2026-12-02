@@ -45,7 +45,9 @@ public class RentalReportPaymentTests
                 new Order { id = 3, code = "LATER", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 16, 0, 0), biz_date = new DateTime(2026, 11, 20) },
                 new Order { id = 4, code = "ESTIMATED", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 22, 12, 0, 0), biz_date = new DateTime(2026, 11, 21) },
                 new Order { id = 5, code = "PENDING", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, close_date = new DateTime(2026, 11, 21, 18, 0, 0), biz_date = new DateTime(2026, 11, 21) },
-                new Order { id = 6, code = "PACKAGE_NONZERO", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, is_package = 1, close_date = new DateTime(2026, 11, 21, 19, 0, 0), biz_date = new DateTime(2026, 11, 21) });
+                new Order { id = 6, code = "PACKAGE_NONZERO", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, is_package = 1, close_date = new DateTime(2026, 11, 21, 19, 0, 0), biz_date = new DateTime(2026, 11, 21) },
+                new Order { id = 7, code = "HIDDEN", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, hide = true, close_date = new DateTime(2026, 11, 21, 18, 0, 0), biz_date = new DateTime(2026, 11, 21) },
+                new Order { id = 8, code = "TEST", type = "租赁", shop = "万龙体验中心", valid = 1, closed = 1, is_test = 1, hide = true, close_date = new DateTime(2026, 11, 21, 18, 0, 0), biz_date = new DateTime(2026, 11, 21) });
             db.rental.AddRange(new Rental { id = 41, order_id = 1, valid = 1, name = "次卡装备" },
                 new Rental { id = 42, order_id = 6, valid = 1, name = "有租金装备" });
             db.rentalDetail.Add(new RentalDetail { id = 43, rental_id = 42, valid = 1, charge_type = "租金", amount = 80 });
@@ -55,7 +57,9 @@ public class RentalReportPaymentTests
                 new OrderPayment { id = 13, order_id = 3, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 14, order_id = 4, pay_method = "支付宝", status = "支付成功", amount = 200, valid = 1 },
                 new OrderPayment { id = 15, order_id = 5, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
-                new OrderPayment { id = 16, order_id = 6, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 });
+                new OrderPayment { id = 16, order_id = 6, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
+                new OrderPayment { id = 17, order_id = 7, pay_method = "微信支付", status = "支付成功", amount = 500, valid = 1, mch_id = 3 },
+                new OrderPayment { id = 18, order_id = 8, pay_method = "微信支付", status = "支付成功", amount = 1, valid = 1, mch_id = 3 });
             db.orderPaymentRefund.AddRange(
                 new OrderPaymentRefund { id = 21, order_id = 1, payment_id = 11, amount = 1890, refund_id = "R1", state = 0, create_date = new DateTime(2026,11,21,22,17,3), update_date = new DateTime(2026,11,23) },
                 new OrderPaymentRefund { id = 22, order_id = 3, payment_id = 13, amount = 30, refund_id = "R2", state = 1, create_date = new DateTime(2026,11,21,9,0,0), update_date = new DateTime(2026,11,21,9,0,0) },
@@ -87,6 +91,10 @@ public class RentalReportPaymentTests
         Assert.Equal("estimated", rows["ESTIMATED"].GetProperty("reportSettlementSource").GetString());
         Assert.Equal(new DateTime(2026,11,21,18,0,0), rows["PENDING"].GetProperty("reportSettlementAt").GetDateTime());
         Assert.Equal("closed", rows["PENDING"].GetProperty("reportSettlementSource").GetString());
+        using var withHidden = JsonDocument.Parse(await client.GetStringAsync(url + "&reportByRefundTime=true&includeHidden=true&includePackageOrders=true"));
+        var hiddenRows = withHidden.RootElement.GetProperty("data").EnumerateArray().ToDictionary(x => x.GetProperty("code").GetString()!);
+        Assert.Equal(new[] { "CROSS", "ESTIMATED", "HIDDEN", "NOREFUND", "PACKAGE_NONZERO", "PENDING" }, hiddenRows.Keys.OrderBy(x => x).ToArray());
+        Assert.Equal(500, hiddenRows["HIDDEN"].GetProperty("availablePayments")[0].GetProperty("amount").GetDouble());
     }
 
     [Fact]

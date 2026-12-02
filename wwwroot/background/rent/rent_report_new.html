@@ -130,7 +130,7 @@
         btnCtrl.disabled = true;
         btnCtrl.innerText = "查询中……";
         var getUrl = '../../api/Rent/GetConfirmedRentOrder?sessionKey=' + encodeURIComponent(sessionKey)
-            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true&reportByRefundTime=true';
+            + '&startDate=' + queryStartDate + '&endDate=' + queryEndDate + '&includeOtherPaymentMethods=true&includePaymentMerchant=true&reportByRefundTime=true&includeHidden=true&includePackageOrders=true';
         if (shopNames.length) getUrl += '&shop=' + encodeURIComponent(shopNames.join(','));
         $.ajax({
             url: getUrl,

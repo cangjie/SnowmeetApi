@@ -75,6 +75,19 @@ test('租金全额减免的装备仍能显示减免金额', () => {
     assert.equal(p.context.tData[0][p.context.tHead.indexOf('减免')], '40.00');
 });
 
+test('租赁报表请求隐匿订单并将其计入汇总和下载', () => {
+    const p = page();
+    const order = normal('2026-10-28', [180], { code: 'HIDDEN', hide: true,
+        availablePayments: [{ pay_method: '微信支付', amount: 5000, refundedAmount: 4820 }] });
+    p.query([order]);
+    assert.match(p.context.lastRequestUrl, /[?&]includeHidden=true(?:&|$)/);
+    assert.match(p.context.lastRequestUrl, /[?&]includePackageOrders=true(?:&|$)/);
+    assert.match(p.elements.total.innerText, /微信支付结余：180\.00/);
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-28[^\n]*微信支付结余：180\.00/);
+    p.context.download();
+    assert.match(decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(',')), /HIDDEN/);
+});
+
 test('零租金次卡订单仍显示，并且收款、退款和结余计入页面与导出', () => {
     const p = page();
     const order = normal('2026-10-28', [0], {

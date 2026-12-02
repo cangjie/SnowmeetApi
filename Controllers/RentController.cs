@@ -8421,7 +8421,8 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Models.Order>?>>> GetConfirmedRentOrder(string shop,
             DateTime startDate, DateTime endDate, string sessionKey, string sessionType = "wechat_mini_openid",
-            bool includeOtherPaymentMethods = false, bool includePaymentMerchant = false, bool reportByRefundTime = false)
+            bool includeOtherPaymentMethods = false, bool includePaymentMerchant = false, bool reportByRefundTime = false,
+            bool includeHidden = false, bool includePackageOrders = false)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff.title_level == 50)
@@ -8453,8 +8454,8 @@ namespace SnowmeetApi.Controllers
             for (int i = 0; i < orders.Count; i++)
             {
                 Models.Order order = orders[i];
-                // 复合订单原本被整体排除；仅为零租金租赁放开，保留其他复合订单的原有范围。
-                if (reportByRefundTime && order.is_package == 1
+                // 保留旧报表的复合订单范围；租赁订单报表显式请求时包含所有复合订单。
+                if (reportByRefundTime && !includePackageOrders && order.is_package == 1
                     && !order.rentals.Any(r => !r.entertain && r.totalRentalAmount == 0))
                     continue;
                 for (int j = 0; j < order.orderShares.Count; j++)
@@ -8466,7 +8467,7 @@ namespace SnowmeetApi.Controllers
                         pShare.payment = order.availablePayments.Where(p => p.id == pShare.payment_id).FirstOrDefault();
                     }
                 }
-                if (order.paidAmount > 0 && order.closed == 1 && order.close_date != null && !order.hide)
+                if (order.paidAmount > 0 && order.closed == 1 && order.close_date != null && (includeHidden || !order.hide))
                 {
                     if ((staff.title_level == 50 && ((DateTime)order.close_date).Date < DateTime.Now.AddDays(-1).Date)
                         || staff.title_level > 50)
