@@ -29,7 +29,7 @@ function page() {
     vm.createContext(context);
     vm.runInContext(script, context);
     return { context, elements, body, start() { context.getData(); return request; },
-        query(orders) { context.getData(); request.success({ data: orders, reportDateMode: 'refund' }, 'success'); } };
+        query(orders) { context.getData(); request.success({ data: orders, reportDateMode: 'refund', reportCardRefundStatusMode: 'confirmed' }, 'success'); } };
 }
 
 function normal(date, amounts, extra = {}) {
@@ -56,7 +56,7 @@ test('赔偿、超时费、减免及混合支付方式显示在明细和 CSV 中
     assert.equal(value(rows[0], '赔偿'), '30.00');
     assert.equal(value(rows[0], '超时费'), '10.00');
     assert.equal(value(rows[0], '减免'), '5.00');
-    assert.equal(value(rows[0], '租金'), '95.00');
+    assert.equal(value(rows[0], '租金'), '100.00');
     assert.equal(value(rows[1], '赔偿'), '20.00');
     assert.equal(value(rows[0], '支付方式'), '微信旧、微信新、微信（商户未知）、现金');
     assert.equal(value(rows[1], '支付方式'), value(rows[0], '支付方式'));
@@ -108,6 +108,115 @@ test('零租金次卡订单仍显示，并且收款、退款和结余计入页�
     const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
     assert.match(csv, /WT_ZL_261122_00002/);
     assert.match(csv, /5000\.00,3500\.00,1500\.00/);
+});
+
+test('售卡按订单累计一次，业务收款包含租金、费用、售卡并仅扣一次减免', () => {
+    const p = page();
+    const order = normal('2026-10-28', [100, 50], { code: 'CARD', retails: [
+        { valid: 1, retail_type: '租赁卡类', deal_price: 1500 },
+        { valid: 1, retail_type: '租赁卡类', deal_price: 600, reportCardRefunded: true },
+        { valid: 0, retail_type: '租赁卡类', deal_price: 3000 },
+        { valid: 1, retail_type: '普通零售', deal_price: 999 }
+    ] });
+    Object.assign(order.rentals[0], { totalDiscountAmount: 10, totalRepairationAmount: 30, totalOvertimeAmount: 20 });
+    p.query([order]);
+    const head = [...p.context.tHead], rows = Array.from(p.context.tData, row => [...row]);
+    const at = (row, title) => row[head.indexOf(title)];
+    assert.ok(head.includes('卡类销售'));
+    assert.ok(head.includes('业务收款'));
+    assert.equal(at(rows[0], '卡类销售'), '1500.00');
+    assert.equal(at(rows[1], '卡类销售'), '');
+    assert.equal(at(rows[0], '业务收款'), '1640.00');
+    assert.equal(at(rows[1], '业务收款'), '50.00');
+    assert.match(p.elements.total.innerText, /卡类销售：1500\.00/);
+    assert.match(p.elements.total.innerText, /业务收款：1690\.00/);
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-28[^\n]*卡类销售[：:]\s*1500\.00[^\n]*业务收款[：:]\s*1690\.00/);
+    p.context.download();
+    const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+    assert.match(csv, /卡类销售,业务收款/);
+    assert.match(csv, /1500\.00,1640\.00/);
+});
+
+test('零租金的次卡订单计入卡款与业务收款', () => {
+    const p = page();
+    p.query([normal('2026-10-28', [0], { code: 'WT_ZL_261122_00002',
+        retails: [{ valid: 1, retail_type: '租赁卡类', deal_price: 1500 }],
+        availablePayments: [{ pay_method: '微信支付', amount: 5000, refundedAmount: 3500 }] })]);
+    const head = [...p.context.tHead], row = p.context.tData[0];
+    assert.equal(row[head.indexOf('卡类销售')], '1500.00');
+    assert.equal(row[head.indexOf('业务收款')], '1500.00');
+    assert.match(p.elements.total.innerText, /业务收款：1500\.00/);
+});
+
+test('储值支付按订单扣除净额，明细、每日汇总和导出一致', () => {
+    const p = page();
+    const order = normal('2026-10-28', [100, 80], { code: 'STORED', availablePayments: [
+        { pay_method: '储值支付', amount: 90, refundedAmount: 10 },
+        { pay_method: '微信支付', amount: 100, refundedAmount: 0 }
+    ] });
+    p.query([order, normal('2026-10-29', [30], { code: 'NO_STORED', availablePayments: [
+        { pay_method: '支付宝', amount: 30, refundedAmount: 0 }
+    ] })]);
+    const head = [...p.context.tHead], rows = Array.from(p.context.tData, row => [...row]);
+    const at = (row, title) => row[head.indexOf(title)];
+    assert.deepEqual(rows.map(row => at(row, '储值支付')), ['80.00', '0.00', '0.00']);
+    assert.deepEqual(rows.map(row => at(row, '业务收款')), ['20.00', '80.00', '30.00']);
+    assert.match(p.elements.total.innerText, /业务收款：130\.00/);
+    assert.match(p.elements.dailyTotals.innerText, /2026-10-28[^\n]*业务收款：100\.00/);
+    p.context.download();
+    const csv = decodeURIComponent(p.body.lastChild.href.split(',').slice(1).join(','));
+    assert.match(csv, /业务收款,储值支付/);
+    assert.match(csv, /20\.00,80\.00/);
+});
+
+test('全额储值支付和临时订单的业务收款不含储值', () => {
+    const p = page();
+    p.query([normal('2026-10-28', [150], { availablePayments: [
+        { pay_method: '储值支付', amount: 150, refundedAmount: 0 }
+    ] }), { code: 'TEMP', biz_date: '2026-10-28T09:00:00',
+        reportSettlementAt: '2026-10-28T18:00:00', reportSettlementSource: 'closed',
+        rentals: [], paidAmount: 200, refundAmount: 0,
+        availablePayments: [{ pay_method: '储值支付', amount: 50, refundedAmount: 0 },
+            { pay_method: '支付宝', amount: 150, refundedAmount: 0 }] }]);
+    const head = [...p.context.tHead], rows = Array.from(p.context.tData, row => [...row]);
+    assert.deepEqual(rows.map(row => row[head.indexOf('储值支付')]), ['150.00', '50.00']);
+    assert.deepEqual(rows.map(row => row[head.indexOf('业务收款')]), ['0.00', '150.00']);
+});
+
+test('券类减免明细只扣一次，赔偿减免也计入业务收款', () => {
+    const p = page();
+    const order = normal('2026-10-28', [100]);
+    Object.assign(order.rentals[0], { totalDiscountAmount: 50, totalRepairationAmount: 20,
+        availableDiscounts: [{ amount: 20, ticket_code: 'voucher' }, { amount: 10, ticket_code: null }] });
+    p.query([order]);
+    const head = [...p.context.tHead], row = p.context.tData[0];
+    assert.equal(row[head.indexOf('减免')], '30.00');
+    assert.equal(row[head.indexOf('业务收款')], '90.00');
+});
+
+test('只有招待装备的订单仍显示卡类销售收入', () => {
+    const p = page();
+    const order = normal('2026-10-28', [0], { code: 'ENTERTAIN_CARD',
+        retails: [{ valid: 1, retail_type: '租赁卡类', deal_price: 1500 }],
+        availablePayments: [{ pay_method: '微信支付', amount: 1500, refundedAmount: 0 }] });
+    order.rentals[0].entertain = 1;
+    p.query([order]);
+    const head = [...p.context.tHead], row = p.context.tData[0];
+    assert.equal(p.context.tData.length, 1);
+    assert.equal(row[head.indexOf('卡类销售')], '1500.00');
+    assert.equal(row[head.indexOf('业务收款')], '1500.00');
+});
+
+test('没有装备明细的售卡订单不重复把卡款算作租金', () => {
+    const p = page();
+    p.query([{ code: 'TEMP_CARD', biz_date: '2026-10-28T09:00:00',
+        reportSettlementAt: '2026-10-28T18:00:00', reportSettlementSource: 'closed',
+        rentals: [], paidAmount: 1500, refundAmount: 0,
+        retails: [{ valid: 1, retail_type: '租赁卡类', deal_price: 1500 }] }]);
+    const head = [...p.context.tHead], row = p.context.tData[0];
+    assert.equal(row[head.indexOf('租金')], '0.00');
+    assert.equal(row[head.indexOf('卡类销售')], '1500.00');
+    assert.equal(row[head.indexOf('业务收款')], '1500.00');
 });
 
 test('零租金多件装备不重复统计支付，全额退款订单也显示', () => {
@@ -168,6 +277,15 @@ test('旧后端返回空结果也提示版本不兼容', () => {
     assert.match(p.elements.total.innerText, /服务端已更新/);
 });
 
+test('后端没有退卡状态时不展示可能虚高的卡类销售', () => {
+    const p = page();
+    p.start().success({ reportDateMode: 'refund', data: [normal('2026-10-28', [0], {
+        retails: [{ valid: 1, retail_type: '租赁卡类', deal_price: 1500 }]
+    })] }, 'success');
+    assert.match(p.elements.total.innerText, /服务端已更新/);
+    assert.equal(p.context.tData.length, 0);
+});
+
 test('门店筛选对查询、明细、汇总和下载使用相同范围', () => {
     const orders = [
         normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' }),
@@ -202,8 +320,8 @@ test('切换门店后清除旧结果，并忽略迟到的旧查询', () => {
     p.elements.shopFilter.value = 'flagship';
     const current = p.start();
     assert.equal(p.elements.tBody.children.length, 0);
-    current.success({ data: [normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' })], reportDateMode: 'refund' }, 'success');
-    old.success({ data: [normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })], reportDateMode: 'refund' }, 'success');
+    current.success({ data: [normal('2026-10-28', [30], { code: 'CL', shop: '崇礼旗舰店' })], reportDateMode: 'refund', reportCardRefundStatusMode: 'confirmed' }, 'success');
+    old.success({ data: [normal('2026-10-28', [10], { code: 'WT', shop: '万龙体验中心' })], reportDateMode: 'refund', reportCardRefundStatusMode: 'confirmed' }, 'success');
     assert.deepEqual(Array.from(p.context.tData, row => row[2]), ['CL']);
     assert.match(p.elements.total.innerText, /^总计：30\.00/);
 });
@@ -293,9 +411,9 @@ test('空结果跨月查询显示每天的零金额', () => {
     assert.match(p.elements.total.innerText, /^总计：0\.00/);
     assert.equal(p.elements.dailyTotals.innerText,
         '每日汇总（退租日期）：\n' +
-        '2026-10-31：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
-        '2026-11-01：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
-        '2026-11-02：租金 0.00  |  微信支付结余：0.00  |  支付宝结余：0.00');
+        '2026-10-31：租金 0.00  |  卡类销售：0.00  |  业务收款：0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
+        '2026-11-01：租金 0.00  |  卡类销售：0.00  |  业务收款：0.00  |  微信支付结余：0.00  |  支付宝结余：0.00\n' +
+        '2026-11-02：租金 0.00  |  卡类销售：0.00  |  业务收款：0.00  |  微信支付结余：0.00  |  支付宝结余：0.00');
 });
 
 test('同一订单的收款、退款与结余只出现在第一条可见明细，支持多次支付及其他方式', () => {

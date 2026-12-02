@@ -60,6 +60,14 @@ public class RentalReportPaymentTests
                 new OrderPayment { id = 16, order_id = 6, pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 17, order_id = 7, pay_method = "微信支付", status = "支付成功", amount = 500, valid = 1, mch_id = 3 },
                 new OrderPayment { id = 18, order_id = 8, pay_method = "微信支付", status = "支付成功", amount = 1, valid = 1, mch_id = 3 });
+            db.punchCard.AddRange(
+                new PunchCard { id = 51, biz_type = "租赁", card_name = "已退卡", is_refund = true },
+                new PunchCard { id = 52, biz_type = "租赁", card_name = "正常卡", is_refund = false },
+                new PunchCard { id = 56, biz_type = "租赁", card_name = "已退旧卡", source_retail_id = 55, is_refund = true });
+            db.retail.AddRange(
+                new Retail { id = 53, order_id = 7, punch_card_id = 51, retail_type = "租赁卡类", order_type = "租赁附加", deal_price = 600, valid = 1 },
+                new Retail { id = 54, order_id = 7, punch_card_id = 52, retail_type = "租赁卡类", order_type = "租赁附加", deal_price = 1500, valid = 1 },
+                new Retail { id = 55, order_id = 7, retail_type = "租赁卡类", order_type = "租赁附加", deal_price = 400, valid = 1 });
             db.orderPaymentRefund.AddRange(
                 new OrderPaymentRefund { id = 21, order_id = 1, payment_id = 11, amount = 1890, refund_id = "R1", state = 0, create_date = new DateTime(2026,11,21,22,17,3), update_date = new DateTime(2026,11,23) },
                 new OrderPaymentRefund { id = 22, order_id = 3, payment_id = 13, amount = 30, refund_id = "R2", state = 1, create_date = new DateTime(2026,11,21,9,0,0), update_date = new DateTime(2026,11,21,9,0,0) },
@@ -92,9 +100,14 @@ public class RentalReportPaymentTests
         Assert.Equal(new DateTime(2026,11,21,18,0,0), rows["PENDING"].GetProperty("reportSettlementAt").GetDateTime());
         Assert.Equal("closed", rows["PENDING"].GetProperty("reportSettlementSource").GetString());
         using var withHidden = JsonDocument.Parse(await client.GetStringAsync(url + "&reportByRefundTime=true&includeHidden=true&includePackageOrders=true"));
+        Assert.Equal("confirmed", withHidden.RootElement.GetProperty("reportCardRefundStatusMode").GetString());
         var hiddenRows = withHidden.RootElement.GetProperty("data").EnumerateArray().ToDictionary(x => x.GetProperty("code").GetString()!);
         Assert.Equal(new[] { "CROSS", "ESTIMATED", "HIDDEN", "NOREFUND", "PACKAGE_NONZERO", "PENDING" }, hiddenRows.Keys.OrderBy(x => x).ToArray());
         Assert.Equal(500, hiddenRows["HIDDEN"].GetProperty("availablePayments")[0].GetProperty("amount").GetDouble());
+        var cardRows = hiddenRows["HIDDEN"].GetProperty("retails").EnumerateArray().ToDictionary(x => x.GetProperty("id").GetInt32());
+        Assert.True(cardRows[53].GetProperty("reportCardRefunded").GetBoolean());
+        Assert.False(cardRows[54].GetProperty("reportCardRefunded").GetBoolean());
+        Assert.True(cardRows[55].GetProperty("reportCardRefunded").GetBoolean());
     }
 
     [Fact]

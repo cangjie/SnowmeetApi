@@ -53,7 +53,9 @@
     <div id="total" ></div>
     <div id="dailyTotals" style="white-space: pre-line;"></div>
     <div style="color:#555;font-size:14px">退款按系统记录统计：状态为成功或已有渠道退款单号；结余＝收款－退款。</div>
-    <div style="color:#555;font-size:14px">租金列沿用原口径，已扣除减免；赔偿、超时费和减免为单独展示的明细，减免包含赔偿减免。</div>
+    <div style="color:#555;font-size:14px">租金为减免前金额；业务收款＝租金＋超时费＋赔偿＋卡类销售－减免－储值支付，减免包含赔偿减免。卡类销售按订单统计一次，已成功退卡不计入。</div>
+    <div style="color:#555;font-size:14px">储值支付为储值收款减退款，按订单首行统计并扣除；其他明细行显示为 0，首行业务收款可能为负数。</div>
+    <div style="color:#555;font-size:14px">无租赁明细的临时订单，租金按收款－退款－卡类销售计算。</div>
     <div style="color:#555;font-size:14px">查询和每日汇总按最后一笔成功退款时间；没有成功退款时按关单时间。标“约”的时间来自系统记录，可能与渠道成功时间有差异。</div>
     <div style="text-align:center;display:flex;justify-content:left;margin-top:50px;overflow-x:auto;width:100%">
         <table style="border:solid;border-width:1px;width:100%;min-width:max-content">
@@ -98,11 +100,14 @@
         var text = value == null ? '' : String(value);
         return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
     }
-    var tHeadTemplate = ['序号', '结算日期', '订单号', '订单类型', '商品名称','订单日期','订单时间', '起租日期', '退租日期', '租金', '赔偿', '超时费', '减免', '支付方式'];
+    var tHeadTemplate = ['序号', '结算日期', '订单号', '订单类型', '商品名称','订单日期','订单时间', '起租日期', '退租日期', '租金', '赔偿', '超时费', '减免', '卡类销售', '业务收款', '储值支付', '支付方式'];
     var tHead = tHeadTemplate.slice();
     var tData = [];
     var totalAmount = 0;
+    var totalCardSales = 0;
+    var totalBusinessReceipts = 0;
     var dailyAmounts = {};
+    var dailyBusinessAmounts = {};
     var dailyPaymentAmounts = Object.create(null);
     var resultPaymentMethods = [];
     var resultStartDate = '';
@@ -114,8 +119,11 @@
         //tHeadTemplate = ['序号', '门店', '日序号', '星期','订单日期', '支付时间', '订单号', '状态', '免押金', '押金', '招待', '姓名', '电话', '备注', '开单人' ,'支付方式', '商户订单号', '租金合计'];
         //tHead = tHeadTemplate;
         totalAmount = 0;
+        totalCardSales = 0;
+        totalBusinessReceipts = 0;
         tData = [];
         dailyAmounts = {};
+        dailyBusinessAmounts = {};
         dailyPaymentAmounts = Object.create(null);
         document.getElementById('tBody').innerHTML = '';
         document.getElementById('total').innerText = '查询中……';
@@ -149,7 +157,8 @@
                 resultEndDate = queryEndDate;
                 tHead = tHeadTemplate.slice();
                 var orders = msg.data;
-                if (msg.reportDateMode !== 'refund' || !Array.isArray(orders) || orders.some(function (o) { return !o.reportSettlementAt; })) {
+                if (msg.reportDateMode !== 'refund' || msg.reportCardRefundStatusMode !== 'confirmed'
+                    || !Array.isArray(orders) || orders.some(function (o) { return !o.reportSettlementAt; })) {
                     document.getElementById('total').innerText = '报表数据不可用，请确认服务端已更新后重试';
                     return;
                 }
@@ -162,6 +171,7 @@
                     var order = orders[i];
                     if (shopNames.length && shopNames.indexOf((order.shop || '').trim()) < 0) continue;
                     var firstRowIndex = tData.length;
+                    var cardSales = cardSalesCents(order);
                     if (order.rentals != null && order.rentals.length > 0) {
                         var includeZeroRentals = !order.rentals.some(function (rental) {
                             return rental.entertain == 0 && hasReportableRentalCharges(rental);
@@ -202,7 +212,7 @@
                                         lineData[k] = formatDate(order.reportSettlementAt);
                                         break;
                                     case '租金':
-                                        var amount = rental.totalRentalAmount - rental.totalDiscountAmount;
+                                        var amount = Number(rental.totalRentalAmount || 0);
                                         lineData[k] = amount.toFixed(2);
                                         break;
                                     case '赔偿':
@@ -212,7 +222,14 @@
                                         lineData[k] = Number(rental.totalOvertimeAmount || 0).toFixed(2);
                                         break;
                                     case '减免':
-                                        lineData[k] = Number(rental.totalDiscountAmount || 0).toFixed(2);
+                                        lineData[k] = (rentalDiscountCents(rental) / 100).toFixed(2);
+                                        break;
+                                    case '卡类销售':
+                                        lineData[k] = '';
+                                        break;
+                                    case '业务收款':
+                                        lineData[k] = ((moneyCents(rental.totalRentalAmount) + moneyCents(rental.totalOvertimeAmount)
+                                            + moneyCents(rental.totalRepairationAmount) - rentalDiscountCents(rental)) / 100).toFixed(2);
                                         break;
                                     case '支付方式':
                                         lineData[k] = paymentLabels(order.availablePayments || []);
@@ -223,10 +240,10 @@
 
                             }
                             if (hasReportableRentalCharges(rental) || (includeZeroRentals
-                                && Number(rental.totalRentalAmount || 0) === 0 && Number(rental.totalDiscountAmount || 0) === 0)) {
+                                && Number(rental.totalRentalAmount || 0) === 0 && rentalDiscountCents(rental) === 0)) {
                                 tData.push(lineData);
-                                totalAmount +=  (rental.totalRentalAmount - rental.totalDiscountAmount);
-                                addDailyAmount(order.reportSettlementAt, rental.totalRentalAmount - rental.totalDiscountAmount);
+                                totalAmount += Number(rental.totalRentalAmount || 0);
+                                addDailyAmount(order.reportSettlementAt, Number(rental.totalRentalAmount || 0));
                                 index++;
                             }
                         }
@@ -263,13 +280,19 @@
                                     lineData[k] = formatDate(order.reportSettlementAt);
                                     break;
                                 case '租金':
-                                    var amount = order.paidAmount - order.refundAmount;
+                                    var amount = order.paidAmount - order.refundAmount - cardSales / 100;
                                     lineData[k] = amount.toFixed(2);
                                     break;
                                 case '赔偿':
                                 case '超时费':
                                 case '减免':
                                     lineData[k] = '--';
+                                    break;
+                                case '卡类销售':
+                                    lineData[k] = '';
+                                    break;
+                                case '业务收款':
+                                    lineData[k] = ((moneyCents(order.paidAmount) - moneyCents(order.refundAmount) - cardSales) / 100).toFixed(2);
                                     break;
                                 case '支付方式':
                                     lineData[k] = paymentLabels(order.availablePayments || []);
@@ -279,20 +302,60 @@
                             }
 
                         }
-                        if (order.paidAmount - order.refundAmount >= 1) {
+                        if (order.paidAmount - order.refundAmount >= 1 || cardSales > 0) {
                             tData.push(lineData);
-                            totalAmount += (order.paidAmount - order.refundAmount);
-                            addDailyAmount(order.reportSettlementAt, order.paidAmount - order.refundAmount);
+                            totalAmount += (order.paidAmount - order.refundAmount - cardSales / 100);
+                            addDailyAmount(order.reportSettlementAt, order.paidAmount - order.refundAmount - cardSales / 100);
                             index++;
                         }
 
                     }
+                    if (tData.length === firstRowIndex && cardSales > 0) {
+                        var cardOnlyRow = tHeadTemplate.map(function (title) {
+                            switch (title) {
+                                case '序号': return String(index);
+                                case '结算日期': return formatDate(order.reportSettlementAt);
+                                case '订单号': return order.code;
+                                case '订单类型': return '正常订单';
+                                case '商品名称': return '卡类销售';
+                                case '订单日期': return formatDate(order.biz_date);
+                                case '订单时间': return formatTime(order.biz_date);
+                                case '起租日期': return formatDate(order.biz_date);
+                                case '退租日期': return reportDateTime(order);
+                                case '租金': case '赔偿': case '超时费': case '减免': case '业务收款': return '0.00';
+                                case '支付方式': return paymentLabels(order.availablePayments || []);
+                                default: return '';
+                            }
+                        });
+                        tData.push(cardOnlyRow);
+                        index++;
+                    }
                     if (tData.length > firstRowIndex) {
+                        var firstRow = tData[firstRowIndex];
+                        var cardCol = tHeadTemplate.indexOf('卡类销售');
+                        var businessCol = tHeadTemplate.indexOf('业务收款');
+                        var storedCol = tHeadTemplate.indexOf('储值支付');
+                        var payments = summarizePayments(order.availablePayments || []);
+                        var stored = payments['储值支付'];
+                        var storedAmount = stored ? stored.received - stored.refunded : 0;
+                        firstRow[cardCol] = (cardSales / 100).toFixed(2);
+                        firstRow[businessCol] = ((moneyCents(firstRow[businessCol]) + cardSales - storedAmount) / 100).toFixed(2);
+                        var orderBusiness = 0;
+                        for (var receiptIndex = firstRowIndex; receiptIndex < tData.length; receiptIndex++) {
+                            tData[receiptIndex][storedCol] = (receiptIndex === firstRowIndex ? storedAmount / 100 : 0).toFixed(2);
+                            orderBusiness += moneyCents(tData[receiptIndex][businessCol]);
+                        }
+                        totalCardSales += cardSales;
+                        totalBusinessReceipts += orderBusiness;
+                        var settlementDay = formatDate(order.reportSettlementAt);
+                        var dailyBusiness = dailyBusinessAmounts[settlementDay] || { card: 0, receipts: 0 };
+                        dailyBusiness.card += cardSales;
+                        dailyBusiness.receipts += orderBusiness;
+                        dailyBusinessAmounts[settlementDay] = dailyBusiness;
                         var staffName = order.staff && order.staff.name ? order.staff.name.trim() : '';
                         for (var rowIndex = firstRowIndex; rowIndex < tData.length; rowIndex++) {
                             staffNames.push(staffName);
                         }
-                        var payments = summarizePayments(order.availablePayments || []);
                         addDailyPayments(order.reportSettlementAt, payments);
                         Object.keys(payments).forEach(function (method) {
                             if (method !== '微信支付' && method !== '支付宝') otherPaymentMethods.add(method);
@@ -334,10 +397,26 @@
         })
     }
     function hasReportableRentalCharges(rental) {
-        return rental.totalRentalAmount - rental.totalDiscountAmount >= 1
+        return moneyCents(rental.totalRentalAmount) - rentalDiscountCents(rental) >= 100
             || Number(rental.totalRepairationAmount || 0) > 0
             || Number(rental.totalOvertimeAmount || 0) > 0
-            || Number(rental.totalDiscountAmount || 0) > 0;
+            || rentalDiscountCents(rental) > 0;
+    }
+    function moneyCents(value) {
+        return Math.round(Number(value || 0) * 100);
+    }
+    function rentalDiscountCents(rental) {
+        if (!Array.isArray(rental.availableDiscounts)) return moneyCents(rental.totalDiscountAmount);
+        return rental.availableDiscounts.reduce(function (total, discount) { return total + moneyCents(discount.amount); }, 0);
+    }
+    function cardSalesCents(order) {
+        return (order.retails || []).reduce(function (total, retail) {
+            if ((retail.valid != null && retail.valid != 1) || retail.reportCardRefunded === true) return total;
+            var type = (retail.retail_type || '').trim();
+            var isCard = retail.punch_card_id != null || (retail.order_type || '').trim() === '卡类销售'
+                || type === '租赁卡类' || type === '养护卡' || type === '养护卡类';
+            return total + (isCard ? moneyCents(retail.deal_price) : 0);
+        }, 0);
     }
     function reportDateTime(order) {
         var prefix = order.reportSettlementSource === 'estimated' ? '约 ' : '';
@@ -412,6 +491,8 @@
         }
         var totalCell = document.getElementById('total');
         var totalText = "总计：" + totalAmount.toFixed(2);
+        totalText += '  |  卡类销售：' + (totalCardSales / 100).toFixed(2);
+        totalText += '  |  业务收款：' + (totalBusinessReceipts / 100).toFixed(2);
         resultPaymentMethods.forEach(function (method) {
             var cents = 0;
             Object.keys(dailyPaymentAmounts).forEach(function (date) {
@@ -429,6 +510,9 @@
             while (formatDate(day) <= resultEndDate) {
                 var date = formatDate(day);
                 var line = date + '：租金 ' + (dailyAmounts[date] || 0).toFixed(2);
+                var business = dailyBusinessAmounts[date] || { card: 0, receipts: 0 };
+                line += '  |  卡类销售：' + (business.card / 100).toFixed(2);
+                line += '  |  业务收款：' + (business.receipts / 100).toFixed(2);
                 resultPaymentMethods.forEach(function (method) {
                     var cents = dailyPaymentAmounts[date] && dailyPaymentAmounts[date][method] || 0;
                     line += '  |  ' + method + '结余：' + (cents / 100).toFixed(2);

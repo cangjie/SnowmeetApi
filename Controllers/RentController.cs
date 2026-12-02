@@ -8483,6 +8483,23 @@ namespace SnowmeetApi.Controllers
             {
                 await reportDates.SetReportDatesAsync(confirmedOrders);
                 confirmedOrders = confirmedOrders.Where(o => o.reportSettlementAt >= reportStart && o.reportSettlementAt < reportEnd).ToList();
+                var retailRows = confirmedOrders.SelectMany(o => o.retails ?? new List<Retail>()).ToList();
+                var cardIds = retailRows.Where(r => r.punch_card_id.HasValue).Select(r => r.punch_card_id!.Value).Distinct().ToList();
+                var retailIds = retailRows.Select(r => r.id).Distinct().ToList();
+                if (retailIds.Count > 0)
+                {
+                    var cards = await _db.punchCard.AsNoTracking()
+                        .Where(c => cardIds.Contains(c.id) || (c.source_retail_id.HasValue && retailIds.Contains(c.source_retail_id.Value)))
+                        .Select(c => new { c.id, c.source_retail_id, c.is_refund }).ToListAsync();
+                    var cardRefundStates = cards.ToDictionary(c => c.id, c => c.is_refund);
+                    var sourceRefundStates = cards.Where(c => c.source_retail_id.HasValue)
+                        .GroupBy(c => c.source_retail_id!.Value).ToDictionary(g => g.Key, g => g.Any(c => c.is_refund));
+                    foreach (var retail in retailRows)
+                        if (retail.punch_card_id.HasValue && cardRefundStates.TryGetValue(retail.punch_card_id.Value, out bool refunded))
+                            retail.reportCardRefunded = refunded;
+                        else if (sourceRefundStates.TryGetValue(retail.id, out bool sourceRefunded))
+                            retail.reportCardRefunded = sourceRefunded;
+                }
             }
             if (includePaymentMerchant)
             {
@@ -8496,7 +8513,7 @@ namespace SnowmeetApi.Controllers
                         payment.reportMerchantNumber = number;
             }
             if (reportByRefundTime)
-                return Ok(new { code = 0, message = "", data = confirmedOrders, reportDateMode = "refund" });
+                return Ok(new { code = 0, message = "", data = confirmedOrders, reportDateMode = "refund", reportCardRefundStatusMode = "confirmed" });
             return Ok(new ApiResult<List<Models.Order>>()
             {
                 code = 0,

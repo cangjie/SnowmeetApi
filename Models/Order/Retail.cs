@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json.Serialization;
 namespace SnowmeetApi.Models
 {
     [Table("retail")]
@@ -62,6 +63,9 @@ namespace SnowmeetApi.Models
         //public bool entertain { get; set; } = false;
         public int? product_id { get; set; } = null;      // 关联 product 目录（次卡类 SKU 必填；旧的手工零售行仍为 null）
         public int? punch_card_id { get; set; } = null;    // 该次销售最终生成的次卡（结算完成后回填）
+        [NotMapped]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? reportCardRefunded { get; set; }
         public DateTime? update_date { get; set; } = null;
         public DateTime create_date {get; set;} = DateTime.Now;
         [NotMapped]
