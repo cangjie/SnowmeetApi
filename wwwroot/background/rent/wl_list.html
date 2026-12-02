@@ -16,7 +16,7 @@
     <script type="text/javascript" src="../../js/bootstrap.js"></script>
     <script type="text/javascript" src="../../js/util.js"></script>
     <script type="text/javascript" src="../../js/get_sessionkey.js?rnd=dfsdf" +></script>
-    <script type="text/javascript" src="wl_share_breakdown.js?v=20261201"></script>
+    <script type="text/javascript" src="wl_share_breakdown.js?v=20261202"></script>
     <script type="text/javascript">//alert(sessionKey);</script>
     <style>
         td {
@@ -119,6 +119,7 @@
                 var index = 1;
                 for (var i = 0; i < orders.length; i++) {
                     var order = orders[i];
+                    var shareAmounts = wlShareAmounts(order);
                     var display = false;
                     if (order.code == 'WT_ZL_251111_00003') {
                         console.log('aa')
@@ -180,29 +181,19 @@
                                     lineSumData[k] = order.totalRentalSummaryAmount.toFixed(2);
                                     break;
                                 case 8:
-                                    lineSumData[k] = wlShareBreakdown(order).manual.toFixed(2);
+                                    lineSumData[k] = shareAmounts.manual.toFixed(2);
                                     needToShare += parseFloat(lineSumData[k]);
                                     break;
                                 case 9:
-                                    lineSumData[k] = wlShareBreakdown(order).system.toFixed(2);
+                                    lineSumData[k] = shareAmounts.system.toFixed(2);
                                     needToShare += parseFloat(lineSumData[k]);
                                     break;
                                 case 10:
-                                    if (order.orderShares == null || order.orderShares.length == 0) {
-                                        lineSumData[k] = 0;
-                                    }
-                                    else {
-                                        lineSumData[k] = order.totalShareSuccessAmount.toFixed(2);
-                                        sharedAmount += parseFloat(lineSumData[k])
-                                    }
+                                    lineSumData[k] = shareAmounts.success.toFixed(2);
+                                    sharedAmount += shareAmounts.success;
                                     break;
                                 case 11:
-                                    if (order.orderShares == null || order.orderShares.length == 0) {
-                                        lineSumData[k] = 0;
-                                    }
-                                    else {
-                                        lineSumData[k] = (order.totalShareAmount - order.totalShareSuccessAmount).toFixed(2);
-                                    }
+                                    lineSumData[k] = shareAmounts.remaining.toFixed(2);
                                     break;
                                 case 12:
                                     lineSumData[k] = '--';
@@ -215,9 +206,10 @@
                         if (display) {
                             tData.push(lineSumData);
                             for (var k = 0; order.orderShares && k < order.orderShares.length; k++) {
-                                if (order.orderShares[k].relation_id == 4) {
+                                if (order.orderShares[k].valid && order.orderShares[k].relation_id == 4) {
                                     for (var l = 0; order.orderShares[k].paymentShares && l < order.orderShares[k].paymentShares.length; l++) {
                                         var pShare = order.orderShares[k].paymentShares[l];
+                                        if (!pShare.valid) continue;
                                         var lineShareData = [];
                                         for (var m = 0; m < tHead.length; m++) {
                                             switch (m) {
@@ -310,17 +302,19 @@
                                     break;
                                 case '人工分账':
                                     var amount = order.paidAmount - order.refundAmount;
-                                    lineData[k] = (amount * 0.5).toFixed(2);
+                                    lineData[k] = (order.orderShares && order.orderShares.length ? shareAmounts.manual : amount * 0.5).toFixed(2);
                                     needToShare += parseFloat(lineData[k]);
                                     break;
                                 case '系统分账':
-                                    lineData[k] = '--';
+                                    lineData[k] = order.orderShares && order.orderShares.length ? shareAmounts.system.toFixed(2) : '--';
+                                    if (order.orderShares && order.orderShares.length) needToShare += shareAmounts.system;
                                     break;
                                 case '分账成功':
-                                    lineData[k] = '--';
+                                    lineData[k] = order.orderShares && order.orderShares.length ? shareAmounts.success.toFixed(2) : '--';
+                                    if (order.orderShares && order.orderShares.length) sharedAmount += shareAmounts.success;
                                     break;
                                 case '剩余金额':
-                                    lineData[k] = '--';
+                                    lineData[k] = order.orderShares && order.orderShares.length ? shareAmounts.remaining.toFixed(2) : '--';
                                     break;
                                 default:
                                     break;
