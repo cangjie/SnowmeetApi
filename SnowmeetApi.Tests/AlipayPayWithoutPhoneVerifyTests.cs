@@ -74,6 +74,38 @@ public class AlipayPayWithoutPhoneVerifyTests
         Assert.Equal("direct_to_scanner", (await f.Check("alipay", "ali-new", "open-new")).status);
     }
 
+    [Theory]
+    [InlineData("1234567", "1234567")]
+    [InlineData(" 12345678 ", "12345678")]
+    [InlineData("13800138000", "13800138000")]
+    [InlineData("+123456789012345", "+123456789012345")]
+    public async Task SubmitPhone_AlipayAcceptsNumbersLongerThanSixCharacters(string phone, string expected)
+    {
+        await using var f = await AlipayFixture.Create();
+        await f.EditOrder(o => o.member_id = null);
+
+        var result = await f.SubmitPhone(phone);
+
+        Assert.Equal(0, result.code);
+        Assert.Equal("direct_to_scanner", result.data!.status);
+        Assert.Equal(expected, (await f.ReadSession("ali-new")).cell);
+    }
+
+    [Theory]
+    [InlineData("      ")]
+    [InlineData("123456")]
+    [InlineData(" 123456 ")]
+    public async Task SubmitPhone_AlipayRejectsBlankOrAtMostSixCharacters(string phone)
+    {
+        await using var f = await AlipayFixture.Create();
+
+        var result = await f.SubmitPhone(phone);
+
+        Assert.Equal(1, result.code);
+        Assert.Equal("phone_invalid", result.data!.errorCode);
+        Assert.Null((await f.ReadSession("ali-new")).cell);
+    }
+
     [Fact]
     public async Task Check_Wechat_Unchanged()
     {
@@ -406,6 +438,10 @@ public class AlipayPayWithoutPhoneVerifyTests
         public async Task<ApiResult<PaymentIdentityController.CheckPayerIdentityResult>> ChooseProxy(string sessionKey, string scannerId)
             => Unwrap(await Identity().ConfirmPayIdentity(new PaymentIdentityController.ConfirmPayIdentityBody
             { paymentId = PaymentId, payerType = "alipay", scannerId = scannerId, action = "choose", choice = "proxy" }, sessionKey));
+
+        public async Task<ApiResult<PaymentIdentityController.CheckPayerIdentityResult>> SubmitPhone(string phone)
+            => Unwrap(await Identity().ConfirmPayIdentity(new PaymentIdentityController.ConfirmPayIdentityBody
+            { paymentId = PaymentId, payerType = "alipay", scannerId = "open-new", action = "submit_phone", phoneMock = phone }, "ali-new"));
 
         public async Task<ApiResult<OrderPayment?>> Pay(string sessionKey)
         {

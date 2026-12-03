@@ -420,8 +420,9 @@ namespace SnowmeetApi.Controllers.Order
                 }
                 return Ok(_err("phone_decrypt_failed", "手机号解析失败: " + ex.Message));
             }
-            // 微信授权的号码可能带国际区号；支付宝沿用原有验证规则。
-            if (string.IsNullOrWhiteSpace(phone) || (payerType == "alipay" && phone.Length != 11))
+            // 支付宝支持国际号码：去除首尾空格后，只要求超过 6 位。
+            phone = phone?.Trim() ?? "";
+            if (string.IsNullOrWhiteSpace(phone) || (payerType == "alipay" && phone.Length <= 6))
             {
                 return Ok(_err("phone_invalid", "手机号无效"));
             }
