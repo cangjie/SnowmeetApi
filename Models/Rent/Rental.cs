@@ -25,7 +25,8 @@ namespace SnowmeetApi.Models
         public int? prev_id { get; set; } = null;
         public int changed { get; set; } = 0;
         public int current_avaliable { get; set; } = 0;
-        public int expectDays { get; set; } = 0;
+        // 历史租赁记录可能没有预计天数，数据库中保存为 NULL。
+        public int? expectDays { get; set; } = 0;
         public double? guaranty { get; set; }
         public bool noGuaranty { get; set; } = false;
         public double? guaranty_discount { get; set; } = 0;
