@@ -365,6 +365,7 @@ namespace SnowmeetApi.Controllers
                 fw.Close();
             }
 
+            bool valid = false;
             try
             {
                 var options = new WechatTenpayClientOptions()
@@ -378,7 +379,7 @@ namespace SnowmeetApi.Controllers
                 WepayPlatformCertificates.ApplyCallbackAuth(options, key, serial, path);
 
                 var client = new WechatTenpayClient(options);
-                bool valid = client.VerifyEventSignature(timeStamp, nonce, postJson, paySign, serial);
+                valid = client.VerifyEventSignature(timeStamp, nonce, postJson, paySign, serial);
 
                 if (valid)
                 {
@@ -465,7 +466,20 @@ namespace SnowmeetApi.Controllers
             {
                 Console.WriteLine(err.ToString());
             }
+            // 验签不过，或者连验签都做不了（比如证书序列号不认识）
+            if (!valid)
+            {
+                return RejectCallbackSignature("支付", mchid, serial);
+            }
             return "{ \r\n \"code\": \"SUCCESS\", \r\n \"message\": \"成功\" \r\n}";
+        }
+
+        // 微信要求回调验签不过时回 4xx / 5xx，它会带正确签名重发；回 SUCCESS 它就当送到了。
+        // 微信不定期发的签名探测（Wechatpay-Signature 以 WECHATPAY/SIGNTEST/ 开头）也按验签不过处理。
+        private ActionResult<string> RejectCallbackSignature(string kind, int mchid, string serial)
+        {
+            Console.WriteLine("[微信" + kind + "回调] 验签失败 mch=" + mchid + " serial=" + serial);
+            return StatusCode(401, "{ \r\n \"code\": \"FAIL\", \r\n \"message\": \"验签失败\" \r\n}");
         }
         [NonAction]
         public async Task<OrderPaymentRefund> Refund(int refundId)
@@ -789,7 +803,7 @@ namespace SnowmeetApi.Controllers
             }
             else
             {
-                Console.WriteLine("[微信退款回调] 验签失败 mch=" + mchid + " serial=" + serial);
+                return RejectCallbackSignature("退款", mchid, serial);
             }
             return "{ \r\n \"code\": \"SUCCESS\", \r\n \"message\": \"成功\" \r\n}";
         }
