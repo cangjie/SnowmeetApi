@@ -14,6 +14,8 @@ using SnowmeetApi.Models.Users;
 using SnowmeetApi.Models.Rent;
 using SnowmeetApi.Models;
 using System.Security;
+using System.Data;
+using SnowmeetApi.Services.Deposit;
 namespace SnowmeetApi.Controllers
 {
     [Route("core/[controller]/[action]")]
@@ -210,6 +212,12 @@ namespace SnowmeetApi.Controllers
                 return NoContent();
             }
             int memberId = customer.id;
+            await using var depositTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable) : null;
+            await DepositSummaryService.LockMemberAsync(_db, memberId);
+            if (await _db.orderPayment.AsNoTracking().AnyAsync(p => p.id == payment.id && p.status == "支付成功"))
+                return NotFound();
+            await new DepositSummaryService(_db).RecalculateLockedAsync(memberId, "储值消费前流水汇总");
             List<DepositAccount> accountList = await GetMemberAccountAvaliable(memberId,
                 payment.deposit_type, payment.deposit_sub_type);
             List<DepositBalance> balanceList = new List<DepositBalance>();
@@ -219,7 +227,7 @@ namespace SnowmeetApi.Controllers
             {
                 if (accountList[i].avaliableAmount >= unPaidAmount)
                 {
-                    DepositBalance balance = CreateDepositBalance(accountList[i], payment.amount);
+                    DepositBalance balance = CreateDepositBalance(accountList[i], unPaidAmount);
                     if (balance != null)
                     {
                         paidAmount += -1 * balance.amount;
@@ -250,22 +258,14 @@ namespace SnowmeetApi.Controllers
             {
                 DepositBalance balance = balanceList[i];
                 await _db.depositBalance.AddAsync(balance);
-                for (int j = 0; j < accountList.Count; j++)
-                {
-                    if (accountList[j].id == balance.deposit_id)
-                    {
-                        DepositAccount account = accountList[j];
-                        account.consume_amount += balance.amount * -1;
-                        account.update_date = DateTime.Now;
-                        _db.depositAccount.Entry(account).State = EntityState.Modified;
-                    }
-                }
             }
             payment.status = "支付成功";
             _db.OrderPayment.Entry(payment).State = EntityState.Modified;
             try
             {
                 await _db.SaveChangesAsync();
+                await new DepositSummaryService(_db).RecalculateLockedAsync(memberId, "储值消费流水汇总");
+                if (depositTx != null) await depositTx.CommitAsync();
                 return Ok(balanceList);
             }
             catch
@@ -318,6 +318,18 @@ namespace SnowmeetApi.Controllers
             {
                 return BadRequest();
             }
+            // 显式账户时以账户实际会员为锁键；请求中的会员号仍在下方核对。
+            int lockMemberId = memberId;
+            if (accountId != 0)
+            {
+                var owner = await _db.depositAccount.AsNoTracking().Where(a => a.id == accountId)
+                    .Select(a => (int?)a.member_id).FirstOrDefaultAsync();
+                if (!owner.HasValue || (memberId != 0 && owner.Value != memberId)) return BadRequest();
+                lockMemberId = owner.Value;
+            }
+            await using var depositTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable) : null;
+            await DepositSummaryService.LockMemberAsync(_db, lockMemberId);
             DepositAccount? account = null;
             if (accountId != 0)
             {
@@ -361,11 +373,6 @@ namespace SnowmeetApi.Controllers
             {
                 return NoContent();
             }
-            double sumIncome = await _db.depositBalance
-                .Where(b => b.valid == 1 && b.amount > 0 && b.deposit_id == account.id)
-                .SumAsync(b => b.amount);
-            double sumConsume = await _db.depositBalance.Where(b => b.valid == 1 && b.amount < 0 && b.deposit_id == account.id)
-                .SumAsync(b => b.amount);
             DepositBalance b = new DepositBalance()
             {
                 id = 0,
@@ -379,11 +386,9 @@ namespace SnowmeetApi.Controllers
                 create_date = DateTime.Now
             };
             await _db.depositBalance.AddAsync(b);
-            sumIncome += chargeAmount;
-            account.income_amount = sumIncome;
-            account.consume_amount = -1 * sumConsume;
-            _db.depositAccount.Entry(account).State = EntityState.Modified;
             await _db.SaveChangesAsync();
+            await new DepositSummaryService(_db).RecalculateLockedAsync(lockMemberId, "储值充值流水汇总", staff.id);
+            if (depositTx != null) await depositTx.CommitAsync();
             account = (await _db.depositAccount.Where(a => a.id == account.id)
                 .Include(a => a.balances.Where(b => b.valid == 1)).AsNoTracking().ToListAsync())[0];
             return Ok(account);
@@ -685,6 +690,12 @@ namespace SnowmeetApi.Controllers
                 return null;
             }
             int memberId = customer.id;
+            await using var depositTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable) : null;
+            await DepositSummaryService.LockMemberAsync(_db, memberId);
+            if (await _db.orderPayment.AsNoTracking().AnyAsync(p => p.id == payment.id && p.status == "支付成功"))
+                return null;
+            await new DepositSummaryService(_db).RecalculateLockedAsync(memberId, "储值消费前流水汇总", payment.staff_id);
             List<DepositAccount> accountList = await GetMemberAccountAvaliable(memberId,
                 payment.deposit_type, payment.deposit_sub_type);
             List<DepositBalance> balanceList = new List<DepositBalance>();
@@ -694,7 +705,7 @@ namespace SnowmeetApi.Controllers
             {
                 if (accountList[i].avaliableAmount >= unPaidAmount)
                 {
-                    DepositBalance balance = CreateDepositBalance(accountList[i], payment.amount);
+                    DepositBalance balance = CreateDepositBalance(accountList[i], unPaidAmount);
                     if (balance != null)
                     {
                         paidAmount += -1 * balance.amount;
@@ -725,25 +736,6 @@ namespace SnowmeetApi.Controllers
             {
                 DepositBalance balance = balanceList[i];
                 await _db.depositBalance.AddAsync(balance);
-                for (int j = 0; j < accountList.Count; j++)
-                {
-                    if (accountList[j].id == balance.deposit_id)
-                    {
-                        DepositAccount account = accountList[j];
-                        account.consume_amount += balance.amount * -1;
-                        account.update_date = DateTime.Now;
-                        try
-                        {
-                            _db.depositAccount.Entry(account).State = EntityState.Modified;
-                        }
-                        catch
-                        {
-                            _db.depositAccount.Entry(account).State = EntityState.Detached;
-                            await _db.SaveChangesAsync();
-                            _db.depositAccount.Entry(account).State = EntityState.Modified;
-                        }
-                    }
-                }
             }
             payment.status = "支付成功";
             // 储值消费即时成功 → 落支付时间（否则 paid_date 为 null，前端支付明细显示 1970-01-01 08:00:00）
@@ -761,11 +753,8 @@ namespace SnowmeetApi.Controllers
             try
             {
                 await _db.SaveChangesAsync();
-                for(int i = 0; i < accountList.Count; i++)
-                {
-                    _db.depositAccount.Entry(accountList[i]).State = EntityState.Detached;
-                }
-                await _db.SaveChangesAsync();
+                await new DepositSummaryService(_db).RecalculateLockedAsync(memberId, "储值消费流水汇总", payment.staff_id);
+                if (depositTx != null) await depositTx.CommitAsync();
                 return balanceList;
             }
             catch
@@ -776,10 +765,14 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<DepositBalance>> FixDepositOrder(string code, double amount)
         {
+            await using var depositTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable) : null;
             Models.Order order = await _db.order.Where(o => o.code == code && o.valid == 1)
                 .Include(o => o.payments).ThenInclude(p => p.refunds.Where(r => r.state == 1 || r.refund_id != ""))
                 .Include(o => o.payments).ThenInclude(p => p.depositBalances)
                 .AsNoTracking().FirstOrDefaultAsync();
+            if (order == null || !order.member_id.HasValue) return BadRequest();
+            await DepositSummaryService.LockMemberAsync(_db, order.member_id.Value);
             List<OrderPayment> deopsitPayments = order.payments.Where(p => p.pay_method == "储值支付").ToList();
             for(int i = 0; i < deopsitPayments.Count; i++)
             {
@@ -807,6 +800,7 @@ namespace SnowmeetApi.Controllers
             };
             await _db.orderPayment.AddAsync(newPayment);
             await _db.SaveChangesAsync();
+            await new DepositSummaryService(_db).RecalculateLockedAsync(order.member_id.Value, "储值订单修正流水汇总");
             List<DepositBalance> balances = await ConsumeDeposit(newPayment);
             if (balances == null)
             {
@@ -814,6 +808,7 @@ namespace SnowmeetApi.Controllers
             }
             newPayment = await _db.orderPayment.Where(p => p.id == newPayment.id)
                 .Include(p => p.depositBalances).AsNoTracking().FirstOrDefaultAsync();
+            if (depositTx != null) await depositTx.CommitAsync();
             return Ok(newPayment);
         }
 

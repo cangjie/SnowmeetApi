@@ -988,6 +988,7 @@ public class CareCardSaleTests
         await using var f = await Fixture.Create(1); await AddCarePrices(f);
         f.Db.depositAccount.Add(new DepositAccount { id = 1, member_id = 10, type = "服务储值", sub_type = "",
             deposit_no = "OWNER-DEPOSIT", income_amount = 10, consume_amount = 0, create_date = DateTime.Now });
+        f.Db.depositBalance.Add(new DepositBalance { deposit_id = 1, member_id = 10, amount = 10, valid = 1, create_date = DateTime.Now });
         await PreparePhoneReception(f, true);
         await using var db = f.NewContext();
         var posted = await db.order.Include(o => o.cares).FirstAsync(o => o.id == f.OrderId);

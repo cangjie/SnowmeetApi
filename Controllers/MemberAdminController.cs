@@ -11,6 +11,7 @@ using SnowmeetApi.Helpers;
 using SnowmeetApi.Models;
 using SnowmeetApi.Models.Users;
 using SnowmeetApi.Services.Storage;
+using SnowmeetApi.Services.Deposit;
 
 namespace SnowmeetApi.Controllers
 {
@@ -952,6 +953,20 @@ namespace SnowmeetApi.Controllers
         }
 
         // ───────────────────────── 10. 储值账户管理（列表 + 详情） ─────────────────────────
+        // 以有效流水修正单个会员的有效储值账户，写操作仅系统管理员可执行。
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object>>> RecalculateMemberDepositByStaff(int memberId,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            Staff staff = await GetStaff(sessionKey, sessionType);
+            if (staff == null || staff.title_level < ADMIN_LEVEL)
+                return Ok(new ApiResult<object> { code = 1, message = "没有权限", data = null });
+            if (memberId <= 0 || !await _db.member.AnyAsync(m => m.id == memberId && m.valid == 1))
+                return Ok(new ApiResult<object> { code = 1, message = "会员不存在", data = null });
+            int changed = await new DepositSummaryService(_db).RecalculateMemberAsync(memberId, "手动储值流水汇总", staff.id);
+            return Ok(new ApiResult<object> { code = 0, message = "", data = new { memberId, changedAccounts = changed } });
+        }
+
         // 列表：按手机号搜会员，按会员分组返回名下储值账户（总储值/已消费/可用）
         [HttpGet]
         public async Task<ActionResult<ApiResult<object>>> SearchDepositAccountsByStaff(string? cell,
