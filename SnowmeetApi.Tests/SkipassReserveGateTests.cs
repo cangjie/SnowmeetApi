@@ -21,6 +21,40 @@ namespace SnowmeetApi.Tests
     {
         static readonly DateTime TravelDate = DateTime.Today.AddDays(3);
 
+        [Theory]
+        [InlineData("staff-session", true)]
+        [InlineData("customer-session", false)]
+        [InlineData("", false)]
+        public async Task 富龙测试票_仅在职店员可见和预订(string session, bool allowed)
+        {
+            await using var f = await Fixture.Create();
+            await using var db = f.NewContext();
+            db.product.Add(new Product { id = 905, name = "【富龙】平日日场1天自带板雪票", type = "雪票", sale_price = 515, hidden = 0 });
+            db.skiPassProduct.Add(new SnowmeetApi.Models.SkiPassProduct { product_id = 905, resort = "富龙", source = "大好河山", third_party_no = "51484381", rules = "", tags = "", available_days = "", unavailable_days = "" });
+            db.skipassDailyPrice.Add(new SkipassDailyPrice { product_id = 905, third_party_id = "51484381", reserve_date = TravelDate, settlementPrice = 472.5, salePrice = 525, marketPrice = 525, deal_price = 515, day_type = "平日", valid = 1 });
+            await db.SaveChangesAsync();
+
+            var controller = f.Controller(db);
+            var resorts = Assert.IsType<List<string>>(Assert.IsType<OkObjectResult>((await controller.GetResorts(session)).Result).Value);
+            Assert.Equal(allowed, resorts.Contains("富龙"));
+            Assert.Equal(allowed, ListOf(await controller.GetProductsByResort("富龙", 0, session)).Any(x => x.product_id == 905));
+            var detail = (await controller.GetProduct(905, session)).Result;
+            if (allowed) Assert.IsType<OkObjectResult>(detail); else Assert.IsType<NotFoundResult>(detail);
+            var result = (await controller.ReserveSkiPass(905, TravelDate, 1, "13800138000", "张三", session)).Result;
+            if (allowed) Assert.IsType<OkObjectResult>(result); else Assert.IsType<BadRequestObjectResult>(result);
+            if (!allowed) Assert.Empty(await db.order.ToListAsync());
+        }
+
+        [Fact]
+        public async Task 已停用店员不显示富龙入口()
+        {
+            await using var f = await Fixture.Create(staffValid: 0);
+            await using var db = f.NewContext();
+            var result = await f.Controller(db).GetResorts("staff-session");
+            var resorts = Assert.IsType<List<string>>(Assert.IsType<OkObjectResult>(result.Result).Value);
+            Assert.DoesNotContain("富龙", resorts);
+        }
+
         [Fact]
         public async Task 顾客会话下单_可以订_订单和票都属于顾客()
         {

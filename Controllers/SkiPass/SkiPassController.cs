@@ -89,17 +89,22 @@ namespace SnowmeetApi.Controllers
         }
 
         [HttpGet]
-        public  ActionResult<List<string>> GetResorts()
+        public async Task<ActionResult<List<string>>> GetResorts(string? sessionKey = null, string sessionType = "wechat_mini_openid")
         {
             List<string> ret = new List<string>();
             ret.Add("万龙");
             ret.Add("南山");
+            if (SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType)))
+                ret.Add("富龙");
             return Ok(ret);
         }
 
         [HttpGet("{id}")]
-        public async Task<ActionResult<object>> GetSkiPassDetailInfo(int id)
+        public async Task<ActionResult<object>> GetSkiPassDetailInfo(int id, string? sessionKey = null, string sessionType = "wechat_mini_openid")
         {
+            var resort = await _context.skiPassProduct.Where(s => s.product_id == id).Select(s => s.resort).FirstOrDefaultAsync();
+            if ((resort ?? "").Trim() == "富龙" && !SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType)))
+                return NotFound();
             return await _context.product.Where(p => p.id == id)
                 .Join(_context.skiPassProduct, p => p.id, s => s.product_id,
                 (p, s) => new
@@ -119,8 +124,11 @@ namespace SnowmeetApi.Controllers
         }
 
         [HttpGet]
-        public async Task<ActionResult<IEnumerable<object>>> GetSkiPassProduct(string resort, DateTime date, string tags, int showAll = 0)
+        public async Task<ActionResult<IEnumerable<object>>> GetSkiPassProduct(string resort, DateTime date, string tags, int showAll = 0,
+            string? sessionKey = null, string sessionType = "wechat_mini_openid")
         {
+            if ((Util.UrlDecode(resort) ?? "").Trim() == "富龙" && !SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType)))
+                return Ok(Array.Empty<object>());
             if ((date >= DateTime.Parse("2026-1-1") && date <= DateTime.Parse("2026-1-2"))
             || (date >= DateTime.Parse("2026-2-15") && date <= DateTime.Parse("2026-2-23")) )
             {
@@ -1588,6 +1596,7 @@ namespace SnowmeetApi.Controllers
                 }
             }
 
+            bool isStaff = SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType));
             // 逐张核对商品和当天价格行
             var rows = new List<(SkipassCartItem item, Models.Product product, Models.SkiPassProduct skipassProduct, SkipassDailyPrice price)>();
             foreach (SkipassCartItem item in tickets)
@@ -1598,6 +1607,8 @@ namespace SnowmeetApi.Controllers
                 {
                     return BadRequest("票种不存在");
                 }
+                if ((skipassProduct.resort ?? "").Trim() == "富龙" && !isStaff)
+                    return BadRequest("该雪票暂未开放");
                 SkipassDailyPrice? price = await _context.skipassDailyPrice
                     .Where(p => p.product_id == item.productId && p.valid == 1 && p.reserve_date.Date == item.date.Date)
                     .OrderBy(p => p.reserve_date).AsNoTracking().FirstOrDefaultAsync();
@@ -1609,7 +1620,6 @@ namespace SnowmeetApi.Controllers
             }
 
             // 每个自我游账号各自的预存款要够付它名下这些票的合计，不够整单不让付（付了款出不了票）
-            bool isStaff = SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType));
             foreach (var group in rows.GroupBy(r => (r.skipassProduct.source ?? "").Trim()))
             {
                 double need = group.Sum(r => r.price.deal_price);
@@ -1922,6 +1932,9 @@ namespace SnowmeetApi.Controllers
             string? sessionKey = null, string sessionType = "wechat_mini_openid")
         {
             resort = Util.UrlDecode(resort);
+            bool isStaff = SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType));
+            if ((resort ?? "").Trim() == "富龙" && !isStaff)
+                return Ok(new List<SkipassWithPrice>());
             // 万龙自我游、大好河山两个账号的商品都能卖（试营业的票只有大好河山账号有售卖权限）
             string[] sellableSources = SkipassSaleRules.SellableSources;
             var l = await _context.skiPassProduct//.Include(s => s.dailyPrice)
@@ -1977,7 +1990,7 @@ namespace SnowmeetApi.Controllers
             }
 
             // 顾客能看价格，但看不到进货价：商品 cost、每日结算价和建议售价只给店员（后台页要带 sessionKey）
-            if (!SkipassSaleRules.CanSeeCost(await GetStaffOrNull(sessionKey, sessionType)))
+            if (!isStaff)
             {
                 foreach (SkipassWithPrice sp in ret)
                 {
@@ -2014,6 +2027,9 @@ namespace SnowmeetApi.Controllers
         {
             Product p = await _context.product.FindAsync(productId);
             Models.SkiPassProduct skipass = await _context.skiPassProduct.FindAsync(productId);
+            if (p == null || skipass == null) return NotFound();
+            bool isStaff = SkipassSaleRules.IsActiveStaff(await GetStaffOrNull(sessionKey, sessionType));
+            if ((skipass.resort ?? "").Trim() == "富龙" && !isStaff) return NotFound();
             skipass.dailyPrice = await _context.skipassDailyPrice.Where(s => s.product_id == productId && s.valid == 1)
                 .OrderBy(s => s.reserve_date).AsNoTracking().ToListAsync();
             
@@ -2036,7 +2052,7 @@ namespace SnowmeetApi.Controllers
                 type = p.type,
                 hidden = p.hidden
             };
-            if (!SkipassSaleRules.CanSeeCost(await GetStaffOrNull(sessionKey, sessionType)))
+            if (!isStaff)
             {
                 ret.cost = null;
                 SkipassSaleRules.RedactDailyPrices(ret.dailyPrice);

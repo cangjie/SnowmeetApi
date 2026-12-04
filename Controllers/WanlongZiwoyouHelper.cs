@@ -645,6 +645,7 @@ namespace SnowmeetApi.Controllers
             }
             // 顾客能看价格，但看不到进货价：商品 cost、每日结算价和建议售价只给店员
             bool canSeeCost = await CanSeeCostAsync(sessionKey, sessionType);
+            if ((row.resort ?? "").Trim() == "富龙" && !canSeeCost) return NotFound();
             if (!canSeeCost)
             {
                 SkipassSaleRules.RedactDailyPrices(row.dailyPrice);
