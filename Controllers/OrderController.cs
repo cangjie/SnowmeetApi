@@ -2002,6 +2002,13 @@ namespace SnowmeetApi.Controllers
             return null;
         }
 
+        private static string? CareOrderPaymentStateError(Models.Order? order)
+        {
+            if (order != null && order.type?.Trim() == "养护" && (order.valid != 1 || order.recepting != 0))
+                return "订单正在修改中，请先点击去结算";
+            return null;
+        }
+
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ActionResult<OrderPayment?>>> GetWepayPayment(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid")
@@ -2017,6 +2024,8 @@ namespace SnowmeetApi.Controllers
             {
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, amount, "微信支付");
                 if (cardError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = cardError, data = null });
+                var careStateError = CareOrderPaymentStateError(order);
+                if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError, data = null });
             }
             string message = "";
             if (order == null)
@@ -2101,6 +2110,8 @@ namespace SnowmeetApi.Controllers
             {
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, amount, "支付宝");
                 if (cardError != null) return Ok(new ApiResult<OrderPayment> { code = 1, message = cardError, data = null });
+                var careStateError = CareOrderPaymentStateError(order);
+                if (careStateError != null) return Ok(new ApiResult<OrderPayment> { code = 1, message = careStateError, data = null });
             }
             string message = "";
             if (order == null)
@@ -2210,6 +2221,8 @@ namespace SnowmeetApi.Controllers
             ///////正式上线时去掉注释
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "微信支付", member.id, true);
             if (careCardError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careCardError, data = null });
+            var careStateError = CareOrderPaymentStateError(order);
+            if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError, data = null });
 
             int payMchId = new TenpayController(_db, _config, _http).GetMchId(order);
             if (WanlongShareRules.IsNoShareOrder(order.type, payMchId))
@@ -2353,6 +2366,8 @@ namespace SnowmeetApi.Controllers
             {
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, amount, "支付宝");
                 if (cardError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = cardError, data = null });
+                var careStateError = CareOrderPaymentStateError(order);
+                if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError, data = null });
             }
             string message = "";
             if (order == null) message = "无此订单";
@@ -2656,6 +2671,8 @@ namespace SnowmeetApi.Controllers
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = "退款结果尚未确认，请先核查" });
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, order.paying_amount, payLater ? "挂账" : payMethod);
                 if (cardError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = cardError, data = null });
+                var careStateError = CareOrderPaymentStateError(order);
+                if (careStateError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = careStateError, data = null });
             }
             /*
             if (order.paidAmount >= order.totalCharge)
@@ -2967,11 +2984,11 @@ namespace SnowmeetApi.Controllers
         public async Task<Models.OrderPayment?> QueryPaymentPaid(int paymentId)
         {
             DateTime startTime = DateTime.Now;
-            OrderPayment payment = await _db.orderPayment.Where(p => p.id == paymentId).AsNoTracking().FirstOrDefaultAsync();
-            for (; payment.status.Trim() == OrderPayment.PaymentStatus.待支付.ToString()
-                && payment.valid == 1 && (DateTime.Now - startTime).Seconds <= 7200;)
+            OrderPayment? payment = await _db.orderPayment.Where(p => p.id == paymentId).AsNoTracking().FirstOrDefaultAsync();
+            while (payment != null && (payment.status ?? "").Trim() == OrderPayment.PaymentStatus.待支付.ToString()
+                && payment.valid == 1 && (DateTime.Now - startTime).TotalSeconds <= 7200)
             {
-                Thread.Sleep(1000);
+                await Task.Delay(1000);
                 payment = await _db.orderPayment.Where(p => p.id == paymentId).AsNoTracking().FirstOrDefaultAsync();
             }
             return payment;
@@ -3040,6 +3057,27 @@ namespace SnowmeetApi.Controllers
             => await WithRestaurantPaymentLock(orderId, () => CancelPayingCore(orderId, sessionKey, sessionType, paymentId));
 
         private async Task<ActionResult<ApiResult<Models.Order>>> CancelPayingCore(int orderId, string sessionKey,
+        string sessionType, int? paymentId)
+        {
+            bool isCareOrder = await _db.order.AsNoTracking().AnyAsync(o => o.id == orderId && o.type == "养护");
+            if (!isCareOrder) return await CancelPayingUnlockedCore(orderId, sessionKey, sessionType, paymentId);
+            await using var careTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            try
+            {
+                await CareCardSaleService.LockAsync(_db, "care-card-order:" + orderId);
+                var result = await CancelPayingUnlockedCore(orderId, sessionKey, sessionType, paymentId);
+                if (careTx != null) await careTx.CommitAsync();
+                return result;
+            }
+            catch
+            {
+                if (careTx != null) { await careTx.RollbackAsync(); _db.ChangeTracker.Clear(); }
+                throw;
+            }
+        }
+
+        private async Task<ActionResult<ApiResult<Models.Order>>> CancelPayingUnlockedCore(int orderId, string sessionKey,
         string sessionType, int? paymentId)
         {
             StaffController _staffHelper = new StaffController(_db);
@@ -3790,7 +3828,27 @@ namespace SnowmeetApi.Controllers
         }
         [HttpGet("{tempOrderId}")]
         public async Task<ActionResult<ApiResult<Models.Order>>> PlaceCareOrder(int tempOrderId,
-            string sessionKey, string sessionType = "wechat_mini_openid", bool useDeposit = false)
+            string sessionKey, string sessionType = "wechat_mini_openid", bool useDeposit = false,
+            bool allowReopen = false)
+        {
+            await using var placeTx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            try
+            {
+                await CareCardSaleService.LockAsync(_db, "care-card-order:" + tempOrderId);
+                var result = await PlaceCareOrderCore(tempOrderId, sessionKey, sessionType, useDeposit, allowReopen);
+                if (placeTx != null) await placeTx.CommitAsync();
+                return result;
+            }
+            catch
+            {
+                if (placeTx != null) { await placeTx.RollbackAsync(); _db.ChangeTracker.Clear(); }
+                throw;
+            }
+        }
+
+        private async Task<ActionResult<ApiResult<Models.Order>>> PlaceCareOrderCore(int tempOrderId,
+            string sessionKey, string sessionType, bool useDeposit, bool allowReopen)
         {
             if (await CareCardSaleService.HasDraftAsync(_db, tempOrderId))
                 return Ok(new ApiResult<Models.Order> { code = 1, message = "本单已选择购卡，请通过购卡结算入口提交", data = null });
@@ -3805,8 +3863,8 @@ namespace SnowmeetApi.Controllers
                 });
             }
             _db.BrandStaffId = staff.id;
-            Models.Order order = await _db.order.Include(o => o.cares)
-                .Where(o => o.id == tempOrderId && o.valid == 0 && o.type == "养护")
+            Models.Order? order = await _db.order.Include(o => o.cares)
+                .Where(o => o.id == tempOrderId && o.type == "养护")
                 .AsNoTracking().FirstOrDefaultAsync();
             if (order == null || order.cares == null || order.cares.Count == 0)
             {
@@ -3816,6 +3874,43 @@ namespace SnowmeetApi.Controllers
                     message = "无订单数据",
                     data = null
                 });
+            }
+            if (order.valid != 0 || order.recepting != 1)
+            {
+                if (!allowReopen)
+                {
+                    return Ok(new ApiResult<Models.Order?>()
+                    {
+                        code = 1,
+                        message = "无订单数据",
+                        data = null
+                    });
+                }
+                try
+                {
+                    await CareCardSaleService.ReopenUnpaidCareOrderIfNeededAsync(_db, _config, _http, tempOrderId, staff.id, "重新结算养护订单");
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return Ok(new ApiResult<Models.Order?>()
+                    {
+                        code = 1,
+                        message = ex.Message,
+                        data = null
+                    });
+                }
+                order = await _db.order.Include(o => o.cares)
+                    .Where(o => o.id == tempOrderId && o.valid == 0 && o.type == "养护")
+                    .AsNoTracking().FirstOrDefaultAsync();
+                if (order == null || order.cares == null || order.cares.Count == 0)
+                {
+                    return Ok(new ApiResult<Models.Order?>()
+                    {
+                        code = 1,
+                        message = "无订单数据",
+                        data = null
+                    });
+                }
             }
             // 订单店名保持开单门店（万龙体验中心开的养护单就记体验中心，单号 WT_YH_…）：价目 / 一口价 / 开板刮蜡券 /
             // 教练卡这些规则入口都会自己按 ResolveCareShop 把体验中心当服务中心算，收款商户见 TenpayController.GetMchId
@@ -3976,8 +4071,23 @@ namespace SnowmeetApi.Controllers
             {
                 order.dealed = 1;
             }
-            // EffectCareOrder 用 order.code.Split('_') 生成 task_flow_code，必须先生成订单号
-            await GenerateOrderCode(order);
+            // EffectCareOrder 用 order.code.Split('_') 生成 task_flow_code，必须先生成订单号（回退重算沿用原单号）
+            if (string.IsNullOrWhiteSpace(order.code))
+            {
+                await GenerateOrderCode(order);
+            }
+            var staleDiscounts = await _db.discount.AsTracking()
+                .Where(d => d.order_id == order.id && d.biz_type == "养护")
+                .ToListAsync();
+            if (staleDiscounts.Count > 0) _db.discount.RemoveRange(staleDiscounts);
+            var orderCareIds = order.cares.Select(c => c.id).ToList();
+            if (orderCareIds.Count > 0)
+            {
+                var staleQuotes = await _db.coachCardOrderQuote.AsTracking()
+                    .Where(q => orderCareIds.Contains(q.care_id))
+                    .ToListAsync();
+                if (staleQuotes.Count > 0) _db.coachCardOrderQuote.RemoveRange(staleQuotes);
+            }
             _db.order.Entry(order).State = EntityState.Modified;
             _db.coachCardOrderQuote.AddRange(coachQuotes);
             await _db.SaveChangesAsync();
@@ -4244,7 +4354,7 @@ namespace SnowmeetApi.Controllers
             {
                 await CareCardSaleService.LockAsync(_db, "care-card-order:" + orderId);
                 Models.Order order = await _db.order.Include(o => o.cares)
-                    .Where(o => o.id == orderId && o.valid == 1 && o.type == "养护")
+                    .Where(o => o.id == orderId && o.valid == 1 && o.recepting == 0 && o.type == "养护")
                     .AsNoTracking().FirstOrDefaultAsync();
                 if (order == null || order.cares == null || order.cares.Count == 0)
                 {

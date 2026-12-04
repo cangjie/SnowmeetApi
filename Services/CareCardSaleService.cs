@@ -24,6 +24,7 @@ public class CareCardSaleRequest
 {
     public int orderId { get; set; }
     public List<CareCardSelection> selections { get; set; } = new();
+    public bool allowReopen { get; set; } = false;
 }
 
 public class CareCardPreviewItem
@@ -183,10 +184,85 @@ EXEC @result = sys.sp_getapplock @Resource={resource}, @LockMode='Exclusive', @L
 IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
     }
 
+    public static async Task<(bool Allowed, string? Error)> CheckCareOrderReopenableAsync(ApplicationDBContext db, Models.Order? order)
+    {
+        if (order == null || order.type != "养护") return (false, "无订单数据");
+        if (order.closed != 0) return (false, "订单已关闭，不能再修改");
+        bool hasSubmittedLegacyRetail = await db.order.AsNoTracking().AnyAsync(o =>
+            o.type == "零售" && o.order_source == OrderSource && o.source_order_no == order.id.ToString()
+            && o.closed == 0 && o.valid == 1 && o.recepting == 0);
+        if (hasSubmittedLegacyRetail) return (false, "历史关联购卡订单已提交，不能覆盖原养护草稿");
+        bool hasPaidOrDebt = await db.orderPayment.AsNoTracking().AnyAsync(p =>
+            p.order_id == order.id && p.valid == 1 && (p.status == "支付成功" || p.is_debt == 1));
+        bool hasGrantedCard = await db.retail.AsNoTracking().AnyAsync(r => r.order_id == order.id && r.punch_card_id != null);
+        bool hasCardUsage = await db.punchCardUsed.AsNoTracking().AnyAsync(u => u.order_id == order.id && u.valid);
+        bool hasEffectedCare = await db.care.AsNoTracking().AnyAsync(c =>
+            c.order_id == order.id && (c.task_flow_code != null || c.tasks.Any(t => t.valid == 1)));
+        bool hasRefundBatch = await db.cardOrderRefundBatch.AsNoTracking().AnyAsync(b => b.order_id == order.id);
+        if (order.dealed != 0 || hasPaidOrDebt || hasGrantedCard || hasCardUsage || hasEffectedCare || hasRefundBatch)
+            return (false, "订单已支付或已生效，不能再修改");
+        return (true, null);
+    }
+
+    public static async Task<bool> ReopenUnpaidCareOrderIfNeededAsync(ApplicationDBContext db, IConfiguration config,
+        IHttpContextAccessor http, int orderId, int? staffId, string scene)
+    {
+        var orderSnap = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId && o.type == "养护");
+        if (orderSnap == null) throw new InvalidOperationException("无订单数据");
+        if (orderSnap.valid == 0 && orderSnap.recepting == 1) return false;
+        var (allowed, error) = await CheckCareOrderReopenableAsync(db, orderSnap);
+        if (!allowed) throw new InvalidOperationException(error!);
+
+        bool canceled = await new OrderController(db, config, http)
+            .InvalidatePendingOrderPayments(orderSnap, staffId, scene);
+        if (!canceled)
+            throw new InvalidOperationException("原支付方式撤回失败，请稍后重试或核对收款状态");
+
+        var staleDiscounts = await db.discount.AsTracking()
+            .Where(d => d.order_id == orderId && d.biz_type == "养护")
+            .ToListAsync();
+        if (staleDiscounts.Count > 0) db.discount.RemoveRange(staleDiscounts);
+
+        var careIds = await db.care.AsNoTracking().Where(c => c.order_id == orderId).Select(c => c.id).ToListAsync();
+        if (careIds.Count > 0)
+        {
+            var staleQuotes = await db.coachCardOrderQuote.AsTracking()
+                .Where(q => careIds.Contains(q.care_id))
+                .ToListAsync();
+            if (staleQuotes.Count > 0) db.coachCardOrderQuote.RemoveRange(staleQuotes);
+        }
+
+        var trackedOrder = await db.order.AsTracking().FirstAsync(o => o.id == orderId);
+        bool isSingle = IsSingleOrder(trackedOrder);
+        trackedOrder.valid = 0;
+        trackedOrder.recepting = 1;
+        trackedOrder.current_pay_method = null;
+        trackedOrder.pay_flow_status = null;
+        trackedOrder.pay_with_deposit = false;
+        trackedOrder.update_date = DateTime.Now;
+
+        var trackedCares = await db.care.AsTracking().Where(c => c.order_id == orderId).ToListAsync();
+        foreach (var care in trackedCares)
+        {
+            care.valid = 0;
+            if (isSingle && care.use_card && care.card_id == null) care.use_card = false;
+        }
+
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
     public async Task<CareCardPreview> PreviewAsync(CareCardSaleRequest request)
     {
         var order = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == request.orderId && o.type == "养护");
-        if (order == null || order.valid != 0 || order.recepting != 1) throw new InvalidOperationException("请先保存养护草稿");
+        if (order == null) throw new InvalidOperationException("请先保存养护草稿");
+        if (order.valid != 0 || order.recepting != 1)
+        {
+            if (!request.allowReopen) throw new InvalidOperationException("请先保存养护草稿");
+            var (allowed, error) = await CheckCareOrderReopenableAsync(db, order);
+            if (!allowed) throw new InvalidOperationException(error!);
+        }
         if (request.selections != null && request.selections.Count == 0) return new CareCardPreview { careOrderId = order.id };
         if (order.member_id == null) throw new InvalidOperationException("购卡前请先匹配会员");
         var cares = await db.care.AsNoTracking().Where(c => c.order_id == order.id).OrderBy(c => c.id).ToListAsync();
@@ -417,12 +493,21 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
             && Money(pair.First.repair_charge) == Money(pair.Second.repair_charge)
             && Money(pair.First.discount) == Money(pair.Second.discount) && pair.First.amount == pair.Second.amount);
 
-    public async Task<CareCardPreview> SaveDraftAsync(CareCardSaleRequest request)
+    public async Task<CareCardPreview> SaveDraftAsync(CareCardSaleRequest request, int? staffId = null)
     {
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         await LockAsync(db, "care-card-order:" + request.orderId);
-        var preview = await PreviewAsync(request);
         var existing = await GetLinkedRetailAsync(db, request.orderId, true);
+        if (existing != null && !IsSingleOrder(existing) && existing.recepting != 1)
+            throw new InvalidOperationException("订单已提交，请到原结算页继续支付");
+        var careOrderSnap = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == request.orderId && o.type == "养护");
+        if (careOrderSnap != null && (careOrderSnap.valid != 0 || careOrderSnap.recepting != 1))
+        {
+            if (!request.allowReopen) throw new InvalidOperationException("订单已提交，请到原结算页继续支付");
+            await ReopenUnpaidCareOrderIfNeededAsync(db, config, http, request.orderId, staffId, "回退修改养护订单");
+            existing = await GetLinkedRetailAsync(db, request.orderId, true);
+        }
+        var preview = await PreviewAsync(request);
         if (existing != null && existing.recepting != 1) throw new InvalidOperationException("订单已提交，请到原结算页继续支付");
         if (existing == null && preview.items.Count == 0) { await tx.CommitAsync(); return preview; }
         var careOrder = await db.order.AsTracking().FirstAsync(o => o.id == request.orderId);
@@ -459,6 +544,8 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
             retailOrder.order_source = null;
             retailOrder.source_order_no = null;
             retailOrder.sub_type = "";
+            var trackedCares = await db.care.AsTracking().Where(c => c.order_id == request.orderId).ToListAsync();
+            foreach (var care in trackedCares.Where(c => c.use_card && c.card_id == null)) care.use_card = false;
         }
         await db.SaveChangesAsync(); await tx.CommitAsync();
         return preview;
@@ -504,9 +591,21 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
         careOrder.dealed = 0; careOrder.pay_with_deposit = false; careOrder.staff_id = staffId;
         careOrder.biz_date = retailOrder.biz_date = DateTime.Now;
         var helper = new OrderController(db, config, http);
-        if (retailOrder.id != careOrder.id) await helper.GenerateOrderCode(retailOrder);
-        await helper.GenerateOrderCode(careOrder);
+        if (retailOrder.id != careOrder.id && string.IsNullOrWhiteSpace(retailOrder.code)) await helper.GenerateOrderCode(retailOrder);
+        if (string.IsNullOrWhiteSpace(careOrder.code)) await helper.GenerateOrderCode(careOrder);
         var cares = await db.care.AsTracking().Where(c => c.order_id == orderId).ToListAsync();
+        var staleDiscounts = await db.discount.AsTracking()
+            .Where(d => d.order_id == orderId && d.biz_type == "养护")
+            .ToListAsync();
+        if (staleDiscounts.Count > 0) db.discount.RemoveRange(staleDiscounts);
+        var careIds = cares.Select(c => c.id).ToList();
+        if (careIds.Count > 0)
+        {
+            var staleQuotes = await db.coachCardOrderQuote.AsTracking()
+                .Where(q => careIds.Contains(q.care_id))
+                .ToListAsync();
+            if (staleQuotes.Count > 0) db.coachCardOrderQuote.RemoveRange(staleQuotes);
+        }
         ApplyProjects(preview, cares);
         foreach (var care in cares)
         {

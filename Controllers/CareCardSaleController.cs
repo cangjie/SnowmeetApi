@@ -73,7 +73,8 @@ public class CareCardSaleController : ControllerBase
     {
         if (!Enabled) throw new InvalidOperationException("养护开单购卡尚未启用");
         if (request == null) throw new InvalidOperationException("缺少请求数据");
-        await AuthorizeAsync(sessionKey, sessionType, request.orderId); return await service.SaveDraftAsync(request);
+        var staff = await AuthorizeAsync(sessionKey, sessionType, request.orderId);
+        return await service.SaveDraftAsync(request, staff.id);
     });
 
     [HttpPost]

@@ -427,11 +427,64 @@ namespace SnowmeetApi
             ApplicationDBContext db = new ApplicationDBContext(dbo.Options);
             return db;
         }
+        internal static async Task<string> DealPaymentPaidAsync(ApplicationDBContext wsDb, int paymentId, IConfiguration config, IHttpContextAccessor http)
+        {
+            OrderController _orderHelper = new OrderController(wsDb, config, http);
+            OrderPayment? payment;
+            try
+            {
+                payment = await _orderHelper.QueryPaymentPaid(paymentId);
+            }
+            catch
+            {
+                await Task.Delay(500);
+                payment = await _orderHelper.QueryPaymentPaid(paymentId);
+            }
+            bool isPaid = payment != null && payment.valid == 1
+                && (payment.status ?? "").Trim() == OrderPayment.PaymentStatus.支付成功.ToString();
+            if (!isPaid)
+            {
+                return JsonConvert.SerializeObject(new ApiResult<Models.Order?>()
+                {
+                    code = 1,
+                    message = "支付已取消或未完成",
+                    data = null
+                });
+            }
+            Models.Order? orderPaid = await wsDb.order.Where(o => o.id == payment!.order_id).AsNoTracking().FirstOrDefaultAsync();
+            if (orderPaid == null)
+            {
+                return JsonConvert.SerializeObject(new ApiResult<Models.Order?>()
+                {
+                    code = 1,
+                    message = "订单不存在",
+                    data = null
+                });
+            }
+            orderPaid.payments = await wsDb.orderPayment.Where(p => p.order_id == payment!.order_id).AsNoTracking().ToListAsync();
+            var settings = new JsonSerializerSettings()
+            {
+                ReferenceLoopHandling = ReferenceLoopHandling.Ignore
+            };
+            return JsonConvert.SerializeObject(new ApiResult<Models.Order?>()
+            {
+                code = 0,
+                message = "",
+                data = orderPaid
+            }, Formatting.Indented, settings);
+        }
+
         public static async Task<string> DealWebSocketMessage(string message, IConfiguration config, IHttpContextAccessor http)
         {
-            if (db == null)
+            await using ApplicationDBContext? wsDb = GetDbContext();
+            if (wsDb == null)
             {
-                db = GetDbContext();
+                return JsonConvert.SerializeObject(new ApiResult<object>()
+                {
+                    code = 1,
+                    message = "数据库未初始化",
+                    data = null
+                });
             }
             try
             {
@@ -445,7 +498,7 @@ namespace SnowmeetApi
                 switch (post.command.ToLower())
                 {
                     case "queryqrscan":
-                        QrCodeController _qH = new QrCodeController(db, config, http);
+                        QrCodeController _qH = new QrCodeController(wsDb, config, http);
                         ScanQrCode sc = await _qH.QueryScan((int)post.id);
                         ApiResult<ScanQrCode> realResult = new ApiResult<ScanQrCode>()
                         {
@@ -456,7 +509,7 @@ namespace SnowmeetApi
                         return JsonConvert.SerializeObject(realResult);
                     case "getprinttask":
                         ShopPrintTask postDetail = JsonConvert.DeserializeObject<ShopPrintTask>(post.data.ToString().Trim());
-                        PrinterController _printHelper = new PrinterController(db);
+                        PrinterController _printHelper = new PrinterController(wsDb);
                         List<PrintTask> tasks = await _printHelper.QueryPrintTask(postDetail.shop, postDetail.startDate);
                         ApiResult<List<PrintTask>> newPrintTasks = new ApiResult<List<PrintTask>>()
                         {
@@ -466,7 +519,7 @@ namespace SnowmeetApi
                         };
                         return JsonConvert.SerializeObject(newPrintTasks);
                     case "orderpaid":
-                        OrderController _orderH = new OrderController(db, config, http);
+                        OrderController _orderH = new OrderController(wsDb, config, http);
                         Models.Order order = await _orderH.QueryOrderPaid((int)post.id);
                         ApiResult<Models.Order> orderResult = new ApiResult<Models.Order>()
                         {
@@ -476,38 +529,9 @@ namespace SnowmeetApi
                         };
                         return JsonConvert.SerializeObject(orderResult);
                     case "paymentpaid":
-                        OrderController _orderHelper = new OrderController(db, config, http);
-                        OrderPayment payment = new OrderPayment();
-                        try
-                        {
-                            payment = await _orderHelper.QueryPaymentPaid((int)post.id);
-                        }
-                        catch
-                        {
-                            System.Threading.Thread.Sleep(500);
-                            payment = await _orderHelper.QueryPaymentPaid((int)post.id);
-                        }
-                        Models.Order orderPaid = await db.order.Where(o => o.id == payment.order_id).AsNoTracking().FirstOrDefaultAsync();
-                        orderPaid.payments = await db.orderPayment.Where(p => p.order_id == payment.order_id).AsNoTracking().ToListAsync();
-                        /*
-                        for (int i = 0; i < orderPaid.payments.Count; i++)
-                        {
-                            orderPaid.payments[i].order = null;
-                        }
-                        */
-                        ApiResult<Models.Order> orderPaidResult = new ApiResult<Models.Order>()
-                        {
-                            code = 0,
-                            message = "",
-                            data = orderPaid
-                        };
-                        var settings = new JsonSerializerSettings()
-                        {
-                            ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-                        };
-                        return JsonConvert.SerializeObject(orderPaidResult, Formatting.Indented, settings);
+                        return await DealPaymentPaidAsync(wsDb, (int)post.id, config, http);
                     case "querybindcell":
-                        StaffController _staffHelper = new StaffController(db);
+                        StaffController _staffHelper = new StaffController(wsDb);
                         Staff staff = await _staffHelper.GetStaffBySessionKey(post.sessionKey);
                         if (staff == null || staff.title_level < 100)
                         {
@@ -521,7 +545,7 @@ namespace SnowmeetApi
                         }
                         else
                         {
-                            MemberController _memberHelper = new MemberController(db, config);
+                            MemberController _memberHelper = new MemberController(wsDb, config);
                             Models.Member member = await _memberHelper.QueryMemberBindCell((int)post.id);
                             for (int i = 0; i < member.memberSocialAccounts.Count; i++)
                             {

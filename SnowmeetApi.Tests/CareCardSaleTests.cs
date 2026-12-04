@@ -1418,6 +1418,369 @@ public class CareCardSaleTests
         Assert.Equal(50, (await helper.CalcCharge("测试店", care, null, card)).commonCharge);
     }
 
+    [Fact]
+    public async Task NormalCareOrder_ReturnEditResubmit_PreservesOrderIdAndCodeAndNoDuplicates()
+    {
+        await using var f = await Fixture.Create(1);
+        await AddCarePrices(f);
+        string originalCode;
+        await using (var db = f.NewContext())
+        {
+            var placed = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session");
+            var env = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placed.Result).Value);
+            Assert.Equal(0, env.code);
+            Assert.False(string.IsNullOrWhiteSpace(env.data!.code));
+            originalCode = env.data.code!;
+            Assert.Equal(0.05, env.data.paying_amount);
+
+            var qrRes = await new OrderController(db, f.Config, f.Http).GetWepayPayment(f.OrderId, null, "staff-session");
+            var qrEnv = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(qrRes.Result).Value);
+            Assert.Equal(0, qrEnv.code);
+        }
+
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            care.need_wax = 0; care.need_unwax = 0; care.need_edge = 1; care.discount = 0.01;
+            var reopenPayload = new SnowmeetApi.Models.Order
+            {
+                id = f.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28,
+                cares = new() { care }
+            };
+            var saveRes = await new CareController(db, f.Config, f.Http).SaveCareRecept(reopenPayload, "staff-session", allowReopen: true);
+            var saveEnv = Assert.IsType<ApiResult<SnowmeetApi.Models.Order?>>(Assert.IsType<OkObjectResult>(saveRes.Result).Value);
+            Assert.Equal(0, saveEnv.code);
+            Assert.Equal(originalCode, saveEnv.data!.code);
+            Assert.Equal(0, saveEnv.data.valid);
+            Assert.Equal(1, saveEnv.data.recepting);
+            Assert.True(await db.orderPayment.AllAsync(p => p.valid == 0));
+
+            var blockedPay = await new OrderController(db, f.Config, f.Http).GetWepayPayment(f.OrderId, null, "staff-session");
+            var blockedEnv = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(blockedPay.Result).Value);
+            Assert.Equal(1, blockedEnv.code);
+            Assert.Contains("修改中", blockedEnv.message);
+
+            var blockedAli = await new OrderController(db, f.Config, f.Http).GetAlipayMiniPayment(f.OrderId, null, "staff-session");
+            var blockedAliEnv = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(blockedAli.Result).Value);
+            Assert.Equal(1, blockedAliEnv.code);
+            Assert.Contains("修改中", blockedAliEnv.message);
+        }
+
+        await using (var db = f.NewContext())
+        {
+            var replaced = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session", allowReopen: true);
+            var env = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(replaced.Result).Value);
+            Assert.Equal(0, env.code);
+            Assert.Equal(f.OrderId, env.data!.id);
+            Assert.Equal(originalCode, env.data.code);
+            Assert.Equal(0.02, Math.Round(env.data.total_amount, 2));
+            Assert.Equal(0.02, Math.Round(env.data.paying_amount ?? 0, 2));
+            Assert.Equal(1, await db.order.CountAsync());
+            Assert.Equal(1, await db.discount.CountAsync());
+            Assert.Equal(1, await db.memberEquipment.CountAsync());
+
+            var ctl = new OrderController(db, f.Config, f.Http);
+            Assert.Single(await ctl.GetCommonOrders(null, null, null, null, "养护", null, null));
+            Assert.Single(await ctl.GetCommonOrders(null, null, null, null, null, null, null));
+
+            var qrRes2 = await ctl.GetWepayPayment(f.OrderId, null, "staff-session");
+            var qrEnv2 = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(qrRes2.Result).Value);
+            Assert.Equal(0, qrEnv2.code);
+            Assert.Equal(0.02, Math.Round(qrEnv2.data!.amount, 2));
+            Assert.Equal(1, await db.orderPayment.CountAsync(p => p.valid == 1));
+        }
+    }
+
+    [Fact]
+    public async Task CareCardSingleOrder_ReturnEditAndSwitchCard_PreservesOrderIdAndCodeAndShowsOneOrderEverywhere()
+    {
+        await using var f = await Fixture.Create(1);
+        await AddCarePrices(f);
+        f.Db.product.Add(new Product { id = 102, name = "单项养护10次卡", category_code = "0201", sale_price = 400,
+            punch_total = 10, care_project_count = 1, on_shelves = 1, valid = 1 });
+        await f.Db.SaveChangesAsync();
+
+        await f.Service.SaveDraftAsync(f.Request());
+        int id = await f.Service.SubmitAsync(f.OrderId, 28);
+        Assert.Equal(f.OrderId, id);
+        string originalCode = (await f.Db.order.AsNoTracking().SingleAsync()).code!;
+        Assert.False(string.IsNullOrWhiteSpace(originalCode));
+
+        await using (var db = f.NewContext())
+        {
+            var qrRes = await new OrderController(db, f.Config, f.Http).GetWepayPayment(f.OrderId, null, "staff-session");
+            Assert.Equal(0, Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(qrRes.Result).Value).code);
+        }
+
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            care.repair_charge = 10;
+            var posted = new SnowmeetApi.Models.Order
+            {
+                id = f.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28,
+                cares = new() { care }
+            };
+            var saveRes = await new CareController(db, f.Config, f.Http).SaveCareRecept(posted, "staff-session", allowReopen: true);
+            Assert.Equal(0, Assert.IsType<ApiResult<SnowmeetApi.Models.Order?>>(Assert.IsType<OkObjectResult>(saveRes.Result).Value).code);
+            Assert.True(await db.orderPayment.AllAsync(p => p.valid == 0));
+
+            var service = new CareCardSaleService(db, f.Config, f.Http);
+            await service.SaveDraftAsync(new CareCardSaleRequest
+            {
+                orderId = f.OrderId,
+                selections = new() { new() { productId = 102, quantity = 1 } },
+                allowReopen = true
+            }, 28);
+            int submittedId = await service.SubmitAsync(f.OrderId, 28);
+            Assert.Equal(f.OrderId, submittedId);
+        }
+
+        await using (var db = f.NewContext())
+        {
+            var saved = await db.order.AsNoTracking().SingleAsync();
+            Assert.Equal(originalCode, saved.code);
+            Assert.Equal(410.02, Math.Round(saved.total_amount, 2));
+            Assert.Equal(410.02, Math.Round(saved.paying_amount ?? 0, 2));
+
+            var ctl = new OrderController(db, f.Config, f.Http);
+            var careList = await ctl.GetCommonOrders(null, null, null, null, "养护", null, null);
+            var retailList = await ctl.GetCommonOrders(null, null, null, null, "零售", null, null);
+            var allList = await ctl.GetCommonOrders(null, null, null, null, null, null, null);
+            var retailOrders = await ctl.GetRetailOrders(null);
+            Assert.Single(careList); Assert.Equal(originalCode, careList[0].code);
+            Assert.Single(retailList); Assert.Equal(originalCode, retailList[0].code);
+            Assert.Single(allList); Assert.Equal(originalCode, allList[0].code);
+            Assert.Single(retailOrders); Assert.Equal(originalCode, retailOrders[0].code);
+
+            var qrRes2 = await ctl.GetWepayPayment(f.OrderId, null, "staff-session");
+            var qrEnv2 = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(qrRes2.Result).Value);
+            Assert.Equal(0, qrEnv2.code);
+            Assert.Equal(410.02, Math.Round(qrEnv2.data!.amount, 2));
+        }
+
+        await f.Pay(f.OrderId, 410.02);
+        await f.Service.CompletePaidAsync(f.OrderId, f.PaymentId);
+        Assert.Equal(1, await f.Db.order.CountAsync());
+        Assert.Single(await f.Db.punchCard.ToListAsync());
+        Assert.Single(await f.Db.punchCardUsed.ToListAsync());
+    }
+
+    [Fact]
+    public async Task CareOrder_CrossModeTransitions_NormalToCardAndCardToNormal_KeepSameOrderIdAndCode()
+    {
+        await using var f = await Fixture.Create(1);
+        await AddCarePrices(f);
+        string originalCode;
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.AsTracking().SingleAsync();
+            care.discount = 0.01;
+            await db.SaveChangesAsync();
+        }
+        await using (var db = f.NewContext())
+        {
+            var placed = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session");
+            var env = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placed.Result).Value);
+            originalCode = env.data!.code!;
+            Assert.Equal(1, await db.discount.CountAsync());
+        }
+
+        // 普通养护 -> 回退加购卡 -> 提交：保持原订单 ID 和订单号，旧减免清理
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            await new CareController(db, f.Config, f.Http).SaveCareRecept(new SnowmeetApi.Models.Order
+            {
+                id = f.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28, cares = new() { care }
+            }, "staff-session", allowReopen: true);
+        }
+        await using (var db = f.NewContext())
+        {
+            var service = new CareCardSaleService(db, f.Config, f.Http);
+            await service.SaveDraftAsync(new CareCardSaleRequest
+            {
+                orderId = f.OrderId,
+                selections = f.Request().selections,
+                allowReopen = true
+            }, 28);
+            int submittedId = await service.SubmitAsync(f.OrderId, 28);
+            Assert.Equal(f.OrderId, submittedId);
+            var order = await db.order.AsNoTracking().SingleAsync();
+            Assert.Equal(originalCode, order.code);
+            Assert.Equal(CareCardSaleService.SingleOrderSource, order.order_source);
+            Assert.Empty(await db.discount.ToListAsync());
+            var ctl = new OrderController(db, f.Config, f.Http);
+            Assert.Single(await ctl.GetCommonOrders(null, null, null, null, "养护", null, null));
+            Assert.Single(await ctl.GetRetailOrders(null));
+        }
+
+        // 购卡组合单 -> 回退移除卡 -> 按普通养护重算：仍保持原订单 ID 和订单号，不再出现在零售列表
+        await using (var db = f.NewContext())
+        {
+            var service = new CareCardSaleService(db, f.Config, f.Http);
+            await service.SaveDraftAsync(new CareCardSaleRequest { orderId = f.OrderId, selections = new(), allowReopen = true }, 28);
+        }
+        await using (var db = f.NewContext())
+        {
+            var replaced = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session", allowReopen: true);
+            var env = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(replaced.Result).Value);
+            Assert.Equal(0, env.code);
+            Assert.Equal(f.OrderId, env.data!.id);
+            Assert.Equal(originalCode, env.data.code);
+            Assert.Null(env.data.order_source);
+            Assert.Empty(await db.retail.ToListAsync());
+            Assert.Equal(1, await db.order.CountAsync());
+            var ctl = new OrderController(db, f.Config, f.Http);
+            Assert.Empty(await ctl.GetRetailOrders(null));
+            Assert.Single(await ctl.GetCommonOrders(null, null, null, null, "养护", null, null));
+        }
+    }
+
+    [Fact]
+    public async Task PaidOrEffectedCareOrder_CannotBeReopenedEvenWithAllowReopen()
+    {
+        await using var f = await Fixture.Create(1);
+        await AddCarePrices(f);
+        await f.Service.SaveDraftAsync(f.Request());
+        await f.Service.SubmitAsync(f.OrderId, 28);
+        await f.Pay(f.OrderId);
+        await f.Service.CompletePaidAsync(f.OrderId, f.PaymentId);
+
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            var saveRes = await new CareController(db, f.Config, f.Http).SaveCareRecept(new SnowmeetApi.Models.Order
+            {
+                id = f.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28, cares = new() { care }
+            }, "staff-session", allowReopen: true);
+            var saveEnv = Assert.IsType<ApiResult<SnowmeetApi.Models.Order?>>(Assert.IsType<OkObjectResult>(saveRes.Result).Value);
+            Assert.Equal(1, saveEnv.code);
+            Assert.Contains("已支付或已生效", saveEnv.message);
+
+            var draftEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new CareCardSaleService(db, f.Config, f.Http).SaveDraftAsync(new CareCardSaleRequest
+                {
+                    orderId = f.OrderId, selections = f.Request().selections, allowReopen = true
+                }, 28));
+            Assert.Contains("已支付或已生效", draftEx.Message);
+
+            var placeRes = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session", allowReopen: true);
+            var placeEnv = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placeRes.Result).Value);
+            Assert.Equal(1, placeEnv.code);
+            Assert.Equal(1, await db.order.CountAsync());
+        }
+
+        // 已支付普通养护单也不能重开
+        await using var fNormal = await Fixture.Create(1);
+        await AddCarePrices(fNormal);
+        await using (var db = fNormal.NewContext())
+        {
+            await new OrderController(db, fNormal.Config, fNormal.Http).PlaceCareOrder(fNormal.OrderId, "staff-session");
+        }
+        await fNormal.Pay(fNormal.OrderId, 0.05);
+        await using (var db = fNormal.NewContext())
+        {
+            await new OrderController(db, fNormal.Config, fNormal.Http).DealSuccessPaidOrder(fNormal.OrderId, fNormal.PaymentId);
+        }
+        await using (var db = fNormal.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            var saveRes = await new CareController(db, fNormal.Config, fNormal.Http).SaveCareRecept(new SnowmeetApi.Models.Order
+            {
+                id = fNormal.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28, cares = new() { care }
+            }, "staff-session", allowReopen: true);
+            var saveEnv = Assert.IsType<ApiResult<SnowmeetApi.Models.Order?>>(Assert.IsType<OkObjectResult>(saveRes.Result).Value);
+            Assert.Equal(1, saveEnv.code);
+            Assert.Contains("已支付或已生效", saveEnv.message);
+
+            var placeRes = await new OrderController(db, fNormal.Config, fNormal.Http).PlaceCareOrder(fNormal.OrderId, "staff-session", allowReopen: true);
+            var placeEnv = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placeRes.Result).Value);
+            Assert.Equal(1, placeEnv.code);
+            Assert.Contains("已支付或已生效", placeEnv.message);
+        }
+    }
+
+    [Fact]
+    public async Task CancelPaying_AndReopenNormalCareOrder_PreservesSameOrderAndCode()
+    {
+        await using var f = await Fixture.Create(1);
+        await AddCarePrices(f);
+        string originalCode;
+        int paymentId;
+        await using (var db = f.NewContext())
+        {
+            var ctl = new OrderController(db, f.Config, f.Http);
+            var placed = await ctl.PlaceCareOrder(f.OrderId, "staff-session");
+            originalCode = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placed.Result).Value).data!.code!;
+            var qrRes = await ctl.GetWepayPayment(f.OrderId, null, "staff-session");
+            paymentId = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(qrRes.Result).Value).data!.id;
+        }
+        await using (var db = f.NewContext())
+        {
+            var cancelRes = await new OrderController(db, f.Config, f.Http).CancelPaying(f.OrderId, "staff-session", paymentId: paymentId);
+            Assert.Equal(0, Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(cancelRes.Result).Value).code);
+            Assert.Equal(0, (await db.orderPayment.AsNoTracking().SingleAsync(p => p.id == paymentId)).valid);
+        }
+        await using (var db = f.NewContext())
+        {
+            var care = await db.care.SingleAsync();
+            care.repair_charge = 12;
+            await new CareController(db, f.Config, f.Http).SaveCareRecept(new SnowmeetApi.Models.Order
+            {
+                id = f.OrderId, type = "养护", shop = "测试店", member_id = 10, staff_id = 28, cares = new() { care }
+            }, "staff-session", allowReopen: true);
+        }
+        await using (var db = f.NewContext())
+        {
+            var placed2 = await new OrderController(db, f.Config, f.Http).PlaceCareOrder(f.OrderId, "staff-session", allowReopen: true);
+            var env2 = Assert.IsType<ApiResult<SnowmeetApi.Models.Order>>(Assert.IsType<OkObjectResult>(placed2.Result).Value);
+            Assert.Equal(f.OrderId, env2.data!.id);
+            Assert.Equal(originalCode, env2.data.code);
+            Assert.Equal(12.05, Math.Round(env2.data.paying_amount ?? 0, 2));
+        }
+    }
+
+    [Fact]
+    public async Task DealPaymentPaidAsync_RejectsInvalidatedCancelledOrMissingPayment_AndAcceptsPaid()
+    {
+        await using var f = await Fixture.Create(1);
+        int invalidatedId;
+        int cancelledId;
+        int paidId;
+        await using (var db = f.NewContext())
+        {
+            var inv = new OrderPayment { order_id = f.OrderId, amount = 100, pay_method = "微信支付", status = "待支付", valid = 0 };
+            var can = new OrderPayment { order_id = f.OrderId, amount = 100, pay_method = "微信支付", status = "取消", valid = 1 };
+            var paid = new OrderPayment { order_id = f.OrderId, amount = 100, pay_method = "微信支付", status = "支付成功", valid = 1 };
+            db.orderPayment.AddRange(inv, can, paid);
+            await db.SaveChangesAsync();
+            invalidatedId = inv.id;
+            cancelledId = can.id;
+            paidId = paid.id;
+        }
+
+        await using (var db = f.NewContext())
+        {
+            var invJson = JObject.Parse(await Util.DealPaymentPaidAsync(db, invalidatedId, f.Config, f.Http));
+            Assert.Equal(1, (int)invJson["code"]!);
+            Assert.Equal(JTokenType.Null, invJson["data"]!.Type);
+
+            var canJson = JObject.Parse(await Util.DealPaymentPaidAsync(db, cancelledId, f.Config, f.Http));
+            Assert.Equal(1, (int)canJson["code"]!);
+            Assert.Equal(JTokenType.Null, canJson["data"]!.Type);
+
+            var missingJson = JObject.Parse(await Util.DealPaymentPaidAsync(db, 999999, f.Config, f.Http));
+            Assert.Equal(1, (int)missingJson["code"]!);
+            Assert.Equal(JTokenType.Null, missingJson["data"]!.Type);
+
+            var paidJson = JObject.Parse(await Util.DealPaymentPaidAsync(db, paidId, f.Config, f.Http));
+            Assert.Equal(0, (int)paidJson["code"]!);
+            Assert.Equal(f.OrderId, (int)paidJson["data"]!["id"]!);
+            Assert.Contains(paidJson["data"]!["payments"]!, p => (int)p["id"]! == paidId && (int)p["valid"]! == 1 && (string)p["status"]! == "支付成功");
+        }
+    }
+
     private static async Task PrepareExistingCareCard(Fixture f, int? projectCount = 1, string name = "测试")
     {
         await AddCarePrices(f); await PrepareLegacyCard(f, false, 0);

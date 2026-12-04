@@ -2351,7 +2351,8 @@ namespace SnowmeetApi.Controllers
         [HttpPost]
         public async Task<ActionResult<ApiResult<Models.Order?>>> SaveCareRecept([FromBody] Models.Order order,
             [FromQuery] string sessionKey, [FromQuery] string sessionType = "wechat_mini_openid",
-            [FromQuery] bool isTest = false, [FromQuery] int? receptCheckinId = null)
+            [FromQuery] bool isTest = false, [FromQuery] int? receptCheckinId = null,
+            [FromQuery] bool allowReopen = false)
         {
             sessionKey = Util.UrlDecode(sessionKey);
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
@@ -2370,18 +2371,48 @@ namespace SnowmeetApi.Controllers
             await using var draftTransaction = (order.id != 0 || receptCheckinId != null) && _db.Database.CurrentTransaction == null
                 ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
             if (order.id != 0) await CareCardSaleService.LockAsync(_db, "care-card-order:" + order.id);
+            var originalDraft = order.id == 0 ? null : await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == order.id);
+            if (order.id != 0 && originalDraft != null && (originalDraft.valid != 0 || originalDraft.recepting != 1))
+            {
+                if (!allowReopen)
+                {
+                    string msg = await CareCardSaleService.IsLinkedCareAsync(_db, order.id)
+                        ? "购卡订单已提交，不能覆盖原养护草稿"
+                        : "订单已提交，不能覆盖原养护草稿";
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = msg, data = null });
+                }
+                try
+                {
+                    await CareCardSaleService.ReopenUnpaidCareOrderIfNeededAsync(_db, _config, _http, order.id, staff.id, "回退修改养护订单");
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message, data = null });
+                }
+                originalDraft = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == order.id);
+            }
             if (order.id != 0 && await CareCardSaleService.IsLinkedCareAsync(_db, order.id))
                 return Ok(new ApiResult<Models.Order?> { code = 1, message = "购卡订单已提交，不能覆盖原养护草稿", data = null });
             // 选卡快照由 CareCardSale 管理，养护草稿的旧客户端负载不能清空或覆盖零售明细。
             order.retails = null;
-            var originalDraft = order.id == 0 ? null : await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == order.id);
-            if (originalDraft != null && CareCardSaleService.IsSingleOrder(originalDraft))
+            if (originalDraft != null)
             {
-                order.order_source = originalDraft.order_source;
-                order.source_order_no = originalDraft.source_order_no;
-                order.sub_type = originalDraft.sub_type;
-                order.total_amount = originalDraft.total_amount;
-                order.paying_amount = originalDraft.paying_amount;
+                if (!string.IsNullOrWhiteSpace(originalDraft.code)) order.code = originalDraft.code;
+                if (order.biz_date == default) order.biz_date = originalDraft.biz_date;
+                order.create_date = originalDraft.create_date;
+                order.staff_id = originalDraft.staff_id ?? staff.id;
+                order.dealed = originalDraft.dealed;
+                order.closed = originalDraft.closed;
+                order.valid = 0;
+                order.recepting = 1;
+                if (CareCardSaleService.IsSingleOrder(originalDraft))
+                {
+                    order.order_source = originalDraft.order_source;
+                    order.source_order_no = originalDraft.source_order_no;
+                    order.sub_type = originalDraft.sub_type;
+                    order.total_amount = originalDraft.total_amount;
+                    order.paying_amount = originalDraft.paying_amount;
+                }
             }
             order.needRender = false;
             // 防级联清理（同 SaveRentRecept）：JSON 往返回来的 member/staff 子图会让 _db.Update(order)
@@ -2455,6 +2486,9 @@ namespace SnowmeetApi.Controllers
                 {
                     order.is_test = 1;
                 }
+                var oriCareEquipMap = await _db.care.AsNoTracking()
+                    .Where(c => c.order_id == order.id)
+                    .ToDictionaryAsync(c => c.id, c => new { c.equipment, c.member_equipment_id });
                 for (int i = 0; order.cares != null && i < order.cares.Count; i++)
                 {
                     Care care = order.cares[i];
@@ -2466,7 +2500,15 @@ namespace SnowmeetApi.Controllers
                     }
                     else
                     {
+                        care.valid = 0;
                         care.update_date = DateTime.Now;
+                        if ((care.member_equipment_id == null || care.member_equipment_id <= 0)
+                            && oriCareEquipMap.TryGetValue(care.id, out var oriInfo)
+                            && oriInfo.member_equipment_id != null && oriInfo.member_equipment_id > 0
+                            && string.Equals(oriInfo.equipment?.Trim(), care.equipment?.Trim(), StringComparison.Ordinal))
+                        {
+                            care.member_equipment_id = oriInfo.member_equipment_id;
+                        }
                     }
                 }
                 try
