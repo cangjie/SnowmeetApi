@@ -368,7 +368,7 @@ public class BrandAdminService
             .Select(g => new { brandId = g.Key, count = g.Count() })
             .ToDictionaryAsync(x => x.brandId, x => x.count);
         var equipmentCounts = await _db.memberEquipment
-            .Where(e => e.brand_id != null && e.valid == 1)
+            .Where(e => e.brand_id != null && e.valid == 1 && e.is_merge == 0 && e.merge_id == null)
             .GroupBy(e => e.brand_id.Value)
             .Select(g => new { brandId = g.Key, count = g.Count() })
             .ToDictionaryAsync(x => x.brandId, x => x.count);

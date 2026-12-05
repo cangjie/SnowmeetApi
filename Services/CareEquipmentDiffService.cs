@@ -26,6 +26,9 @@ namespace SnowmeetApi.Services
             }
             try
             {
+                // 源装备已合并时，先替换为目标装备展示信息（保持原 care.member_equipment_id 不变），再与未合并有效装备比对。
+                await CareEquipmentMergeService.ApplyAsync(db, order.cares);
+
                 List<Care> linked = order.cares.Where(c => !c.is_cancel && c.member_equipment_id > 0).ToList();
                 if (linked.Count == 0)
                 {
@@ -33,10 +36,15 @@ namespace SnowmeetApi.Services
                 }
                 int memberId = order.member_id.Value;
                 List<MemberEquipment> records = await db.memberEquipment.AsNoTracking()
-                    .Where(e => e.member_id == memberId && e.valid == 1)
+                    .Where(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null)
                     .ToListAsync();
                 foreach (Care care in linked)
                 {
+                    if (care.mergedEquipment != null)
+                    {
+                        care.equipmentDiffs = null;
+                        continue;
+                    }
                     MemberEquipment? record = records.FirstOrDefault(e => e.id == care.member_equipment_id);
                     if (record != null)
                     {

@@ -193,8 +193,10 @@ namespace SnowmeetApi.Controllers
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? cell = null, string? rentStatus = null,
             bool? hasRetail = null, bool crossShopOnly = false, bool includeCareTaskStaff = false,
-            List<int>? reportOrderIds = null)
+            List<int>? reportOrderIds = null, int? brandId = null)
         {
+            DateTime? rawStartDate = startDate;
+            DateTime? rawEndDate = endDate;
             startDate = startDate == null ? DateTime.MinValue : startDate;
             endDate = endDate == null ? DateTime.MaxValue : endDate;
             // shop 可以是逗号分隔的多个店名（万龙体验中心,万龙服务中心 = 联合查询）；单个店名或不带时和以前一样
@@ -272,11 +274,14 @@ namespace SnowmeetApi.Controllers
                     //orderList = orderList.Where(o =>  ((o.retails.Any(r => r.retail_type == retailType) || retailType == null) )).ToList();
                     break;
                 case "养护":
-                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order.Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
+                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order.Where(o => (rawStartDate == null || o.biz_date.Date >= ((DateTime)rawStartDate).Date)
+                            && (rawEndDate == null || o.biz_date.Date <= ((DateTime)rawEndDate).Date)
                             && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
                             && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
-                            && (allShops || shopList.Contains(o.shop.Trim())) && (type == null || o.type.Trim().Equals(type.Trim()))
+                            && (allShops || shopList.Contains(o.shop.Trim()))
+                            && (type == null || o.type.Trim().Equals(type.Trim()) || (brandId != null && o.type == InternalCareRules.OrderType))
                             && o.valid == 1 && (orderId == null || o.id == orderId)
+                            && (brandId == null || o.cares.Any(c => c.valid == 1 && !c.is_cancel && c.brand_id == brandId))
                             && (isSummerCare == null || (o.cares.Any(c => (c.biz_type == "非雪季养护")) == isSummerCare))
                             && (useCard == null || (useCard == (o.cares.Any(c => (c.valid == 1 && c.use_card == true))
                                 || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid))))
@@ -1213,6 +1218,11 @@ namespace SnowmeetApi.Controllers
                 newOrders = OrderQueryRules.ExcludeUnpaidSelfServiceCardOrders(newOrders);
             }
 
+            if (newOrders.Any(o => o.cares != null && o.cares.Count > 0))
+            {
+                await CareEquipmentMergeService.ApplyAsync(_db, newOrders.Where(o => o.cares != null).SelectMany(o => o.cares!));
+            }
+
             SnowmeetApi.Models.Order.RendOrderList(newOrders);
             return Ok(new ApiResult<List<SnowmeetApi.Models.Order>>()
             {
@@ -1229,6 +1239,11 @@ namespace SnowmeetApi.Controllers
             public double? totalChargeAmount { get; set; }
             public double? totalCardAmount { get; set; }
             public double? totalDiscountAmount { get; set; }
+            public double? totalRefundAmount { get; set; }
+            // 退款前口径给新版养护列表；旧客户端仍使用原有跳过全额退款的字段。
+            public double? careChargeBeforeRefundAmount { get; set; }
+            public double? careCardBeforeRefundAmount { get; set; }
+            public double? careDiscountBeforeRefundAmount { get; set; }
             public decimal? restaurantTotalAmount { get; set; }
             public decimal? restaurantDiscountAmount { get; set; }
             public decimal? restaurantEntertainAmount { get; set; }
@@ -1244,6 +1259,8 @@ namespace SnowmeetApi.Controllers
                     total = filtered.Count,
                     totalEarnAmount = includeEarnTotal ? filtered.Sum(o => o.totalEarnAmount) : null,
                     items = filtered.OrderByDescending(o => o.biz_date)
+                        .ThenByDescending(o => o.create_date)
+                        .ThenByDescending(o => o.id)
                         .Skip((pageIndex - 1) * pageSize).Take(pageSize).ToList()
                 };
             }
@@ -1256,7 +1273,7 @@ namespace SnowmeetApi.Controllers
             bool? isPackage = null, bool? isOnCredit = null, bool? haveDiscount = null, string? status = null, string? cell = null,
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? rentStatus = null,
-            string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false)
+            string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null)
         {
             shop = shop == null ? null : Util.UrlDecode(shop);
             if (crossShopOnly && string.IsNullOrWhiteSpace(shop)) shop = null;
@@ -1315,9 +1332,21 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            if (brandId != null)
+            {
+                Brand? brandRow = await _db.brand.AsNoTracking().FirstOrDefaultAsync(b => b.id == brandId.Value);
+                if (brandRow == null)
+                {
+                    return Ok(new ApiResult<PagedOrderResult>() { code = 1, message = "品牌不存在", data = null });
+                }
+                if (brandRow.hidden && staff.title_level < 300)
+                {
+                    return Ok(new ApiResult<PagedOrderResult>() { code = 1, message = "没有权限", data = null });
+                }
+            }
             List<SnowmeetApi.Models.Order> orders = await GetCommonOrders(orderId, shop, null, null, type, startDate, endDate, payOption,
                 isTest, isEntertain, isPackage, isOnCredit, haveDiscount, status, null, null, haveWarranty, retailType, keyword, isSummerCare,
-                rentCategoryId, rentItemName, useCard, cell, rentStatus, hasRetailFilter, crossShopOnly);
+                rentCategoryId, rentItemName, useCard, cell, rentStatus, hasRetailFilter, crossShopOnly, brandId: brandId);
             List<SnowmeetApi.Models.Order> filtered = OrderQueryRules.FilterByCustomerCellSuffix(orders, cell);
             // 同 GetOrdersByStaff：零售列表不显示「顾客自助买卡、还没付款」的单
             if (type == "零售")
@@ -1389,7 +1418,7 @@ namespace SnowmeetApi.Controllers
                 HashSet<int> pagedIdSet = pagedIds.ToHashSet();
                 List<SnowmeetApi.Models.Order> amountOrders = filtered
                     .Where(o => pagedIdSet.Contains(o.id)
-                        || ((!isEntertain.GetValueOrDefault() || o.dealed == 1) && !CareAmountRules.ShouldSkipOrderAmounts(o)))
+                        || ((!isEntertain.GetValueOrDefault() || o.dealed == 1) && !CareAmountRules.ShouldSkipOrderAmounts(o, includeRefundedAmounts: true)))
                     .ToList();
                 await MarkNewCareCustomersAsync(paged);
                 // 每件装备的「金额」「减免」（招待 / 质保的装备也要显示：按所做项目算标准价，减免到 0 元）
@@ -1401,8 +1430,11 @@ namespace SnowmeetApi.Controllers
                 await FillCareTicketAndCoachCardNamesAsync(paged);
                 // 养护购卡单里卖出的卡款（本页卡片展示 + 全结果集汇总行「卡类零售」）
                 await FillCareCardAmountsAsync(amountOrders);
-                (result.totalChargeAmount, result.totalCardAmount, result.totalDiscountAmount, result.totalEarnAmount) =
+                (result.totalChargeAmount, result.totalCardAmount, result.totalDiscountAmount, result.totalRefundAmount, result.totalEarnAmount) =
                     CareAmountRules.SummarizeOrders(filtered, effectiveOnly: isEntertain == true);
+                (result.careChargeBeforeRefundAmount, result.careCardBeforeRefundAmount, result.careDiscountBeforeRefundAmount, _, _) =
+                    CareAmountRules.SummarizeOrders(filtered, effectiveOnly: isEntertain == true, includeRefundedAmounts: true);
+                await CareEquipmentMergeService.ApplyAsync(_db, paged.Where(o => o.cares != null).SelectMany(o => o.cares!));
             }
             SnowmeetApi.Models.Order.RendOrderList(paged);
             return Ok(new ApiResult<PagedOrderResult>()
@@ -1632,6 +1664,10 @@ namespace SnowmeetApi.Controllers
             {
                 order.pay_flow_status = Models.Order.PayFlowStatus.待支付.ToString();
                 await UpdateOrder(order, member.id, null, "顾客微信小程序打开待支付订单");
+            }
+            if (order.cares != null && order.cares.Count > 0)
+            {
+                await CareEquipmentMergeService.ApplyAsync(_db, order.cares);
             }
             return Ok(new ApiResult<Models.Order>()
             {
@@ -3262,6 +3298,10 @@ namespace SnowmeetApi.Controllers
                     message = "订单和当前用户无关",
                     data = null
                 });
+            }
+            if (order?.cares != null && order.cares.Count > 0)
+            {
+                await CareEquipmentMergeService.ApplyAsync(_db, order.cares);
             }
             return Ok(new ApiResult<Models.Order?>()
             {

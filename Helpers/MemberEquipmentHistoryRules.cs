@@ -105,6 +105,45 @@ namespace SnowmeetApi.Helpers
                     continue;
                 }
 
+                if (string.Equals(field, "merge_id", StringComparison.OrdinalIgnoreCase))
+                {
+                    string curr = CleanValue(log.current_value);
+                    items.Add(new MemberEquipmentHistoryItem
+                    {
+                        kind = "merge",
+                        field = "merge_id",
+                        fieldLabel = "合并至其他装备",
+                        time = log.create_date,
+                        staffId = log.staff_id,
+                        staffName = StaffName(log),
+                        from = "原装备",
+                        to = curr == "" ? "无" : ("装备#" + curr),
+                        scene = CleanNullable(log.scene),
+                        memo = CleanNullable(log.manual_memo)
+                    });
+                    continue;
+                }
+
+                if (string.Equals(field, "merge_from", StringComparison.OrdinalIgnoreCase))
+                {
+                    string prev = CleanValue(log.prev_value);
+                    string curr = CleanValue(log.current_value);
+                    items.Add(new MemberEquipmentHistoryItem
+                    {
+                        kind = "merge",
+                        field = "merge_from",
+                        fieldLabel = "合并入装备",
+                        time = log.create_date,
+                        staffId = log.staff_id,
+                        staffName = StaffName(log),
+                        from = prev == "" ? "原装备" : ("装备#" + prev + (curr != "" ? ("（" + curr + "）") : "")),
+                        to = "本装备",
+                        scene = CleanNullable(log.scene),
+                        memo = CleanNullable(log.manual_memo)
+                    });
+                    continue;
+                }
+
                 string label = FieldLabel(field);
                 if (label == "") continue;
 

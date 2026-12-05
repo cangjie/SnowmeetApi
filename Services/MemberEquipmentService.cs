@@ -102,7 +102,7 @@ namespace SnowmeetApi.Services
         public async Task<int> CountActiveAsync(int memberId)
         {
             return await _db.memberEquipment.AsNoTracking()
-                .CountAsync(e => e.member_id == memberId && e.valid == 1);
+                .CountAsync(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null);
         }
 
         public async Task<List<MemberEquipmentView>> ListAsync(int memberId, string? equipment = null, DateTime? asOf = null)
@@ -118,8 +118,25 @@ namespace SnowmeetApi.Services
                 .Where(e => e.member_id == memberId);
 
             List<MemberEquipment> allRows = await q.OrderByDescending(e => e.id).ToListAsync();
-            List<MemberEquipment> rows = allRows.Where(e => e.valid == 1 && (equipType == null || e.equipment == equipType)).ToList();
+            List<MemberEquipment> activeRows = allRows.Where(CareEquipmentMergeService.IsActiveUnmerged).ToList();
+            List<MemberEquipment> rows = activeRows.Where(e => equipType == null || e.equipment == equipType).ToList();
             if (rows.Count == 0) return new List<MemberEquipmentView>();
+
+            Dictionary<int, MemberEquipment> validById = allRows.Where(e => e.valid == 1).ToDictionary(e => e.id);
+            Dictionary<int, HashSet<int>> equipmentIdsByTarget = new Dictionary<int, HashSet<int>>();
+            foreach (MemberEquipment eq in validById.Values)
+            {
+                MemberEquipment resolved = CareEquipmentMergeService.IsMerged(eq)
+                    ? (CareEquipmentMergeService.ResolveTarget(eq, validById) ?? eq)
+                    : eq;
+                int ownerId = CareEquipmentMergeService.IsActiveUnmerged(resolved) ? resolved.id : eq.id;
+                if (!equipmentIdsByTarget.TryGetValue(ownerId, out HashSet<int>? set))
+                {
+                    set = new HashSet<int>();
+                    equipmentIdsByTarget[ownerId] = set;
+                }
+                set.Add(eq.id);
+            }
 
             // 关联查询该会员历次有效非取消养护单时间，兼容回填前的历史单（按类型+品牌+长度匹配）与新单（按 member_equipment_id 匹配）
             var careRows = await (
@@ -149,18 +166,32 @@ namespace SnowmeetApi.Services
             DateTime seasonEnd = seasonStart.AddYears(1);
             var seasonCares = careDates.Where(c => c.orderType == "养护" && c.is_test == 0
                 && c.create_date >= seasonStart && c.create_date < seasonEnd && c.create_date <= now).ToList();
-            var legacyCounts = allRows.Where(r => !string.IsNullOrWhiteSpace(r.brand))
+            var legacyCounts = allRows.Where(r => r.is_merge == 0 && r.merge_id == null && !string.IsNullOrWhiteSpace(r.brand))
                 .GroupBy(r => ((r.equipment ?? "").Trim(), r.brand!.Trim(), (r.scale ?? "").Trim()))
                 .ToDictionary(g => g.Key, g => g.Count());
             var sourceOwners = allRows.Where(r => r.source_care_id != null)
                 .GroupBy(r => r.source_care_id!.Value)
-                .ToDictionary(g => g.Key, g => g.Select(r => r.id).ToArray());
+                .ToDictionary(g => g.Key, g => g.Select(r =>
+                {
+                    if (r.valid == 1 && CareEquipmentMergeService.IsMerged(r))
+                    {
+                        MemberEquipment? resolved = CareEquipmentMergeService.ResolveTarget(r, validById);
+                        if (resolved != null && CareEquipmentMergeService.IsActiveUnmerged(resolved))
+                        {
+                            return resolved.id;
+                        }
+                    }
+                    return r.id;
+                }).Distinct().ToArray());
             var firstCareByEquipment = new Dictionary<int, int>();
             foreach (var row in rows)
             {
+                HashSet<int> matchEquipIds = equipmentIdsByTarget.TryGetValue(row.id, out HashSet<int>? set)
+                    ? set
+                    : new HashSet<int> { row.id };
                 var key = ((row.equipment ?? "").Trim(), (row.brand ?? "").Trim(), (row.scale ?? "").Trim());
                 bool uniqueLegacy = key.Item2.Length > 0 && legacyCounts.TryGetValue(key, out int count) && count == 1;
-                var first = seasonCares.Where(c => c.member_equipment_id == row.id
+                var first = seasonCares.Where(c => (c.member_equipment_id != null && matchEquipIds.Contains(c.member_equipment_id.Value))
                     || (c.member_equipment_id == null &&
                         ((sourceOwners.TryGetValue(c.id, out var owners) && owners.Length == 1 && owners[0] == row.id)
                         || (!sourceOwners.ContainsKey(c.id) && uniqueLegacy
@@ -178,8 +209,11 @@ namespace SnowmeetApi.Services
                 .GroupBy(ci => ci.care_id).ToDictionary(g => g.Key, g => g.First().image);
             List<MemberEquipmentView> views = rows.Select(r =>
             {
+                HashSet<int> matchEquipIds = equipmentIdsByTarget.TryGetValue(r.id, out HashSet<int>? set)
+                    ? set
+                    : new HashSet<int> { r.id };
                 DateTime? byId = careDates
-                    .Where(c => c.member_equipment_id == r.id)
+                    .Where(c => c.member_equipment_id != null && matchEquipIds.Contains(c.member_equipment_id.Value))
                     .Select(c => (DateTime?)c.create_date)
                     .Max();
 
@@ -280,6 +314,8 @@ namespace SnowmeetApi.Services
             MemberEquipment? row = await _db.memberEquipment.AsTracking()
                 .FirstOrDefaultAsync(e => e.id == id && e.valid == 1);
             if (row == null) throw new InvalidOperationException("未找到该装备或已删除");
+            if (CareEquipmentMergeService.IsMerged(row))
+                throw new InvalidOperationException("该装备已被合并，请到合并后的装备下修改");
 
             string? equipType = NormalizeEquipmentType(equipment);
             if (equipType == null) throw new InvalidOperationException("请选择装备类型（双板或单板）");
@@ -321,6 +357,8 @@ namespace SnowmeetApi.Services
             MemberEquipment? row = await _db.memberEquipment.AsTracking()
                 .FirstOrDefaultAsync(e => e.id == id && e.valid == 1);
             if (row == null) throw new InvalidOperationException("未找到该装备或已删除");
+            if (CareEquipmentMergeService.IsMerged(row))
+                throw new InvalidOperationException("该装备已被合并，不能删除");
 
             DateTime now = DateTime.Now;
             row.valid = 0;
@@ -340,6 +378,88 @@ namespace SnowmeetApi.Services
             log.create_date = now;
             await _db.coreDataModLog.AddAsync(log);
             await _db.SaveChangesAsync();
+        }
+
+        /// <summary>
+        /// 会员装备合并（sourceId → targetId）：
+        ///   · 源装备置 is_merge = 1、merge_id = target.id（valid 保持 1），在装备列表隐藏；
+        ///   · 目标装备保持正常（is_merge = 0、merge_id = null），自身信息不改动；
+        ///   · 不改写任何历史 care.member_equipment_id（保留原装备 ID），历史订单读取时再叠加目标装备信息。
+        /// </summary>
+        public async Task<MemberEquipmentView> MergeByStaffAsync(
+            int sourceId, int targetId, int staffId, string scene = "会员装备合并")
+        {
+            if (sourceId <= 0 || targetId <= 0)
+            {
+                throw new InvalidOperationException("参数为空");
+            }
+            if (sourceId == targetId)
+            {
+                throw new InvalidOperationException("不能合并到自己");
+            }
+
+            MemberEquipment? source = await _db.memberEquipment.AsTracking()
+                .FirstOrDefaultAsync(e => e.id == sourceId && e.valid == 1);
+            MemberEquipment? target = await _db.memberEquipment.AsTracking()
+                .FirstOrDefaultAsync(e => e.id == targetId && e.valid == 1);
+            if (source == null || target == null)
+            {
+                throw new InvalidOperationException("未找到该装备或已删除");
+            }
+            if (source.member_id != target.member_id)
+            {
+                throw new InvalidOperationException("只能合并同一会员名下的装备");
+            }
+            if (CareEquipmentMergeService.IsMerged(source))
+            {
+                throw new InvalidOperationException("源装备已被合并");
+            }
+            if (CareEquipmentMergeService.IsMerged(target))
+            {
+                throw new InvalidOperationException("目标装备已被合并，不能作为合并目标");
+            }
+
+            DateTime now = DateTime.Now;
+            string sourceSummary = SummaryText(source);
+            string targetSummary = SummaryText(target);
+
+            source.is_merge = 1;
+            source.merge_id = target.id;
+            source.update_date = now;
+            _db.memberEquipment.Entry(source).State = EntityState.Modified;
+
+            CoreDataModLog sourceLog = CoreDataModLog.CreateManualLog(
+                MemberEquipmentHistoryRules.TABLE_NAME,
+                "merge_id",
+                source.id,
+                scene,
+                source.member_id,
+                staffId,
+                null,
+                target.id.ToString(),
+                sourceSummary + " → " + targetSummary);
+            sourceLog.create_date = now;
+
+            CoreDataModLog targetLog = CoreDataModLog.CreateManualLog(
+                MemberEquipmentHistoryRules.TABLE_NAME,
+                "merge_from",
+                target.id,
+                scene,
+                target.member_id,
+                staffId,
+                source.id.ToString(),
+                sourceSummary,
+                "合并自装备 #" + source.id);
+            targetLog.create_date = now;
+
+            await _db.coreDataModLog.AddRangeAsync(sourceLog, targetLog);
+            await _db.SaveChangesAsync();
+
+            if (target.image_id != null)
+            {
+                target.image = await _db.UploadFile.AsNoTracking().FirstOrDefaultAsync(u => u.id == target.image_id.Value);
+            }
+            return ToView(target, BaseUrl, null);
         }
 
         public async Task<List<MemberEquipmentHistoryItem>> GetHistoryAsync(int id)
@@ -421,6 +541,19 @@ namespace SnowmeetApi.Services
                     MemberEquipment? existing = await _db.memberEquipment.AsTracking()
                         .FirstOrDefaultAsync(e => e.id == refId.Value && e.member_id == memberId && e.valid == 1);
 
+                    if (existing != null && CareEquipmentMergeService.IsMerged(existing))
+                    {
+                        MemberEquipment? resolved = await CareEquipmentMergeService.ResolveMergedTargetAsync(_db, existing.id);
+                        existing = resolved != null && resolved.member_id == memberId && CareEquipmentMergeService.IsActiveUnmerged(resolved)
+                            ? await _db.memberEquipment.AsTracking()
+                                .FirstOrDefaultAsync(e => e.id == resolved.id && e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null)
+                            : null;
+                        if (existing != null)
+                        {
+                            await UpdateCareEquipmentLinkAsync(care, existing.id);
+                        }
+                    }
+
                     if (existing != null)
                     {
                         await ApplyEquipmentUpdateAsync(existing, equipType, normBrand, normScale, normSerials,
@@ -435,7 +568,7 @@ namespace SnowmeetApi.Services
                     // 品牌可能只存了编号，不能在库里按文字比：库里按会员、类型取候选，品牌按是不是同一个在内存里认
                     string scaleKey = (normScale ?? "").TrimEnd(' ');
                     List<MemberEquipment> sameType = await _db.memberEquipment.AsNoTracking()
-                        .Where(e => e.member_id == memberId && e.valid == 1 && e.equipment == equipType)
+                        .Where(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null && e.equipment == equipType)
                         .OrderByDescending(e => e.id)
                         .ToListAsync();
                     BrandCatalog brands = await BrandCatalog.LoadAsync(_db);
@@ -534,10 +667,32 @@ namespace SnowmeetApi.Services
             {
                 MemberEquipment? existing = await _db.memberEquipment.AsTracking()
                     .FirstOrDefaultAsync(e => e.id == refId.Value && e.member_id == memberId && e.valid == 1);
+                if (existing != null && CareEquipmentMergeService.IsMerged(existing))
+                {
+                    MemberEquipment? resolved = await CareEquipmentMergeService.ResolveMergedTargetAsync(_db, existing.id);
+                    if (resolved != null && resolved.member_id == memberId && CareEquipmentMergeService.IsActiveUnmerged(resolved))
+                    {
+                        MemberEquipment? trackedTarget = await _db.memberEquipment.AsTracking()
+                            .FirstOrDefaultAsync(e => e.id == resolved.id && e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null);
+                        if (trackedTarget != null)
+                        {
+                            // 仅同步改动到目标装备档案，不改写历史 care.member_equipment_id
+                            string targetEquip = equipChanged ? newEquip : (NormalizeEquipmentType(trackedTarget.equipment) ?? newEquip);
+                            string? targetBrand = brandChanged ? newBrand : (NormalizeText(trackedTarget.brand) ?? newBrand);
+                            string? targetScale = scaleChanged ? newScale : (NormalizeText(trackedTarget.scale) ?? newScale);
+                            string? targetSerials = serialsChanged ? newSerials : (NormalizeSerials(trackedTarget.serials) ?? newSerials);
+                            trackedTarget.carriedUnknownBrand = carriedUnknownBrand;
+                            await ApplyEquipmentUpdateAsync(trackedTarget, targetEquip, targetBrand, targetScale, targetSerials,
+                                staffId, "养护订单详情修改装备", orderMemo);
+                            return;
+                        }
+                    }
+                    existing = null;
+                }
                 if (existing != null)
                 {
                     List<MemberEquipment> records = await _db.memberEquipment.AsTracking()
-                        .Where(e => e.member_id == memberId && e.valid == 1)
+                        .Where(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null)
                         .ToListAsync();
                     MemberEquipment counterpart = CareEquipmentDiffRules.Counterpart(care, existing, records);
                     if (counterpart.id != existing.id)
@@ -571,7 +726,7 @@ namespace SnowmeetApi.Services
             if (newBrand != null)
             {
                 List<MemberEquipment> candidates = await _db.memberEquipment.AsTracking()
-                    .Where(e => e.member_id == memberId && e.valid == 1 && e.equipment == newEquip)
+                    .Where(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null && e.equipment == newEquip)
                     .OrderByDescending(e => e.id)
                     .ToListAsync();
                 string scaleKey = newScale ?? "";
@@ -603,6 +758,79 @@ namespace SnowmeetApi.Services
                 memberId, care, newEquip, newBrand, newScale, newSerials,
                 ResolveFirstPhotoId(care, firstPhotoByCareId),
                 staffId, "养护订单详情新增装备", orderMemo, carriedUnknownBrand);
+        }
+
+        /// <summary>
+        /// 已合并装备的养护订单详情页编辑时，保持原 care 表与 member_equipment_id 不动，
+        /// 仅把发生实质变更的装备字段同步更新到合并后的目标装备档案。
+        /// </summary>
+        public async Task SyncMergedCareDetailEditAsync(
+            Care oriCare,
+            MemberEquipment targetSnapshot,
+            string? postedEquip,
+            string? postedBrand,
+            string? postedScale,
+            string? postedSerials,
+            int? staffId)
+        {
+            if (oriCare == null || oriCare.is_cancel || targetSnapshot == null)
+            {
+                return;
+            }
+
+            MemberEquipment? trackedTarget = await _db.memberEquipment.AsTracking()
+                .FirstOrDefaultAsync(e => e.id == targetSnapshot.id && e.valid == 1 && e.is_merge == 0 && e.merge_id == null);
+            if (trackedTarget == null)
+            {
+                return;
+            }
+
+            string targetEquip = NormalizeEquipmentType(postedEquip)
+                ?? NormalizeEquipmentType(trackedTarget.equipment)
+                ?? NormalizeEquipmentType(oriCare.equipment)
+                ?? "";
+            if (targetEquip == "")
+            {
+                return;
+            }
+
+            string? normPostedBrand = NormalizeText(postedBrand);
+            string? normTargetBrand = NormalizeText(targetSnapshot.brand);
+            string canonicalBrand = (await BrandCatalog.LoadAsync(_db))
+                .Canonical(targetEquip, targetSnapshot.equipment, normTargetBrand, normPostedBrand) ?? "";
+            string? resolvedBrand = canonicalBrand == "" ? null : canonicalBrand;
+            bool brandUnchanged = string.Equals(normTargetBrand, resolvedBrand, StringComparison.Ordinal);
+            if (brandUnchanged && trackedTarget.brand_id == null)
+            {
+                trackedTarget.carriedUnknownBrand = resolvedBrand;
+            }
+
+            string? normPostedScale = NormalizeText(postedScale);
+            string? normPostedSerials = NormalizeSerials(postedSerials);
+            string orderMemo = oriCare.order_id != null && oriCare.order_id.Value > 0
+                ? ("关联养护单 #" + oriCare.order_id.Value)
+                : "养护订单详情修改装备";
+            if (oriCare.order_id != null && oriCare.order_id.Value > 0)
+            {
+                string? orderCode = await _db.order.AsNoTracking()
+                    .Where(o => o.id == oriCare.order_id.Value)
+                    .Select(o => o.code)
+                    .FirstOrDefaultAsync();
+                if (!string.IsNullOrWhiteSpace(orderCode))
+                {
+                    orderMemo = "关联养护单 " + orderCode.Trim();
+                }
+            }
+
+            await ApplyEquipmentUpdateAsync(
+                trackedTarget,
+                targetEquip,
+                resolvedBrand,
+                normPostedScale,
+                normPostedSerials,
+                staffId,
+                "养护订单详情修改装备",
+                orderMemo);
         }
 
         private async Task ApplyEquipmentUpdateAsync(

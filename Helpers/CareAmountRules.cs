@@ -30,13 +30,14 @@ namespace SnowmeetApi.Helpers
 
         /// <summary>
         /// 汇总时是否跳过本单的装备应收/减免与卡类零售：
-        /// 全额退款单资金流已归零；未支付的有效单（待生成 / 待支付 / 订单关闭）尚未收款，均不计入（与前端口径一致）。
+        /// 旧版汇总跳过全额退款；新版同时展示退款时保留退款前金额，避免重复抵减。
+        /// 未支付的有效单（待生成 / 待支付 / 订单关闭）始终跳过。
         /// </summary>
-        public static bool ShouldSkipOrderAmounts(Order order)
+        public static bool ShouldSkipOrderAmounts(Order order, bool includeRefundedAmounts = false)
         {
             bool isTemp = order.cares == null || order.cares.Count == 0;
             string status = (order.orderStatus ?? "").Trim();
-            return status == "全额退款" || (!isTemp && (status == "待生成" || status == "待支付" || status == "订单关闭"));
+            return (!includeRefundedAmounts && status == "全额退款") || (!isTemp && (status == "待生成" || status == "待支付" || status == "订单关闭"));
         }
 
         /// <summary>
@@ -52,20 +53,23 @@ namespace SnowmeetApi.Helpers
         }
 
         /// <summary>
-        /// 计算全部筛选结果集的养护汇总（应收、卡类零售、减免、共计收款），按分四舍五入。
+        /// 计算全部筛选结果集的养护汇总；退款与订单 refundAmount 同口径，收款已扣过退款。
         /// </summary>
-        public static (double charge, double card, double discount, double earn) SummarizeOrders(
-            IEnumerable<Order> orders, bool effectiveOnly = false)
+        public static (double charge, double card, double discount, double refund, double earn) SummarizeOrders(
+            IEnumerable<Order> orders, bool effectiveOnly = false, bool includeRefundedAmounts = false)
         {
             IEnumerable<Order> source = effectiveOnly ? orders.Where(o => o.dealed == 1) : orders;
             double charge = 0;
             double card = 0;
             double discount = 0;
+            double refund = 0;
             double earn = 0;
             foreach (Order order in source)
             {
+                // 全额退款单的应收不计入，但实际退款仍须汇总。
+                refund += order.refundAmount;
                 earn += order.totalEarnAmount;
-                if (ShouldSkipOrderAmounts(order))
+                if (ShouldSkipOrderAmounts(order, includeRefundedAmounts))
                 {
                     continue;
                 }
@@ -76,7 +80,8 @@ namespace SnowmeetApi.Helpers
                 }
                 foreach (Care care in order.cares)
                 {
-                    if (care.is_cancel)
+                    // 已退款的订单保留取消装备的原始金额，用退款栏反映资金退回。
+                    if (care.is_cancel && !(includeRefundedAmounts && order.refundAmount > 0))
                     {
                         continue;
                     }
@@ -85,7 +90,7 @@ namespace SnowmeetApi.Helpers
                     discount += d;
                 }
             }
-            return (Cents(charge), Cents(card), Cents(discount), Cents(earn));
+            return (Cents(charge), Cents(card), Cents(discount), Cents(refund), Cents(earn));
         }
 
         private static double Cents(double value)

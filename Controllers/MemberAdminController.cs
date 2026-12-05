@@ -231,7 +231,7 @@ namespace SnowmeetApi.Controllers
                 .AsNoTracking().ToListAsync();
 
             int equipmentCount = await _db.memberEquipment
-                .Where(e => e.member_id == memberId && e.valid == 1)
+                .Where(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null)
                 .CountAsync();
 
             var data = new

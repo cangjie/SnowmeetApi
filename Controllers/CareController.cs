@@ -43,9 +43,30 @@ namespace SnowmeetApi.Controllers
             {
                 care.member_equipment_id = oriCare.member_equipment_id;
             }
+            MemberEquipment? mergedTarget = oriCare != null
+                ? await CareEquipmentMergeService.ResolveMergedTargetAsync(_db, oriCare.member_equipment_id)
+                : null;
+            string? postedEquip = null;
+            string? postedBrand = null;
+            string? postedScale = null;
+            string? postedSerials = null;
+            if (oriCare != null && mergedTarget != null)
+            {
+                // 已合并装备的历史单：保存时始终保留原 member_equipment_id 与库内历史装备字段（免误写伪差异日志）
+                care.member_equipment_id = oriCare.member_equipment_id;
+                postedEquip = care.equipment;
+                postedBrand = care.brand;
+                postedScale = care.scale;
+                postedSerials = care.serials;
+                care.equipment = oriCare.equipment;
+                care.brand = oriCare.brand;
+                care.brand_id = oriCare.brand_id;
+                care.scale = oriCare.scale;
+                care.serials = oriCare.serials;
+            }
             // 品牌改没改按品牌算（写修改日志之前就归一）：同一个品牌换种写法保持原来显示的名字，换了且认得出的用该品牌现在的名字，
             // 下面的修改日志、装备列表同步按字符串比才是对的。品牌编号保存时按名字定，不用页面带来的
-            if (oriCare != null)
+            else if (oriCare != null)
             {
                 BrandCatalog brandCatalog = await BrandCatalog.LoadAsync(_db);
                 care.brand = brandCatalog.Canonical(care.equipment, oriCare.equipment, oriCare.brand, care.brand);
@@ -83,13 +104,25 @@ namespace SnowmeetApi.Controllers
             // 安检、补传照片、维修留证也走这个保存，回传的是页面上读到的整件装备。「修改装备信息」的保存
             // 照常同步装备列表；其他保存只在订单上原来没填、这次补上时同步，会改掉或清掉已填的值就不同步，
             // 免得没刷新的页面把别处改过的档案写回旧值（用户 2026-11-29）。
-            if (oriCare != null
+            if (oriCare != null && mergedTarget != null)
+            {
+                if (scene == EquipmentEditScene)
+                {
+                    await new MemberEquipmentService(_db, _config).SyncMergedCareDetailEditAsync(
+                        oriCare, mergedTarget, postedEquip, postedBrand, postedScale, postedSerials, staffId);
+                }
+            }
+            else if (oriCare != null
                 && (scene == EquipmentEditScene || MemberEquipmentService.KeepsFilledEquipmentInfo(oriCare, care)))
             {
                 await new MemberEquipmentService(_db, _config).SyncCareDetailEditAsync(oriCare, care, staffId);
             }
             care.tasks = await _db.careTask.Where(c => c.care_id == care.id && c.valid == 1).OrderBy(t => t.id)
                 .Include(t => t.staff).AsNoTracking().ToListAsync();
+            if (mergedTarget != null)
+            {
+                await CareEquipmentMergeService.ApplyAsync(_db, new[] { care });
+            }
             return care;
         }
         [HttpGet]
@@ -268,6 +301,7 @@ namespace SnowmeetApi.Controllers
             }
             else
             {
+                await CareEquipmentMergeService.ApplyAsync(_db, new[] { care });
                 return Ok(new ApiResult<Care?>()
                 {
                     code = 0,
@@ -1995,7 +2029,7 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<object>() { code = 1, message = "没有权限", data = null });
             }
             equipment = Util.UrlDecode(equipment).Trim();
-            if (await _db.memberEquipment.AsNoTracking().AnyAsync(e => e.member_id == memberId && e.valid == 1))
+            if (await _db.memberEquipment.AsNoTracking().AnyAsync(e => e.member_id == memberId && e.valid == 1 && e.is_merge == 0 && e.merge_id == null))
             {
                 // 旧版小程序只调本接口（新版调 MemberEquipment/ListByStaff）：过滤无品牌项并兜底日期，保证旧版弹窗展示不留空
                 List<MemberEquipmentView> managedList = (await new MemberEquipmentService(_db, _config).ListAsync(memberId, equipment))
@@ -2166,6 +2200,7 @@ namespace SnowmeetApi.Controllers
 
             int total = unpicked.Count;
             List<Care> paged = unpicked.Skip((pageIndex - 1) * pageSize).Take(pageSize).ToList();
+            await CareEquipmentMergeService.ApplyAsync(_db, paged);
 
             return Ok(new ApiResult<PagedCareItemResult>()
             {
@@ -2222,6 +2257,8 @@ namespace SnowmeetApi.Controllers
                 .Include(c => c.order).ThenInclude(o => o.member).ThenInclude(m => m.memberSocialAccounts)
                 .AsSplitQuery().AsNoTracking()
                 .ToListAsync();
+
+            await CareEquipmentMergeService.ApplyAsync(_db, candidates);
 
             List<CareProgressItem> progressItems = new();
             foreach (Care care in candidates)

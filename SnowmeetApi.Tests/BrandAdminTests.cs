@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Controllers;
@@ -16,7 +17,13 @@ public class BrandAdminTests
     private const string Clerk = "session-7";   // 职级 100
     private const string Nobody = "session-3";  // 不是员工
 
+    private sealed class Http : IHttpContextAccessor
+    {
+        public HttpContext? HttpContext { get; set; } = new DefaultHttpContext();
+    }
+
     private static BrandController Ctl(CoachFixture f) => new(f.NewContext());
+    private static OrderController OrderCtl(CoachFixture f) => new(f.NewContext(), f.Config, new Http());
 
     private static ApiResult<T> Api<T>(ActionResult<ApiResult<T>> result)
         => Assert.IsType<ApiResult<T>>(Assert.IsType<OkObjectResult>(result.Result).Value);
@@ -349,5 +356,117 @@ public class BrandAdminTests
         }
 
         Assert.Equal(before, await SnapshotAsync(f));
+    }
+
+    [Fact]
+    public async Task 品牌养护订单_按时间倒序过滤分页与合并装备展示()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var (atomic, head, _) = await SeedAsync(f);
+        int abba = await AddBrandAsync(f, "双板", "ABBA", hidden: true);
+
+        var db = f.NewContext();
+        var srcEq = new MemberEquipment
+        {
+            member_id = CoachFixture.StudentA,
+            equipment = "双板",
+            scale = "165",
+            valid = 1
+        };
+        var dstEq = new MemberEquipment
+        {
+            member_id = CoachFixture.StudentA,
+            equipment = "双板",
+            scale = "175",
+            serials = "DST-75",
+            valid = 1
+        };
+        db.memberEquipment.AddRange(srcEq, dstEq);
+        await db.SaveChangesAsync();
+        await SetStoredEquipmentAsync(f, srcEq.id, null, atomic);
+        await SetStoredEquipmentAsync(f, dstEq.id, null, head);
+
+        srcEq.is_merge = 1;
+        srcEq.merge_id = dstEq.id;
+        db.memberEquipment.Entry(srcEq).State = EntityState.Modified;
+
+        DateTime t1 = new DateTime(2026, 12, 1, 10, 0, 0);
+        DateTime t2 = new DateTime(2026, 12, 3, 15, 0, 0);
+        DateTime t3 = new DateTime(2026, 12, 4, 9, 0, 0);
+
+        Order MakeOrder(string code, DateTime bizDate, string type = "养护", int valid = 1, int isTest = 0, params Care[] cares)
+        {
+            var o = new Order
+            {
+                code = code,
+                type = type,
+                shop = "万龙服务中心",
+                member_id = type == "内部养护" ? null : CoachFixture.StudentA,
+                contact_name = type == "内部养护" ? null : "张三",
+                contact_num = type == "内部养护" ? null : "13800001111",
+                biz_date = bizDate,
+                create_date = bizDate,
+                dealed = 1,
+                valid = valid,
+                is_test = isTest
+            };
+            o.cares.AddRange(cares);
+            return o;
+        }
+
+        Care olderCare = new() { equipment = "双板", scale = "165", member_equipment_id = srcEq.id, need_wax = 1, valid = 1, create_date = t1 };
+        Care midCare1 = new() { equipment = "双板", scale = "168", need_edge = 1, edge_degree = "88", valid = 1, create_date = t2 };
+        Care midCare2 = new() { equipment = "双板", scale = "172", need_wax = 1, valid = 1, create_date = t2 };
+        Care cancelledCare = new() { equipment = "双板", scale = "160", is_cancel = true, valid = 1, create_date = t2 };
+        Care otherBrandCare = new() { equipment = "双板", scale = "170", valid = 1, create_date = t2 };
+        Care newestInternalCare = new() { equipment = "双板", scale = "174", need_wax = 1, valid = 1, create_date = t3 };
+        Care testOrderCare = new() { equipment = "双板", scale = "170", valid = 1, create_date = t3 };
+        Care invalidOrderCare = new() { equipment = "双板", scale = "170", valid = 1, create_date = t3 };
+        Care hiddenBrandCare = new() { equipment = "双板", scale = "162", valid = 1, create_date = t3 };
+
+        Order o1 = MakeOrder("YH_OLD", t1, "养护", 1, 0, olderCare);
+        Order o2 = MakeOrder("YH_MID", t2, "养护", 1, 0, midCare1, midCare2, cancelledCare, otherBrandCare);
+        Order o3 = MakeOrder("NB_NEW", t3, "内部养护", 1, 0, newestInternalCare);
+        Order oTest = MakeOrder("YH_TEST", t3, "养护", 1, 1, testOrderCare);
+        Order oInvalid = MakeOrder("YH_INV", t3, "养护", 0, 0, invalidOrderCare);
+        Order oHidden = MakeOrder("YH_HID", t3, "养护", 1, 0, hiddenBrandCare);
+
+        db.order.AddRange(o1, o2, o3, oTest, oInvalid, oHidden);
+        await db.SaveChangesAsync();
+
+        foreach (var c in new[] { olderCare, midCare1, midCare2, cancelledCare, newestInternalCare, testOrderCare, invalidOrderCare })
+            await SetStoredCareAsync(f, c.id, null, atomic);
+        await SetStoredCareAsync(f, otherBrandCare.id, null, head);
+        await SetStoredCareAsync(f, hiddenBrandCare.id, null, abba);
+
+        // 非员工拒绝
+        var unauth = Api(await OrderCtl(f).GetOrdersByStaffPaged(
+            null, null, "养护", null, null, null, Nobody, null, isTest: false, pageIndex: 1, pageSize: 50, brandId: atomic));
+        Assert.Equal(1, unauth.code);
+
+        // 普通店员不能查看隐藏品牌，但可查看正常品牌
+        var clerkHidden = Api(await OrderCtl(f).GetOrdersByStaffPaged(
+            null, null, "养护", null, null, null, Clerk, null, isTest: false, pageIndex: 1, pageSize: 50, brandId: abba));
+        Assert.Equal(1, clerkHidden.code);
+        var adminHidden = Ok(await OrderCtl(f).GetOrdersByStaffPaged(
+            null, null, "养护", null, null, null, Admin, null, isTest: false, pageIndex: 1, pageSize: 50, brandId: abba));
+        Assert.Equal(1, adminHidden.total);
+
+        // 第 1 页每页 2 单：倒序应先返回 NB_NEW (t3)，再返回 YH_MID (t2)
+        var page1 = Ok(await OrderCtl(f).GetOrdersByStaffPaged(
+            null, null, "养护", null, null, null, Clerk, null, isTest: false, pageIndex: 1, pageSize: 2, brandId: atomic));
+        Assert.Equal(3, page1.total);
+        Assert.Equal(new[] { "NB_NEW", "YH_MID" }, page1.items.Select(i => i.code));
+        Assert.Equal(4, page1.items[1].cares!.Count); // 保留整单格式
+
+        // 第 2 页：返回 YH_OLD (t1)；已合并源装备保留原 member_equipment_id 并显示目标 Head/海德 175
+        var page2 = Ok(await OrderCtl(f).GetOrdersByStaffPaged(
+            null, null, "养护", null, null, null, Clerk, null, isTest: false, pageIndex: 2, pageSize: 2, brandId: atomic));
+        var oldRow = Assert.Single(page2.items);
+        Assert.Equal("YH_OLD", oldRow.code);
+        var mergedItem = Assert.Single(oldRow.cares!);
+        Assert.Equal(srcEq.id, mergedItem.member_equipment_id);
+        Assert.NotNull(mergedItem.mergedEquipment);
+        Assert.Equal(("Head/海德", "175", "DST-75"), (mergedItem.brand, mergedItem.scale, mergedItem.serials));
     }
 }

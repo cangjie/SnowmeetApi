@@ -23,6 +23,8 @@ namespace SnowmeetApi.Models
         public int? image_id { get; set; }
         public int? source_care_id { get; set; }
         public int valid { get; set; } = 1;
+        public int is_merge { get; set; } = 0;
+        public int? merge_id { get; set; }
         public DateTime create_date { get; set; } = DateTime.Now;
         public DateTime? update_date { get; set; }
 

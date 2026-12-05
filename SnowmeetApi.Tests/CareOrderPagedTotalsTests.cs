@@ -69,7 +69,12 @@ public class CareOrderPagedTotalsTests
                 new OrderPayment
                 {
                     pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1,
-                    refunds = new() { new OrderPaymentRefund { amount = 30, state = 1, refund_id = "rf-part" } }
+                    refunds = new()
+                    {
+                        new OrderPaymentRefund { amount = 30, state = 1, refund_id = "rf-part" },
+                        // 含卡退款尚未成功时不能提前扣收款或计入退款。
+                        new OrderPaymentRefund { amount = 25, state = 0, refund_id = "pending", card_refund_batch_id = 1 }
+                    }
                 }
             }
         };
@@ -104,11 +109,13 @@ public class CareOrderPagedTotalsTests
         };
 
         var all = new[] { normal, cardSale, free, partialRefund, fullRefund, pendingGen, unpaid, closedOrder };
-        Assert.Equal((628.0, 1800.0, 228.0, 2170.0), CareAmountRules.SummarizeOrders(all));
+        Assert.Equal((628.0, 1800.0, 228.0, 180.0, 2170.0), CareAmountRules.SummarizeOrders(all));
+        // 新版保留退款前的金额和卡款，退款仍只扣一次。
+        Assert.Equal((798.0, 2700.0, 248.0, 180.0, 2170.0), CareAmountRules.SummarizeOrders(all, includeRefundedAmounts: true));
 
         // 招待筛选只统计 dealed == 1 的已生效订单
         var entertainList = new[] { free, freeDraft };
-        Assert.Equal((168.0, 0.0, 168.0, 0.0), CareAmountRules.SummarizeOrders(entertainList, effectiveOnly: true));
+        Assert.Equal((168.0, 0.0, 168.0, 0.0, 0.0), CareAmountRules.SummarizeOrders(entertainList, effectiveOnly: true));
     }
 
     [Fact]
@@ -123,7 +130,8 @@ public class CareOrderPagedTotalsTests
             type = "养护", shop = Wanlong, valid = 1, is_test = 0, dealed = 1, member_id = CoachFixture.StudentA,
             biz_date = now.AddHours(-4), create_date = now.AddHours(-4), pay_option = "普通", total_amount = 200,
             cares = new() { new Care { equipment = "双板", need_edge = 1, need_wax = 1, biz_type = "雪季养护", valid = 1, common_charge = 230, discount = 30, create_date = now.AddHours(-4) } },
-            payments = new() { new OrderPayment { pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1 } }
+            payments = new() { new OrderPayment { pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1,
+                refunds = new() { new OrderPaymentRefund { amount = 30, state = 1, refund_id = "rf-part" } } } }
         };
         var o2 = new Order
         {
@@ -179,7 +187,13 @@ public class CareOrderPagedTotalsTests
             Assert.Equal(398.0, p.totalChargeAmount);   // 230 + 0 + 168（o4 全额退款跳过）
             Assert.Equal(1800.0, p.totalCardAmount);
             Assert.Equal(198.0, p.totalDiscountAmount); // 30 + 0 + 168
-            Assert.Equal(2000.0, p.totalEarnAmount);    // 200 + 1800 + 0 + 0; 398 + 1800 - 198 = 2000
+            Assert.Equal(180.0, p.totalRefundAmount);  // 部分退款 30 + 全额退款 150
+            Assert.Equal(1970.0, p.totalEarnAmount);   // 200 - 30 + 1800 + 0 + (150 - 150)，不重复扣退款
+            Assert.Equal(568.0, p.careChargeBeforeRefundAmount); // 原金额含全额退款 170
+            Assert.Equal(1800.0, p.careCardBeforeRefundAmount);
+            Assert.Equal(218.0, p.careDiscountBeforeRefundAmount); // 原减免含全额退款 20
+            Assert.Equal(p.totalEarnAmount, p.careChargeBeforeRefundAmount + p.careCardBeforeRefundAmount
+                - p.careDiscountBeforeRefundAmount - p.totalRefundAmount);
         }
 
         // 第 1 页是 o4、o3；第 2 页是 o2、o1（确保两页各自包含需要定价/查卡的订单并覆盖跨页）
@@ -192,5 +206,21 @@ public class CareOrderPagedTotalsTests
         Assert.Null(retailPaged.totalChargeAmount);
         Assert.Null(retailPaged.totalCardAmount);
         Assert.Null(retailPaged.totalDiscountAmount);
+        Assert.Null(retailPaged.totalRefundAmount);
+        Assert.Null(retailPaged.careChargeBeforeRefundAmount);
+    }
+
+    [Fact]
+    public void RefundedOrder_KeepsCancelledCareAmountsInNewTotalsOnly()
+    {
+        var order = new Order
+        {
+            type = "养护", total_amount = 150, dealed = 1,
+            cares = new() { new Care { valid = 1, is_cancel = true, common_charge = 170, discount = 20 } },
+            payments = new() { new OrderPayment { pay_method = "微信支付", status = "支付成功", amount = 150, valid = 1,
+                refunds = new() { new OrderPaymentRefund { amount = 150, state = 1, refund_id = "refunded" } } } }
+        };
+        Assert.Equal((0.0, 0.0, 0.0, 150.0, 0.0), CareAmountRules.SummarizeOrders(new[] { order }));
+        Assert.Equal((170.0, 0.0, 20.0, 150.0, 0.0), CareAmountRules.SummarizeOrders(new[] { order }, includeRefundedAmounts: true));
     }
 }

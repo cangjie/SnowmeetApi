@@ -47,6 +47,12 @@ namespace SnowmeetApi.Controllers
             public int id { get; set; }
         }
 
+        public class MergeMemberEquipmentRequest
+        {
+            public int sourceId { get; set; }
+            public int targetId { get; set; }
+        }
+
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<MemberEquipmentView>?>>> ListByStaff(
             int memberId, string? equipment = null, string sessionKey = "", string sessionType = "wechat_mini_openid")
@@ -135,6 +141,31 @@ namespace SnowmeetApi.Controllers
             catch (InvalidOperationException ex)
             {
                 return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<MemberEquipmentView?>>> MergeByStaff(
+            [FromBody] MergeMemberEquipmentRequest? req,
+            [FromQuery] string sessionKey = "", [FromQuery] string sessionType = "wechat_mini_openid")
+        {
+            Staff? staff = await AuthorizeStaffAsync(sessionKey, sessionType);
+            if (staff == null)
+            {
+                return Ok(new ApiResult<MemberEquipmentView?> { code = 1, message = "没有权限", data = null });
+            }
+            if (req == null || req.sourceId <= 0 || req.targetId <= 0)
+            {
+                return Ok(new ApiResult<MemberEquipmentView?> { code = 1, message = "参数为空", data = null });
+            }
+            try
+            {
+                MemberEquipmentView target = await _service.MergeByStaffAsync(req.sourceId, req.targetId, staff.id);
+                return Ok(new ApiResult<MemberEquipmentView?> { code = 0, message = "", data = target });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Ok(new ApiResult<MemberEquipmentView?> { code = 1, message = ex.Message, data = null });
             }
         }
 

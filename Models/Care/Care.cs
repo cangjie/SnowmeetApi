@@ -159,6 +159,9 @@ namespace SnowmeetApi.Models
         // 一样或匹配不到时为 null。setter 必须是 internal：页面把装备整份传回保存时反序列化会忽略它，UpdateCare 的修改日志也就看不到它。
         [NotMapped]
         public List<Helpers.CareEquipmentDiff>? equipmentDiffs { get; internal set; }
+        // 关联的源装备被合并后，读取订单时填充的原/现装备信息（不入库，setter 必须 internal，回传保存时自动忽略）。
+        [NotMapped]
+        public Helpers.CareEquipmentMergeInfo? mergedEquipment { get; internal set; }
         // 浅拷贝（只用于按「去掉招待 / 质保标记」的副本重新计价，不会存库）
         public Care ShallowCopy()
         {

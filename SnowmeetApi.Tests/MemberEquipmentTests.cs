@@ -331,4 +331,295 @@ public class MemberEquipmentTests
         var hist = ((ApiResult<List<MemberEquipmentHistoryItem>?>)((OkObjectResult)(await EquipCtl(f).GetHistoryByStaff(created.id, Admin)).Result!).Value!).data!;
         Assert.Contains(hist, h => h.kind == "merge" && h.to == "会员#" + CoachFixture.StudentA);
     }
+
+    // ---------- 5. 会员装备合并 ----------
+
+    [Fact]
+    public async Task MergeByStaff_ValidatesInputAndPermissions()
+    {
+        await using var f = await CoachFixture.Create();
+
+        var eq1 = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest
+            {
+                memberId = CoachFixture.StudentA, equipment = "双板", brand = "Atomic/阿托米克", scale = "165"
+            }, Clerk)).Result!).Value!).data!;
+        var eq2 = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest
+            {
+                memberId = CoachFixture.StudentA, equipment = "双板", brand = "Head/海德", scale = "170"
+            }, Clerk)).Result!).Value!).data!;
+        var otherMemberEq = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest
+            {
+                memberId = CoachFixture.StudentB, equipment = "单板", brand = "Burton/伯顿", scale = "156"
+            }, Clerk)).Result!).Value!).data!;
+
+        // 非员工拒绝
+        var unauth = (ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eq1.id, targetId = eq2.id }, Customer)).Result!).Value!;
+        Assert.Equal(1, unauth.code);
+
+        // 不能合并到自己
+        var selfErr = (ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eq1.id, targetId = eq1.id }, Clerk)).Result!).Value!;
+        Assert.Equal(1, selfErr.code);
+        Assert.Equal("不能合并到自己", selfErr.message);
+
+        // 不能跨会员合并
+        var crossErr = (ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eq1.id, targetId = otherMemberEq.id }, Clerk)).Result!).Value!;
+        Assert.Equal(1, crossErr.code);
+        Assert.Equal("只能合并同一会员名下的装备", crossErr.message);
+
+        // 已删除装备不能合并
+        await EquipCtl(f).DeleteByStaff(new MemberEquipmentController.DeleteMemberEquipmentRequest { id = eq2.id }, Clerk);
+        var deletedErr = (ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eq1.id, targetId = eq2.id }, Clerk)).Result!).Value!;
+        Assert.Equal(1, deletedErr.code);
+    }
+
+    [Fact]
+    public async Task MergeByStaff_HidesSource_KeepsOriginalIdOnOrder_AndShowsTargetInfoWithMergeNotice()
+    {
+        await using var f = await CoachFixture.Create();
+        int imgSource = await AddUploadAsync(f, "/upload/20261205/src.jpg", "/upload/20261205/src_t.jpg");
+        int imgTarget = await AddUploadAsync(f, "/upload/20261205/dst.jpg", "/upload/20261205/dst_t.jpg");
+
+        var brandService = new BrandAdminService(f.NewContext());
+
+        // 为会员 A 建两套装备并各自下一单养护
+        var draft1 = new SnowmeetApi.Models.Order
+        {
+            shop = "崇礼旗舰店",
+            member_id = CoachFixture.StudentA,
+            type = "养护",
+            cares = new List<Care>
+            {
+                new()
+                {
+                    member_equipment_id = MemberEquipmentService.ExplicitNewSentinel,
+                    equipment = "双板",
+                    brand = "Atomic/阿托米克",
+                    scale = "165",
+                    serials = "SRC-01",
+                    need_wax = 1,
+                    need_unwax = 1,
+                    careImages = new List<CareImage> { new() { image_id = imgSource, valid = true } }
+                }
+            }
+        };
+        var saved1 = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(draft1, Clerk)).Result!).Value!).data!;
+        var placed1 = ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).PlaceCareOrder(saved1.id, Clerk)).Result!).Value!).data!;
+        int sourceCareId = placed1.cares![0].id;
+        int sourceEquipId = placed1.cares[0].member_equipment_id!.Value;
+
+        var draft2 = new SnowmeetApi.Models.Order
+        {
+            shop = "崇礼旗舰店",
+            member_id = CoachFixture.StudentA,
+            type = "养护",
+            cares = new List<Care>
+            {
+                new()
+                {
+                    member_equipment_id = MemberEquipmentService.ExplicitNewSentinel,
+                    equipment = "双板",
+                    brand = "Head/海德",
+                    scale = "172",
+                    serials = "DST-02",
+                    need_edge = 1,
+                    edge_degree = "89",
+                    careImages = new List<CareImage> { new() { image_id = imgTarget, valid = true } }
+                }
+            }
+        };
+        var saved2 = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(draft2, Clerk)).Result!).Value!).data!;
+        var placed2 = ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).PlaceCareOrder(saved2.id, Clerk)).Result!).Value!).data!;
+        int targetEquipId = placed2.cares![0].member_equipment_id!.Value;
+
+        // 合并前品牌计数：Atomic = 1，Head = 1
+        var beforeBrands = await brandService.ListAsync("双板", includeHidden: true);
+        Assert.Equal(1, beforeBrands.Single(b => b.brand_name == "Atomic").equipmentCount);
+        Assert.Equal(1, beforeBrands.Single(b => b.brand_name == "Head").equipmentCount);
+
+        // 将源装备合并到目标装备
+        var mergeRes = (ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = sourceEquipId, targetId = targetEquipId }, Clerk)).Result!).Value!;
+        Assert.Equal(0, mergeRes.code);
+        Assert.Equal(targetEquipId, mergeRes.data!.id);
+
+        // 验证数据库标志：源装备 is_merge=1, merge_id=targetEquipId, valid=1；目标装备 is_merge=0, merge_id=null
+        var checkDb = f.NewContext();
+        var sourceRow = await checkDb.memberEquipment.AsNoTracking().SingleAsync(e => e.id == sourceEquipId);
+        var targetRow = await checkDb.memberEquipment.AsNoTracking().SingleAsync(e => e.id == targetEquipId);
+        Assert.Equal((1, targetEquipId, 1), (sourceRow.is_merge, sourceRow.merge_id, sourceRow.valid));
+        Assert.Equal((0, (int?)null, 1), (targetRow.is_merge, targetRow.merge_id, targetRow.valid));
+        // 数据库 care 行仍然保留原 member_equipment_id 和历史字段
+        var dbCare = await checkDb.care.AsNoTracking().SingleAsync(c => c.id == sourceCareId);
+        Assert.Equal(sourceEquipId, dbCare.member_equipment_id);
+        Assert.Equal("165", dbCare.scale);
+
+        // 顾客装备列表仅显示目标装备（不显示源装备），会员详情 equipmentCount 与品牌 equipmentCount 均为未合并数
+        var listRes = ((ApiResult<List<MemberEquipmentView>?>)((OkObjectResult)(await EquipCtl(f).ListByStaff(CoachFixture.StudentA, null, Clerk)).Result!).Value!).data!;
+        Assert.Single(listRes);
+        Assert.Equal(targetEquipId, listRes[0].id);
+
+        var memberDetail = (ApiResult<object>)((OkObjectResult)(await MemberAdminCtl(f).GetMemberDetailByStaff(CoachFixture.StudentA, Clerk)).Result!).Value!;
+        Assert.Equal(1, (int)memberDetail.data!.GetType().GetProperty("equipmentCount")!.GetValue(memberDetail.data)!);
+
+        var afterBrands = await brandService.ListAsync("双板", includeHidden: true);
+        Assert.Equal(0, afterBrands.Single(b => b.brand_name == "Atomic").equipmentCount);
+        Assert.Equal(1, afterBrands.Single(b => b.brand_name == "Head").equipmentCount);
+
+        // 不能再次合并、编辑或删除已合并的源装备；也不能合并到已合并的源装备
+        Assert.Equal(1, ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = sourceEquipId, targetId = targetEquipId }, Clerk)).Result!).Value!).code);
+        Assert.Equal(1, ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).MergeByStaff(
+            new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = targetEquipId, targetId = sourceEquipId }, Clerk)).Result!).Value!).code);
+        Assert.Equal(1, ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).UpdateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest { id = sourceEquipId, equipment = "双板", brand = "Atomic/阿托米克", scale = "166" }, Clerk)).Result!).Value!).code);
+        Assert.Equal(1, ((ApiResult<object?>)((OkObjectResult)(await EquipCtl(f).DeleteByStaff(
+            new MemberEquipmentController.DeleteMemberEquipmentRequest { id = sourceEquipId }, Clerk)).Result!).Value!).code);
+
+        // 修改历史：源与目标均记录了合并历史
+        var srcHist = ((ApiResult<List<MemberEquipmentHistoryItem>?>)((OkObjectResult)(await EquipCtl(f).GetHistoryByStaff(sourceEquipId, Clerk)).Result!).Value!).data!;
+        var dstHist = ((ApiResult<List<MemberEquipmentHistoryItem>?>)((OkObjectResult)(await EquipCtl(f).GetHistoryByStaff(targetEquipId, Clerk)).Result!).Value!).data!;
+        Assert.Contains(srcHist, h => h.kind == "merge" && h.field == "merge_id" && h.to == "装备#" + targetEquipId);
+        Assert.Contains(dstHist, h => h.kind == "merge" && h.field == "merge_from" && h.from.Contains("装备#" + sourceEquipId));
+
+        // 历史订单（GetOrderByStaff / GetOrderByCustomer / GetCareByStaff / GetOrdersByStaffPaged / GetIncompleteCareItemsByStaff）：
+        //   · 保留原 member_equipment_id = sourceEquipId
+        //   · 显示目标装备信息（Head / 172 / DST-02）
+        //   · 带 mergedEquipment 合并提示、equipmentDiffs 为 null
+        var staffOrder = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await OrderCtl(f).GetOrderByStaff(placed1.id, Clerk)).Result!).Value!).data!;
+        var staffCare = staffOrder.cares![0];
+        Assert.Equal(sourceEquipId, staffCare.member_equipment_id);
+        Assert.Equal("Head/海德", staffCare.brand);
+        Assert.Equal("172", staffCare.scale);
+        Assert.Equal("DST-02", staffCare.serials);
+        Assert.Null(staffCare.equipmentDiffs);
+        Assert.NotNull(staffCare.mergedEquipment);
+        Assert.Equal(sourceEquipId, staffCare.mergedEquipment!.sourceEquipmentId);
+        Assert.Equal(targetEquipId, staffCare.mergedEquipment.targetEquipmentId);
+        Assert.Contains("Atomic", staffCare.mergedEquipment.sourceSummary);
+
+        var custOrder = ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).GetOrderByCustomer(placed1.id, Customer)).Result!).Value!).data!;
+        Assert.Equal(sourceEquipId, custOrder.cares![0].member_equipment_id);
+        Assert.Equal("Head/海德", custOrder.cares[0].brand);
+        Assert.Equal("172", custOrder.cares[0].scale);
+        Assert.NotNull(custOrder.cares[0].mergedEquipment);
+
+        var pagedOrders = ((ApiResult<OrderController.PagedOrderResult>)((OkObjectResult)(await OrderCtl(f).GetOrdersByStaffPaged(
+            placed1.id, null, "养护", null, null, null, Clerk, null)).Result!).Value!).data!;
+        Assert.Equal(sourceEquipId, pagedOrders.items[0].cares![0].member_equipment_id);
+        Assert.Equal("172", pagedOrders.items[0].cares[0].scale);
+        Assert.NotNull(pagedOrders.items[0].cares[0].mergedEquipment);
+
+        var singleCare = ((ApiResult<Care?>)((OkObjectResult)(await CareCtl(f).GetCareByStaff(sourceCareId, Clerk)).Result!).Value!).data!;
+        Assert.Equal(sourceEquipId, singleCare.member_equipment_id);
+        Assert.Equal("172", singleCare.scale);
+        Assert.NotNull(singleCare.mergedEquipment);
+
+        // 编辑目标装备（改长度 175）：历史源订单立即反映新值 175
+        await EquipCtl(f).UpdateByStaff(new MemberEquipmentController.SaveMemberEquipmentRequest
+        {
+            id = targetEquipId, equipment = "双板", brand = "Head/海德", scale = "175", serials = "DST-NEW", imageId = imgTarget
+        }, Clerk);
+        var refreshedOrder = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await OrderCtl(f).GetOrderByStaff(placed1.id, Clerk)).Result!).Value!).data!;
+        Assert.Equal(sourceEquipId, refreshedOrder.cares![0].member_equipment_id);
+        Assert.Equal("175", refreshedOrder.cares[0].scale);
+        Assert.Equal("DST-NEW", refreshedOrder.cares[0].serials);
+
+        // 旧版客户端新开同原参数双板单：不会匹配回已合并的 sourceEquipId
+        var oldDraftAfterMerge = new SnowmeetApi.Models.Order
+        {
+            shop = "崇礼旗舰店",
+            member_id = CoachFixture.StudentA,
+            type = "养护",
+            cares = new List<Care>
+            {
+                new() { member_equipment_id = null, equipment = "双板", brand = "Atomic/阿托米克", scale = "165", need_wax = 1, need_unwax = 1 }
+            }
+        };
+        var saved3 = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(oldDraftAfterMerge, Clerk)).Result!).Value!).data!;
+        var placed3 = ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).PlaceCareOrder(saved3.id, Clerk)).Result!).Value!).data!;
+        Assert.NotEqual(sourceEquipId, placed3.cares![0].member_equipment_id);
+    }
+
+    [Fact]
+    public async Task MergedOrder_ChainResolutionAndRoundTripUpdateCare_PreservesOriginalIdAndTargetData()
+    {
+        await using var f = await CoachFixture.Create();
+
+        // 造 A、B、C 三套装备，链式合并 A -> B -> C，同时给 A 建一张养护订单
+        var eqA = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest { memberId = CoachFixture.StudentA, equipment = "单板", brand = "Burton/伯顿", scale = "150", serials = "SN-A" }, Clerk)).Result!).Value!).data!;
+        var eqB = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest { memberId = CoachFixture.StudentA, equipment = "单板", brand = "Nitro/尼卓", scale = "154", serials = "SN-B" }, Clerk)).Result!).Value!).data!;
+        var eqC = ((ApiResult<MemberEquipmentView?>)((OkObjectResult)(await EquipCtl(f).CreateByStaff(
+            new MemberEquipmentController.SaveMemberEquipmentRequest { memberId = CoachFixture.StudentA, equipment = "单板", brand = "Jones/琼斯", scale = "158", serials = "SN-C" }, Clerk)).Result!).Value!).data!;
+
+        var draft = new SnowmeetApi.Models.Order
+        {
+            shop = "崇礼旗舰店",
+            member_id = CoachFixture.StudentA,
+            type = "养护",
+            cares = new List<Care>
+            {
+                new() { member_equipment_id = eqA.id, equipment = "单板", brand = "Burton/伯顿", scale = "150", serials = "SN-A", need_wax = 1, need_unwax = 1 }
+            }
+        };
+        var saved = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await CareCtl(f).SaveCareRecept(draft, Clerk)).Result!).Value!).data!;
+        var placed = ((ApiResult<SnowmeetApi.Models.Order>)((OkObjectResult)(await OrderCtl(f).PlaceCareOrder(saved.id, Clerk)).Result!).Value!).data!;
+        int careId = placed.cares![0].id;
+
+        await EquipCtl(f).MergeByStaff(new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eqA.id, targetId = eqB.id }, Clerk);
+        await EquipCtl(f).MergeByStaff(new MemberEquipmentController.MergeMemberEquipmentRequest { sourceId = eqB.id, targetId = eqC.id }, Clerk);
+
+        // 读订单：member_equipment_id 仍为 eqA.id，展示信息为 C，合并提示源=A、目标=C
+        var loaded = ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)(await OrderCtl(f).GetOrderByStaff(placed.id, Clerk)).Result!).Value!).data!.cares![0];
+        Assert.Equal(eqA.id, loaded.member_equipment_id);
+        Assert.Equal("Jones/琼斯", loaded.brand);
+        Assert.Equal("158", loaded.scale);
+        Assert.Equal("SN-C", loaded.serials);
+        Assert.NotNull(loaded.mergedEquipment);
+        Assert.Equal((eqA.id, eqC.id), (loaded.mergedEquipment!.sourceEquipmentId, loaded.mergedEquipment.targetEquipmentId));
+
+        // JSON 往返：mergedEquipment 携带输出、回传时忽略；非编辑装备场景只改安检不写伪装备日志
+        var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+        {
+            ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles
+        };
+        string json = System.Text.Json.JsonSerializer.Serialize(loaded, options);
+        Assert.Contains("\"mergedEquipment\"", json);
+        Care posted = System.Text.Json.JsonSerializer.Deserialize<Care>(json, options)!;
+        Assert.Null(posted.mergedEquipment);
+        posted.order = null;
+        posted.pickImage = null;
+        posted.height = "175";
+
+        await CareCtl(f).UpdateCare(posted, CoachFixture.StudentA, 10, "安全检查");
+        var checkDb = f.NewContext();
+        var storedCareAfterSafe = await checkDb.care.AsNoTracking().SingleAsync(c => c.id == careId);
+        Assert.Equal(eqA.id, storedCareAfterSafe.member_equipment_id);
+        Assert.Equal("150", storedCareAfterSafe.scale);
+        Assert.Equal(0, await checkDb.coreDataModLog.CountAsync(l => l.table_name == "care" && l.key_value == careId && l.field_name == "scale"));
+
+        // 详情页「修改装备信息」保存：把长度从 158 改到 160 -> 目标 C 更新为 160，原 care.member_equipment_id 仍为 A、care.scale 仍为 150
+        posted.scale = "160";
+        posted.memo = "已确认长度";
+        var updatedCare = await CareCtl(f).UpdateCare(posted, CoachFixture.StudentA, 10, "养护订单详情页修改装备信息");
+        Assert.Equal(eqA.id, updatedCare.member_equipment_id);
+        Assert.Equal("160", updatedCare.scale);
+        Assert.NotNull(updatedCare.mergedEquipment);
+
+        var verifyDb = f.NewContext();
+        var storedC = await verifyDb.memberEquipment.AsNoTracking().SingleAsync(e => e.id == eqC.id);
+        Assert.Equal("160", storedC.scale);
+        var storedCare = await verifyDb.care.AsNoTracking().SingleAsync(c => c.id == careId);
+        Assert.Equal(eqA.id, storedCare.member_equipment_id);
+        Assert.Equal("150", storedCare.scale);
+        Assert.Equal("已确认长度", storedCare.memo);
+    }
 }
