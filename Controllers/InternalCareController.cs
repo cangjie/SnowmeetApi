@@ -47,10 +47,10 @@ namespace SnowmeetApi.Controllers
         {
             var staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff == null || staff.title_level < 100) return Ok(new ApiResult<object> { code = 1, message = "没有权限", data = null });
-            var query = _db.care.AsNoTracking().Where(c => c.valid == 1 && c.order != null
+            var query = _db.care.AsNoTracking().Where(c => c.valid == 1 && !c.is_cancel && c.order != null
                     && c.order.valid == 1 && c.order.type == InternalCareRules.OrderType);
             var total = await query.CountAsync();
-            var completed = await query.CountAsync(c => c.tasks.Any(t => t.valid == 1)
+            var completed = await query.CountAsync(c => !c.is_cancel && c.tasks.Any(t => t.valid == 1)
                 && !c.tasks.Any(t => t.valid == 1 && t.status != "已完成"));
             var staffStats = await _db.careTask.AsNoTracking().Where(t => t.valid == 1 && t.status == "已完成"
                 && t.task_name != "安全检查" && t.care.valid == 1 && t.care.order != null
@@ -64,6 +64,99 @@ namespace SnowmeetApi.Controllers
                 c.scale, c.create_date, shop = c.order?.shop, c.status,
                 tasks = c.tasks.OrderBy(t => t.sort).Select(t => new { t.task_name, t.status, t.end_time, staffName = t.staff?.name }) }).ToList();
             return Ok(new ApiResult<object> { code = 0, message = "", data = new { items, total, completed, staffStats } });
+        }
+
+        // 按批次分页，确保同一次开单的装备不会被拆到不同页；保留旧 List 接口供旧版小程序使用。
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<object>>> ListBatches(string sessionKey, int page = 1, string sessionType = "wechat_mini_openid",
+            string? startDate = null, string? endDate = null, string? shop = null, string? status = null)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100) return Ok(new ApiResult<object> { code = 1, message = "没有权限", data = null });
+            ApiResult<object> Fail(string message) => new() { code = 1, message = message, data = null };
+            DateTime start = default, end = default;
+            if ((!string.IsNullOrWhiteSpace(startDate) && !DateTime.TryParseExact(startDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out start))
+                || (!string.IsNullOrWhiteSpace(endDate) && !DateTime.TryParseExact(endDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out end))
+                || (start != default && end != default && start > end)) return Ok(Fail("请选择有效的日期范围"));
+            status = status?.Trim();
+            if (!string.IsNullOrEmpty(status) && status != "全部" && status != "未开始" && status != "进行中" && status != "已完成" && status != "已取消")
+                return Ok(Fail("批次状态无效"));
+            var orders = _db.order.AsNoTracking().Where(o => o.valid == 1 && o.type == InternalCareRules.OrderType && o.cares.Any(c => c.valid == 1));
+            if (start != default) orders = orders.Where(o => o.create_date >= start);
+            if (end != default && end < DateTime.MaxValue.Date) { var before = end.AddDays(1); orders = orders.Where(o => o.create_date < before); }
+            shop = shop?.Trim();
+            if (!string.IsNullOrEmpty(shop) && shop != "全部门店") orders = orders.Where(o => o.shop == shop);
+            var cancelledOrders = orders.Where(o => !o.cares.Any(c => c.valid == 1 && !c.is_cancel));
+            var completedOrders = orders.Where(o => o.cares.Any(c => c.valid == 1 && !c.is_cancel)
+                && !o.cares.Any(c => c.valid == 1 && !c.is_cancel
+                    && (!c.tasks.Any(t => t.valid == 1) || c.tasks.Any(t => t.valid == 1 && t.status != "已完成"))));
+            var unstartedOrders = orders.Where(o => !o.cares.Any(c => c.valid == 1 && (c.is_cancel
+                || c.tasks.Any(t => t.valid == 1 && t.status != "未开始"))));
+            if (status == "已取消") orders = cancelledOrders;
+            else if (status == "已完成") orders = completedOrders;
+            else if (status == "未开始") orders = unstartedOrders;
+            else if (status == "进行中") orders = orders.Where(o => !cancelledOrders.Select(x => x.id).Contains(o.id)
+                && !completedOrders.Select(x => x.id).Contains(o.id) && !unstartedOrders.Select(x => x.id).Contains(o.id));
+            var batchQuery = orders.Select(o => o.id);
+            var query = _db.care.AsNoTracking().Where(c => c.valid == 1 && c.order_id != null && batchQuery.Contains(c.order_id.Value));
+            var total = await query.CountAsync();
+            var completed = await query.CountAsync(c => !c.is_cancel && c.tasks.Any(t => t.valid == 1)
+                && !c.tasks.Any(t => t.valid == 1 && t.status != "已完成"));
+            var cancelled = await query.CountAsync(c => c.is_cancel);
+            var staffStats = await _db.careTask.AsNoTracking().Where(t => t.valid == 1 && t.status == "已完成"
+                && t.task_name != "安全检查" && t.care.valid == 1 && t.care.order != null
+                && t.care.order.valid == 1 && t.care.order.type == InternalCareRules.OrderType
+                && t.care.order_id != null && batchQuery.Contains(t.care.order_id.Value))
+                .GroupBy(t => new { t.staff_id, name = t.staff == null ? null : t.staff.name, t.task_name })
+                .Select(g => new { staff = g.Key.name, task = g.Key.task_name, count = g.Count() }).ToListAsync();
+            var batchTotal = await batchQuery.CountAsync();
+            var batchIds = await batchQuery.OrderByDescending(id => id).Skip((Math.Max(page, 1) - 1) * 30).Take(30).ToListAsync();
+            var cares = await query.Where(c => batchIds.Contains(c.order_id!.Value))
+                .Include(c => c.order).Include(c => c.tasks.Where(t => t.valid == 1)).ThenInclude(t => t.staff)
+                .Include(c => c.careImages.Where(i => i.valid)).ThenInclude(i => i.image)
+                .OrderByDescending(c => c.id).AsSplitQuery().ToListAsync();
+            var items = cares.GroupBy(c => c.order_id!.Value).OrderByDescending(g => g.Key).Select(g => new {
+                id = g.Key, code = g.First().order!.code, shop = g.First().order!.shop, create_date = g.First().order!.create_date,
+                cares = g.Select(c => new { c.id, c.order_id, c.task_flow_code, c.equipment, c.serials, c.brand, c.scale,
+                    c.need_edge, c.edge_degree, c.need_wax, c.free_wax, c.maintain_board, c.need_unwax, c.repair_memo, c.status,
+                    tasks = c.tasks.OrderBy(t => t.sort).Select(t => new { t.task_name, t.status, t.end_time, staffName = t.staff?.name }),
+                    careImages = c.careImages.Select(i => new { i.title, image = i.image == null ? null : new { i.image.file_path_name, i.image.thumbUrl } })
+                }).ToList()
+            }).ToList();
+            return Ok(new ApiResult<object> { code = 0, message = "", data = new { items, total, batchTotal, completed, cancelled, staffStats } });
+        }
+
+        public class CancelRequest
+        {
+            public int careId { get; set; }
+            public string? reason { get; set; }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object>>> Cancel([FromBody] CancelRequest input, string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            ApiResult<object> Fail(string message) => new() { code = 1, message = message, data = null };
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100) return Ok(Fail("没有权限"));
+            var reason = input?.reason?.Trim();
+            if (input == null || input.careId <= 0 || string.IsNullOrEmpty(reason) || reason.Length > 200)
+                return Ok(Fail("请填写取消原因（最多200字）"));
+            await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            await CareCardSaleService.LockAsync(_db, "internal-care-task:" + input.careId);
+            var care = await _db.care.AsTracking().Include(c => c.order).Include(c => c.tasks.Where(t => t.valid == 1))
+                .FirstOrDefaultAsync(c => c.id == input.careId && c.valid == 1 && c.order != null
+                    && c.order.valid == 1 && c.order.type == InternalCareRules.OrderType);
+            if (care == null) return Ok(Fail("未找到内部养护任务"));
+            if (care.is_cancel) { await tx.CommitAsync(); return Ok(new ApiResult<object> { code = 0, message = "", data = null }); }
+            if (InternalCareRules.Status(care.tasks) == "已完成") return Ok(Fail("养护已完成，不能取消"));
+            care.is_cancel = true;
+            care.cancel_reason = reason;
+            care.update_date = DateTime.Now;
+            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("care", "is_cancel", care.id, "内部养护取消", null,
+                staff.id, "0", "1", "取消原因：" + reason));
+            await _db.SaveChangesAsync();
+            await tx.CommitAsync();
+            return Ok(new ApiResult<object> { code = 0, message = "", data = null });
         }
 
         [HttpPost]

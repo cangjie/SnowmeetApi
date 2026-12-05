@@ -1661,12 +1661,20 @@ namespace SnowmeetApi.Controllers
             }
             var taskOrderId = await (from t in _db.careTask join c in _db.care on t.care_id equals c.id
                 where t.id == taskId && t.valid == 1 select c.order_id).FirstOrDefaultAsync();
-            await using var cancelTransaction = isCancel && _db.Database.CurrentTransaction == null
+            var internalCareId = await (from t in _db.careTask join c in _db.care on t.care_id equals c.id
+                where t.id == taskId && t.valid == 1 && c.biz_type == InternalCareRules.OrderType select (int?)c.id).FirstOrDefaultAsync();
+            await using var cancelTransaction = (isCancel || internalCareId != null) && _db.Database.CurrentTransaction == null
                 ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
             CareTask? careTask = null;
             try
             {
                 if (isCancel) await CareCardSaleService.LockAsync(_db, "care-card-order:" + taskOrderId);
+                if (internalCareId != null)
+                {
+                    await CareCardSaleService.LockAsync(_db, "internal-care-task:" + internalCareId);
+                    if (await _db.care.AsNoTracking().AnyAsync(c => c.id == internalCareId && c.is_cancel))
+                        return Ok(new ApiResult<Care?> { code = 1, message = "养护已取消，不能操作任务", data = null });
+                }
                 careTask = await _db.careTask.Where(t => t.id == taskId && t.valid == 1).AsTracking().FirstOrDefaultAsync();
                 if (careTask == null) return Ok(new ApiResult<Care?> { code = 1, message = "未找到养护任务", data = null });
 
