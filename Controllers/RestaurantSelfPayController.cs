@@ -28,10 +28,10 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     private const int ScanMinutes = 2;
     private const int ActiveMinutes = 60;
     public class TableInput { public string tableNo { get; set; } = ""; public decimal? amount { get; set; } }
-    public class TablesBody { public int id { get; set; } public List<TableInput>? tables { get; set; } }
+    public class TablesBody { public int id { get; set; } public List<TableInput>? tables { get; set; } public bool independent { get; set; } }
     public class PhoneBody { public string code { get; set; } = ""; public string encData { get; set; } = ""; public string iv { get; set; } = ""; }
-    public class SubmitBody { public string code { get; set; } = ""; public List<decimal>? amounts { get; set; } }
-    public class ScanBody { public string code { get; set; } = ""; }
+    public class SubmitBody { public string code { get; set; } = ""; public List<decimal>? amounts { get; set; } public decimal? totalAmount { get; set; } }
+    public class ScanBody { public string code { get; set; } = ""; public int flowVersion { get; set; } }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
     private static bool IsLive(RestaurantSelfPaySession s) => !s.stopped && (s.scan_date.HasValue
@@ -49,19 +49,52 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (member == null && sessionMemberId != null) member = await helper.GetWholeMemberById(sessionMemberId.Value);
         return member?.valid == 1 && member.merge_id == null ? member : null;
     }
-    private static TableInput[] Tables(RestaurantSelfPaySession s) => string.IsNullOrEmpty(s.tables_json)
-        ? Array.Empty<TableInput>() : JsonSerializer.Deserialize<TableInput[]>(s.tables_json) ?? Array.Empty<TableInput>();
+    private const string PlaceholderTable = "待确认桌号";
+    private const string AllocationLogField = "restaurant_selfpay_tables";
+    private static bool IndependentSubmission(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.submission_json) && s.submission_json.TrimStart().StartsWith("{");
+    private static bool IndependentTables(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.tables_json) && s.tables_json.TrimStart().StartsWith("{");
+    private static TableInput[] Tables(RestaurantSelfPaySession s)
+    {
+        if (string.IsNullOrEmpty(s.tables_json)) return Array.Empty<TableInput>();
+        if (!IndependentTables(s)) return JsonSerializer.Deserialize<TableInput[]>(s.tables_json) ?? Array.Empty<TableInput>();
+        using var doc = JsonDocument.Parse(s.tables_json);
+        return doc.RootElement.GetProperty("tables").Deserialize<TableInput[]>() ?? Array.Empty<TableInput>();
+    }
+    private static decimal? Total(RestaurantSelfPaySession s)
+    {
+        if (!IndependentSubmission(s)) return null;
+        using var doc = JsonDocument.Parse(s.submission_json!);
+        return doc.RootElement.GetProperty("total").GetDecimal();
+    }
+    private static decimal[]? LegacyAmounts(RestaurantSelfPaySession s) => string.IsNullOrEmpty(s.submission_json) || IndependentSubmission(s)
+        ? null : JsonSerializer.Deserialize<decimal[]>(s.submission_json);
+    private async Task<bool> TablesApplied(RestaurantSelfPaySession s) => s.order_id != null && await db.coreDataModLog.AsNoTracking()
+        .AnyAsync(x => x.table_name == "Order" && x.key_value == s.order_id && x.field_name == AllocationLogField);
+    private static string? AllocationError(TableInput[] tables, decimal? total)
+    {
+        if (tables.Length == 0 || total == null) return null;
+        if (tables.Length == 1 && tables[0].amount == null) return null;
+        if (tables.Any(t => t.amount == null)) return "请填写每桌金额";
+        return tables.Sum(t => t.amount!.Value) == total.Value ? null : "各桌金额合计与顾客付款金额不一致，请修改";
+    }
     private async Task<object> View(RestaurantSelfPaySession s, bool customer)
     {
         var member = customer && s.open_id != null ? await MemberFor(s.open_id, s.member_id) : null;
         var payment = s.payment_id.HasValue ? await db.orderPayment.AsNoTracking().FirstOrDefaultAsync(p => p.id == s.payment_id) : null;
+        var tables = Tables(s);
+        var total = Total(s);
+        bool applied = IndependentSubmission(s) && await TablesApplied(s);
+        bool paid = payment?.valid == 1 && payment.status == "支付成功";
+        bool orderReady = paid && s.order_id != null && await db.order.AsNoTracking().AnyAsync(o => o.id == s.order_id && o.valid == 1 && o.dealed == 1);
         return new { id = s.id, code = customer ? null : s.code,
             qrText = customer ? null : ReceptCheckinRules.QR_URL_PREFIX + s.code,
             stage = !IsLive(s) && s.order_id == null ? "expired" : s.scan_date == null ? "waiting_scan"
                 : s.order_id != null && payment?.status == "支付成功" ? "paid" : s.payment_id != null ? "payment"
                 : s.tables_json == null ? "waiting_tables" : "ready",
-            tables = Tables(s), hasPhone = member != null && !string.IsNullOrWhiteSpace(member.cell),
-            amounts = s.submission_json == null ? null : JsonSerializer.Deserialize<decimal[]>(s.submission_json),
+            tables, hasPhone = member != null && !string.IsNullOrWhiteSpace(member.cell),
+            amounts = LegacyAmounts(s), totalAmount = total, tablesSelected = s.tables_json != null,
+            tablesApplied = applied, paymentSucceeded = paid, orderReady,
+            allocationError = AllocationError(tables, total),
             orderId = s.order_id, paymentId = s.payment_id };
     }
     private async Task<RestaurantSelfPaySession?> FindCode(string code) => await db.restaurantSelfPaySession.AsNoTracking()
@@ -76,7 +109,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
-        var s = new RestaurantSelfPaySession { code = "rs_" + Guid.NewGuid().ToString("N"), staff_id = staff.id,
+        // Older QR codes contain only hexadecimal characters after rs_. A non-hex marker
+        // identifies the parallel flow without changing the existing database schema.
+        var token = Guid.NewGuid().ToString("N");
+        var code = body?.flowVersion >= 2 ? "rs_v" + token.Substring(0, 31) : "rs_" + token;
+        var s = new RestaurantSelfPaySession { code = code, staff_id = staff.id,
             create_date = DateTime.Now, expire_date = DateTime.Now.AddMinutes(ScanMinutes) };
         db.restaurantSelfPaySession.Add(s); await db.SaveChangesAsync();
         return Ok(OkData(await View(s, false)));
@@ -89,7 +126,10 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         var found = await FindCode(body?.code ?? "");
         var error = CustomerError(found, customer);
         if (error != null) return Ok(Error(error));
-        return await RentAppendOrderLock.Run(db, found!.id, async () => {
+        bool staffUsesParallel = found!.code.StartsWith("rs_v", StringComparison.Ordinal);
+        if (staffUsesParallel != (body?.flowVersion >= 2))
+            return Ok(Error("双方小程序版本不一致，请更新后重新扫码"));
+        return await RestaurantSelfPaySessionLock.Run(db, found!.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
             var e = CustomerError(s, customer);
             if (e != null) return Ok(Error(e));
@@ -111,6 +151,19 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey); var s = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(x => x.id == id);
         if (staff == null || staff.title_level < 100 || s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+        if (IndependentSubmission(s) && s.tables_json != null && s.payment_id != null && !await TablesApplied(s))
+        {
+            try
+            {
+                await RestaurantSelfPaySessionLock.Run(db, id, async () => {
+                    var current = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == id);
+                    await ApplySelection(current);
+                    return true;
+                });
+                s = await db.restaurantSelfPaySession.AsNoTracking().SingleAsync(x => x.id == id);
+            }
+            catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+        }
         return Ok(OkData(await View(s, false)));
     }
 
@@ -119,18 +172,31 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
-        return await RentAppendOrderLock.Run(db, body.id, async () => {
+        return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
             if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
-            if (!IsLive(s) || s.scan_date == null) return Ok(Error("扫码已失效"));
+            if ((!IsLive(s) && s.order_id == null) || s.scan_date == null) return Ok(Error("扫码已失效"));
             var tables = (body.tables ?? new()).Select(x => new TableInput { tableNo = (x?.tableNo ?? "").Trim(), amount = x?.amount }).ToArray();
             if (tables.Length == 0 || tables.Length > 20 || tables.Any(x => x.tableNo.Length == 0 || x.tableNo.Length > 30
                     || (x.amount.HasValue && (x.amount < 0 || x.amount > 10000000m || decimal.Round(x.amount.Value, 2) != x.amount)))
                 || tables.Select(x => x.tableNo).Distinct().Count() != tables.Length) return Ok(Error("请选择有效且不重复的桌号，并填写正确金额"));
-            if (s.submission_json != null) return Ok(Error("顾客已确认金额，不能修改桌号"));
-            var selection = JsonSerializer.Serialize(tables);
-            if (s.tables_json != null && s.tables_json != selection) return Ok(Error("桌号已确认，不能修改"));
-            s.tables_json = selection; await db.SaveChangesAsync();
+            if (!body.independent)
+            {
+                if (s.submission_json != null || IndependentTables(s)) return Ok(Error("顾客已确认金额，不能修改桌号"));
+                var legacy = JsonSerializer.Serialize(tables);
+                if (s.tables_json != null && s.tables_json != legacy) return Ok(Error("桌号已确认，不能修改"));
+                s.tables_json = legacy;
+            }
+            else
+            {
+                if (s.submission_json != null && !IndependentSubmission(s)) return Ok(Error("此收款使用旧版流程，请联系店员处理"));
+                if (tables.Length > 1 && tables.Any(x => x.amount == null)) return Ok(Error("多桌请填写每桌金额"));
+                var selection = JsonSerializer.Serialize(new { version = 2, tables });
+                if (await TablesApplied(s) && s.tables_json != selection) return Ok(Error("桌号已记入订单，不能重复修改"));
+                s.tables_json = selection;
+            }
+            await db.SaveChangesAsync();
+            if (body.independent) await ApplySelection(s);
             return Ok(OkData(await View(s, false)));
         });
     }
@@ -141,7 +207,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         var customer = await CustomerSession(sessionKey); var found = await FindCode(body?.code ?? "");
         var error = CustomerError(found, customer);
         if (error != null || found?.open_id == null) return Ok(Error(error ?? "请重新扫码"));
-        return await RentAppendOrderLock.Run(db, found.id, async () => {
+        return await RestaurantSelfPaySessionLock.Run(db, found.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
             var e = CustomerError(s, customer); if (e != null) return Ok(Error(e));
             if (s.submission_json != null) return Ok(Error("订单已提交"));
@@ -163,6 +229,39 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(code + ":" + index));
         return new Guid(hash.AsSpan(0, 16));
+    }
+    // Called with the independent session lock held. Preserve the order total and payment;
+    // only replace the placeholder after the per-table amounts add up to that total.
+    private async Task ApplySelection(RestaurantSelfPaySession s)
+    {
+        var total = Total(s);
+        var tables = Tables(s);
+        if (s.order_id == null || s.payment_id == null || total == null || tables.Length == 0
+            || AllocationError(tables, total) != null || await TablesApplied(s)) return;
+        var orderId = s.order_id.Value;
+        await RentAppendOrderLock.Run(db, orderId, async () => {
+            await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            if (await TablesApplied(s)) { await tx.CommitAsync(); return true; }
+            var order = await db.order.AsNoTracking().SingleOrDefaultAsync(o => o.id == orderId && o.valid == 1
+                && o.closed == 0 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.source_order_no == s.code);
+            if (order == null || decimal.Round((decimal)order.total_amount, 2) != total.Value)
+                throw new InvalidOperationException("订单状态或金额已变化，请核查订单");
+            var lines = await db.restaurantOrder.AsTracking().Where(x => x.order_id == orderId && !x.deleted).ToListAsync();
+            var first = lines.SingleOrDefault(x => x.is_original);
+            if (lines.Count != 1 || first == null || first.table_no != PlaceholderTable || first.amount != total.Value)
+                throw new InvalidOperationException("订单明细已变化，请核查订单");
+            first.table_no = tables[0].tableNo;
+            first.amount = tables[0].amount ?? total.Value;
+            for (int i = 1; i < tables.Length; i++)
+                db.restaurantOrder.Add(new RestaurantOrder { order_id = orderId, is_original = false, table_no = tables[i].tableNo,
+                    amount = tables[i].amount, discount_amount = 0, entertain = false, memo = "", staff_id = s.staff_id,
+                    checkout_time = first.checkout_time, request_id = LineId(s.code, i).ToString(), create_date = DateTime.Now });
+            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", AllocationLogField, orderId, "餐饮自助收款桌号确认",
+                null, s.staff_id, null, $"{tables.Length}桌，合计{total.Value:0.00}", null));
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+            return true;
+        });
     }
     private async Task<T> WithMemberLock<T>(MiniSession customer, Func<Task<T>> action)
     {
@@ -190,19 +289,38 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
         var error = CustomerError(found, customer);
         if (error != null || found?.open_id == null) return Ok(Error(error ?? "请重新扫码"));
         try {
-            return await RentAppendOrderLock.Run(db, found.id, async () => {
+            return await RestaurantSelfPaySessionLock.Run(db, found.id, async () => {
                 var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
                 var e = CustomerError(s, customer); if (e != null) return Ok(Error(e));
+                bool independent = body.totalAmount != null;
                 var tables = Tables(s); var amounts = body.amounts ?? new();
-                if (tables.Length == 0 || amounts.Count != tables.Length || amounts.Any(a => a < 0 || a > 10000000m || decimal.Round(a, 2) != a)
-                    || amounts.Sum() <= 0) return Ok(Error("请为每桌填写正确金额，总额须大于零"));
-                var submission = JsonSerializer.Serialize(amounts);
-                if (s.submission_json != null && s.submission_json != submission) return Ok(Error("订单金额已确认，请联系店员处理"));
+                decimal total;
+                string submission;
+                if (independent)
+                {
+                    total = body.totalAmount!.Value;
+                    if (total <= 0 || total > 10000000m || decimal.Round(total, 2) != total) return Ok(Error("请输入正确的付款金额"));
+                    if (s.submission_json != null && (!IndependentSubmission(s) || Total(s) != total)) return Ok(Error("订单金额已确认，请联系店员处理"));
+                    submission = JsonSerializer.Serialize(new { total });
+                }
+                else
+                {
+                    if (IndependentTables(s) || tables.Length == 0 || amounts.Count != tables.Length || amounts.Any(a => a < 0 || a > 10000000m || decimal.Round(a, 2) != a)
+                        || amounts.Sum() <= 0) return Ok(Error("请为每桌填写正确金额，总额须大于零"));
+                    total = amounts.Sum(); submission = JsonSerializer.Serialize(amounts);
+                    if (s.submission_json != null && s.submission_json != submission) return Ok(Error("订单金额已确认，请联系店员处理"));
+                }
                 if (s.submission_json == null) { s.submission_json = submission; await db.SaveChangesAsync(); }
+                if (independent && s.payment_id != null)
+                {
+                    try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                    return Ok(OkData(await View(s, true)));
+                }
                 var memberId = await EnsureMember(customer!);
                 s.member_id = memberId; await db.SaveChangesAsync();
-                var request = new RestaurantOrderRequest { requestId = LineId(s.code, 0).ToString(), tableNo = tables[0].tableNo, amount = amounts[0], memberId = memberId,
-                    additionalLines = tables.Skip(1).Select((table, i) => new RestaurantAppendRequest { requestId = LineId(s.code, i + 1).ToString(), tableNo = table.tableNo, amount = amounts[i + 1] }).ToList() };
+                var request = new RestaurantOrderRequest { requestId = LineId(s.code, 0).ToString(),
+                    tableNo = independent ? PlaceholderTable : tables[0].tableNo, amount = independent ? total : amounts[0], memberId = memberId,
+                    additionalLines = independent ? new() : tables.Skip(1).Select((table, i) => new RestaurantAppendRequest { requestId = LineId(s.code, i + 1).ToString(), tableNo = table.tableNo, amount = amounts[i + 1] }).ToList() };
                 var order = await new RestaurantOrderService(db).CreateAsync(request, s.staff_id);
                 if (s.order_id != null && s.order_id != order.id) return Ok(Error("订单状态异常，请联系店员"));
                 s.order_id = order.id;
@@ -212,13 +330,16 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                         return Ok(Error("订单已有付款记录，请联系店员核查"));
                     order.source_order_no = s.code;
                     db.order.Entry(order).Property(x => x.source_order_no).IsModified = true;
-                    var payment = new OrderPayment { order_id = order.id, amount = (double)amounts.Sum(), staff_id = s.staff_id,
+                    var payment = new OrderPayment { order_id = order.id, amount = (double)total, staff_id = s.staff_id,
                         pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
                         member_id = memberId, open_id = customer!.wechat_openid.Trim(), create_date = DateTime.Now };
                     db.orderPayment.Add(payment); await db.SaveChangesAsync(); s.payment_id = payment.id;
                     await db.SaveChangesAsync(); await paymentTx.CommitAsync();
                 }
-                await db.SaveChangesAsync(); return Ok(OkData(await View(s, true)));
+                await db.SaveChangesAsync();
+                if (independent)
+                    try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                return Ok(OkData(await View(s, true)));
             });
         } catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
     }

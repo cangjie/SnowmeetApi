@@ -10,6 +10,127 @@ public class RestaurantSelfPayTests
 {
     private static RestaurantSelfPayController C(CoachFixture f) => new(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
     private static ApiResult<object?> R(ActionResult<ApiResult<object?>> r) => (ApiResult<object?>)((OkObjectResult)r.Result!).Value!;
+    private static System.Text.Json.JsonElement View(ApiResult<object?> result) => System.Text.Json.JsonSerializer.SerializeToElement(result.data);
+    private static async Task MarkPaid(CoachFixture f, int orderId, int paymentId)
+    {
+        var db = f.NewContext();
+        var payment = await db.orderPayment.AsTracking().SingleAsync(p => p.id == paymentId);
+        payment.status = "支付成功"; payment.valid = 1; payment.paid_date = DateTime.Now;
+        await db.SaveChangesAsync();
+        await new OrderController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).DealSuccessPaidOrder(orderId, paymentId);
+    }
+    [Fact]
+    public async Task MixedSelfPayVersionsAreRejectedBeforeClaimingTheQrCode()
+    {
+        await using var f = await CoachFixture.Create();
+        Assert.Equal(0, R(await C(f).Create(new() { flowVersion = 2 }, "session-1")).code);
+        var parallel = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.StartsWith("rs_v", parallel.code);
+        var oldCustomer = R(await C(f).Scan(new() { code = parallel.code }, "session-3"));
+        Assert.Equal(1, oldCustomer.code); Assert.Contains("版本不一致", oldCustomer.message);
+        Assert.Null((await f.NewContext().restaurantSelfPaySession.SingleAsync()).open_id);
+        Assert.Equal(0, R(await C(f).Scan(new() { code = parallel.code, flowVersion = 2 }, "session-3")).code);
+
+        Assert.Equal(0, R(await C(f).Create(new(), "session-1")).code);
+        var legacy = await f.NewContext().restaurantSelfPaySession.SingleAsync(x => x.id != parallel.id);
+        Assert.False(legacy.code.StartsWith("rs_v"));
+        var newCustomer = R(await C(f).Scan(new() { code = legacy.code, flowVersion = 2 }, "session-3"));
+        Assert.Equal(1, newCustomer.code); Assert.Contains("版本不一致", newCustomer.message);
+        Assert.Equal(0, R(await C(f).Scan(new() { code = legacy.code }, "session-3")).code);
+    }
+    [Fact]
+    public async Task CustomerCanPayBeforeTablesAndStaffAllocatesAfterSuccess()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new() { flowVersion = 2 }, "session-1");
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.Equal(0, R(await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-new")).code);
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 100m }, "session-new")).code);
+        var db = f.NewContext(); s = await db.restaurantSelfPaySession.SingleAsync();
+        var placeholder = await db.restaurantOrder.SingleAsync(x => x.order_id == s.order_id);
+        Assert.Equal("待确认桌号", placeholder.table_no);
+        Assert.Equal(100m, placeholder.amount);
+        await MarkPaid(f, s.order_id!.Value, s.payment_id!.Value);
+        var beforeSelection = View(R(await C(f).StaffStatus(s.id, "session-1")));
+        Assert.True(beforeSelection.GetProperty("paymentSucceeded").GetBoolean());
+        Assert.False(beforeSelection.GetProperty("tablesApplied").GetBoolean());
+        var selection = new RestaurantSelfPayController.TablesBody { id = s.id, independent = true, tables = new() {
+            new() { tableNo = "厅1", amount = 30m }, new() { tableNo = "卡2", amount = 70m } } };
+        var confirmed = R(await C(f).SelectTables(selection, "session-1"));
+        Assert.Equal(0, confirmed.code);
+        var view = View(confirmed);
+        Assert.True(view.GetProperty("paymentSucceeded").GetBoolean());
+        Assert.True(view.GetProperty("orderReady").GetBoolean());
+        Assert.True(view.GetProperty("tablesApplied").GetBoolean());
+        Assert.Equal(0, R(await C(f).SelectTables(selection, "session-1")).code);
+        var read = f.NewContext();
+        var lines = await read.restaurantOrder.Where(x => x.order_id == s.order_id).OrderByDescending(x => x.is_original).ToListAsync();
+        Assert.Equal(2, lines.Count); Assert.Equal("厅1", lines[0].table_no); Assert.Equal(30m, lines[0].amount);
+        Assert.Equal("卡2", lines[1].table_no); Assert.Equal(70m, lines[1].amount);
+        Assert.Equal(100, (await read.order.SingleAsync(x => x.id == s.order_id)).total_amount);
+        Assert.Single(await read.orderPayment.Where(x => x.order_id == s.order_id).ToListAsync());
+        var displayed = await new RestaurantOrderAppendService(f.NewContext()).GetLinesAsync(s.order_id!.Value);
+        Assert.Equal(new[] { "已支付", "已支付" }, displayed.Select(x => x.payment_state).ToArray());
+        Assert.Equal(new[] { 30m, 70m }, displayed.Select(x => x.allocated_paid).ToArray());
+        Assert.All(displayed, line => Assert.False(line.can_delete));
+    }
+    [Fact]
+    public async Task StaffCanSelectBeforePaymentAndCorrectMismatchedAllocationWithoutBlockingCustomer()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new(), "session-1"); var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code }, "session-3");
+        var selection = new RestaurantSelfPayController.TablesBody { id = s.id, independent = true, tables = new() {
+            new() { tableNo = "厅1", amount = 30m }, new() { tableNo = "厅2", amount = 50m } } };
+        Assert.Equal(0, R(await C(f).SelectTables(selection, "session-1")).code);
+        var submitted = R(await C(f).Submit(new() { code = s.code, totalAmount = 100m }, "session-3"));
+        Assert.Equal(0, submitted.code);
+        var view = View(R(await C(f).StaffStatus(s.id, "session-1")));
+        Assert.False(view.GetProperty("tablesApplied").GetBoolean());
+        Assert.Contains("不一致", view.GetProperty("allocationError").GetString());
+        var state = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.NotNull(state.payment_id);
+        selection.tables![1].amount = 70m;
+        Assert.True(View(R(await C(f).SelectTables(selection, "session-1"))).GetProperty("tablesApplied").GetBoolean());
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 100m }, "session-3")).code);
+        Assert.Equal(1, R(await C(f).Submit(new() { code = s.code, totalAmount = 99m }, "session-3")).code);
+        Assert.Single(await f.NewContext().orderPayment.ToListAsync());
+        await MarkPaid(f, state.order_id!.Value, state.payment_id!.Value);
+        view = View(R(await C(f).StaffStatus(s.id, "session-1")));
+        Assert.True(view.GetProperty("paymentSucceeded").GetBoolean());
+        Assert.True(view.GetProperty("orderReady").GetBoolean());
+    }
+    [Fact]
+    public async Task SimultaneousSelectionAndSubmissionCreateOneOrderWithCorrectTables()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new(), "session-1"); var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code }, "session-3");
+        var selection = new RestaurantSelfPayController.TablesBody { id = s.id, independent = true, tables = new() {
+            new() { tableNo = "厅1", amount = 40m }, new() { tableNo = "厅2", amount = 60m } } };
+        var submit = C(f).Submit(new() { code = s.code, totalAmount = 100m }, "session-3");
+        var select = C(f).SelectTables(selection, "session-1");
+        await Task.WhenAll(submit, select);
+        Assert.Equal(0, R(await submit).code); Assert.Equal(0, R(await select).code);
+        var read = f.NewContext();
+        s = await read.restaurantSelfPaySession.SingleAsync();
+        Assert.Equal(2, await read.restaurantOrder.CountAsync(x => x.order_id == s.order_id));
+        Assert.Equal(1, await read.orderPayment.CountAsync(x => x.order_id == s.order_id));
+        Assert.True(View(R(await C(f).StaffStatus(s.id, "session-1"))).GetProperty("tablesApplied").GetBoolean());
+        selection.tables![0].tableNo = "厅3";
+        Assert.Equal(1, R(await C(f).SelectTables(selection, "session-1")).code);
+    }
+    [Fact]
+    public async Task SingleTableWithoutAmountUsesCustomerTotal()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new(), "session-1"); var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code }, "session-3");
+        Assert.Equal(0, R(await C(f).SelectTables(new() { id = s.id, independent = true, tables = new() { new() { tableNo = "包1" } } }, "session-1")).code);
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 38.5m }, "session-3")).code);
+        var line = await f.NewContext().restaurantOrder.SingleAsync();
+        Assert.Equal("包1", line.table_no); Assert.Equal(38.5m, line.amount);
+    }
     [Fact]
     public async Task NewCustomerCanSkipPhoneAndPayMultipleTablesOnce()
     {
