@@ -6069,6 +6069,35 @@ namespace SnowmeetApi.Controllers
             {
                 return Ok(new ApiResult<Models.Rental?>() { code = 1, message = "无此租金明细", data = null });
             }
+            // 先核对剩余天数对应的价目，避免免除成功后才发现无法完成重算。
+            List<(Models.RentalDetail detail, double amount)>? repriced = null;
+            if (waived && rentDetail.valid == 1 && rentDetail.charge_type == "租金"
+                && ContinueRentRules.UsesMultiDayFromFirstDay(order.shop))
+            {
+                var remaining = await _db.rentalDetail.AsTracking()
+                    .Where(d => d.rental_id == rentalId && d.id != rentDetail.id && d.valid == 1 && d.charge_type == "租金")
+                    .ToListAsync();
+                string rentType = remaining.Select(d => d.rental_date.Date).Distinct().Count() >= 2 ? "多日" : "日场";
+                repriced = new();
+                foreach (var detail in remaining)
+                {
+                    var preset = await _db.rentalPricePreset.AsNoTracking()
+                        .FirstOrDefaultAsync(p => p.rental_id == rentalId && p.rent_date.Date == detail.rental_date.Date);
+                    var originalPrice = detail.rent_price_id == null ? null : await _db.rentPrice.AsNoTracking()
+                        .FirstOrDefaultAsync(p => p.id == detail.rent_price_id);
+                    string dayType = originalPrice?.day_type ?? preset?.day_type ?? "";
+                    if (string.IsNullOrWhiteSpace(dayType))
+                        dayType = detail.rental_date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
+                    string priceScene = RentSceneRules.Normalize(detail.scene);
+                    var price = await FindCatalogPriceAsync(rental, dayType.Trim(), rentType, priceScene);
+                    if (price?.price == null && priceScene != RentSceneRules.Shop)
+                        price = await FindCatalogPriceAsync(rental, dayType.Trim(), rentType, RentSceneRules.Shop);
+                    if (price?.price == null)
+                        return Ok(new ApiResult<Models.Rental?> { code = 1,
+                            message = $"{detail.rental_date:yyyy-MM-dd}缺少{dayType}{rentType}租金价目，无法免除并重算" });
+                    repriced.Add((detail, price.price.Value));
+                }
+            }
             var oldDailyDiscount = await _db.discount.AsNoTracking().Where(d => d.order_id == rental.order_id
                     && d.biz_type == "租赁" && d.biz_id == rental.id && d.sub_biz_type == "日租金"
                     && d.sub_biz_id == rentDetail.id && d.ticket_code == null && d.valid == 1)
@@ -6096,6 +6125,19 @@ namespace SnowmeetApi.Controllers
                     rentDetail.valid = 0;
                     rentDetail.update_date = DateTime.Now;
                     _db.Entry(rentDetail).State = EntityState.Modified;
+                    if (repriced != null)
+                    {
+                        foreach (var (detail, amount) in repriced)
+                        {
+                            if (detail.amount == amount) continue;
+                            await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("rental_detail", "amount",
+                                detail.id, scene, null, staff.id,
+                                detail.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                amount.ToString(System.Globalization.CultureInfo.InvariantCulture), "整日免租后重算租金"));
+                            detail.amount = amount;
+                            detail.update_date = DateTime.Now;
+                        }
+                    }
                     await _db.SaveChangesAsync();
                 }
                 // 2) 当天超时费（按天定位）
