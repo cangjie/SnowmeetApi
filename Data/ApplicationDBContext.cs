@@ -310,6 +310,7 @@ namespace SnowmeetApi.Data
         public DbSet<Discount> discount { get; set; }
         public DbSet<FdOrder> fdOrder { get; set; }
         public DbSet<RestaurantOrder> restaurantOrder { get; set; }
+        public DbSet<RestaurantSelfPaySession> restaurantSelfPaySession { get; set; }
         public DbSet<RentalPricePreset> rentalPricePreset { get; set; }
         public DbSet<RentalBenefitPreference> rentalBenefitPreference { get; set; }
         public DbSet<RentalBenefitRentalPreference> rentalBenefitRentalPreference { get; set; }

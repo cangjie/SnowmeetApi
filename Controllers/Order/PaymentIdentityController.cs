@@ -92,6 +92,9 @@ namespace SnowmeetApi.Controllers.Order
         {
             payerType = (payerType ?? "wechat").Trim().ToLower();
             scannerId = Util.UrlDecode(scannerId ?? "").Trim();
+            var access = await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey);
+            if (!access.allowed) return Ok(_err("self_pay_owner", "请使用扫码的微信支付"));
+            if (access.scanner != null) { payerType = "wechat"; scannerId = access.scanner; }
             var result = await _resolveStatus(paymentId, payerType, scannerId, sessionKey);
             return Ok(new ApiResult<CheckPayerIdentityResult>
             {
@@ -199,6 +202,9 @@ namespace SnowmeetApi.Controllers.Order
             var payerType = (body.payerType ?? "wechat").Trim().ToLower();
             var scannerId = (body.scannerId ?? "").Trim();
             var action = (body.action ?? "").Trim();
+            var access = await RestaurantSelfPayAccess.Check(_db, body.paymentId, sessionKey);
+            if (!access.allowed) return Ok(_err("self_pay_owner", "请使用扫码的微信支付"));
+            if (access.scanner != null) { payerType = "wechat"; scannerId = access.scanner; }
 
             // op 守卫：必须存在且未支付。允许覆盖已有 op.member_id（用户改主意）—
             // 因为「订单归属」由 DealSuccessPaidOrder 在支付成功后才同步，付款方意图在 op.status='待支付' 期间始终可重写。
@@ -495,7 +501,7 @@ namespace SnowmeetApi.Controllers.Order
         // 返回 null 仅一种情况：支付宝全新顾客——会员推迟到支付成功 notify 再建（2026-06-03 用户原则）。
         [NonAction]
         public async Task<int?> ResolveMemberByVerifiedPhone(string phone, string scannerId, string payerType,
-            string? sessUnionid, string scene)
+            string? sessUnionid, string scene, int? sessionMemberId = null)
         {
             string msaType = _msaTypeForPayer(payerType);
             // 已绑同手机号的会员（不限当前 scanner）
@@ -504,6 +510,15 @@ namespace SnowmeetApi.Controllers.Order
             var scannerMember = string.IsNullOrEmpty(scannerId)
                 ? null
                 : await _memberHelper.GetWholeMemberByNum(scannerId, msaType);
+            if (scannerMember == null && payerType == "wechat" && sessionMemberId != null)
+            {
+                var fromSession = await _memberHelper.GetWholeMemberById(sessionMemberId.Value);
+                if (fromSession?.valid == 1 && fromSession.merge_id == null)
+                {
+                    scannerMember = fromSession;
+                    await _addMsa(fromSession.id, scannerId, msaType);
+                }
+            }
 
             // helper local: 若 owner 没有当前 unionid MSA 则补一条(unionid 是微信跨小程序/跨设备的稳定标识,
             // 长期价值高,本次建会员/绑会员都顺手补全)
@@ -724,6 +739,20 @@ namespace SnowmeetApi.Controllers.Order
         }
 
         // ====== Helpers ======
+
+        // Caller serializes creation for this openid and runs it in a transaction.
+        [NonAction]
+        public async Task<int> GetOrCreateWechatMember(string openId, string? unionId, int? sessionMemberId = null)
+        {
+            var existing = await _memberHelper.GetWholeMemberByNum(openId, MemberSocialAccount.TYPE_WECHAT_MINI_OPENID);
+            if (existing == null && sessionMemberId != null)
+            {
+                var fromSession = await _memberHelper.GetWholeMemberById(sessionMemberId.Value);
+                if (fromSession?.valid == 1 && fromSession.merge_id == null) existing = fromSession;
+            }
+            return existing?.id ?? await _createNewMember(null, openId, MemberSocialAccount.TYPE_WECHAT_MINI_OPENID,
+                unionId, "餐饮自助支付");
+        }
 
         // 把扫码方（付款方）的第三方 openid 落到 order_payment：微信→open_id，支付宝→ali_buyer_id。
         // scannerId 为空时用 sessionKey 反查 mini_session 兜底（与建会员分支同源）。

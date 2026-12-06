@@ -2223,6 +2223,8 @@ namespace SnowmeetApi.Controllers
         private async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPaymentCore(int paymentId,
             string sessionKey, string sessionType)
         {
+            if (!(await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey)).allowed)
+                return Ok(new ApiResult<OrderPayment?> { code = 1, message = "请使用扫码的微信支付" });
             MemberController _memberHelper = new MemberController(_db, _config);
             var (member, payerOpenId) = await _memberHelper.GetWechatPayerBySessionKey(sessionKey, sessionType);
             string message = "";
@@ -3252,6 +3254,8 @@ namespace SnowmeetApi.Controllers
         public async Task<ActionResult<ApiResult<Models.Order?>>> GetOrderFromPaymentByCustomer(int paymentId,
             string sessionKey, string sessionType = "wechat_mini_openid")
         {
+            if (!(await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey)).allowed)
+                return Ok(new ApiResult<Models.Order?> { code = 1, message = "请使用扫码的微信查看" });
             MemberController _memberHelper = new MemberController(_db, _config);
             // 散客 / sessionKey 失效 / 解析失败时不应抛 500 阻塞查待支付单。下方 member==null 兜底已就位。
             Member member = null;
