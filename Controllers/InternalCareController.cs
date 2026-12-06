@@ -169,8 +169,10 @@ namespace SnowmeetApi.Controllers
             if (input == null || !Guid.TryParse(input.requestId, out _) || string.IsNullOrWhiteSpace(input.shop)
                 || input.equipment == null || input.equipment.Count == 0 || input.equipment.Count > 50)
                 return Ok(Fail("请填写门店并添加装备"));
-            if (!await _db.shop.AsNoTracking().AnyAsync(s => s.name == input.shop && s.care == 1))
+            var shop = await _db.shop.AsNoTracking().FirstOrDefaultAsync(s => s.name == input.shop && s.care == 1);
+            if (shop == null)
                 return Ok(Fail("请选择支持养护的门店"));
+            if (string.IsNullOrWhiteSpace(shop.code)) return Ok(Fail("门店未设置代码，无法生成批次号"));
             foreach (var e in input.equipment)
             {
                 if (e == null || (e.equipment != "单板" && e.equipment != "双板") || string.IsNullOrWhiteSpace(e.serials)
@@ -191,26 +193,38 @@ namespace SnowmeetApi.Controllers
                 || await _db.UploadFile.CountAsync(f => imageIds.Contains(f.id) && f.staff_id == staff.id && f.purpose == "内部养护开单") != imageIds.Count)
                 return Ok(Fail("照片未上传成功，请重新上传"));
             await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            // 在幂等查询前取得统一锁，避免不同请求的可串行化范围锁与插入互相等待。
+            await CareCardSaleService.LockAsync(_db, "internal-care-create");
             await CareCardSaleService.LockAsync(_db, "internal-care:" + input.requestId);
             var previous = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.type == InternalCareRules.OrderType && o.source_order_no == input.requestId);
             if (previous != null) { await tx.CommitAsync(); return Ok(new ApiResult<object> { code = 0, data = new { orderId = previous.id }, message = "" }); }
             var now = DateTime.Now;
+            var prefix = InternalCareRules.BatchPrefix(shop.code, now);
+            var codes = await _db.order.AsNoTracking().Where(o => o.code != null && o.code.StartsWith(prefix))
+                .Select(o => o.code).ToListAsync();
+            var batchCode = InternalCareRules.NextBatchCode(prefix, codes);
+            if (batchCode == null) return Ok(Fail("该门店今天的内部养护批次号已用完"));
+            var taskPrefix = InternalCareRules.TaskPrefix(now);
+            var taskCodes = await _db.care.AsNoTracking().Where(c => c.task_flow_code != null && c.task_flow_code.StartsWith(taskPrefix))
+                .Select(c => c.task_flow_code).ToListAsync();
+            var firstTaskNumber = InternalCareRules.NextTaskSequence(taskPrefix, taskCodes, input.equipment.Count);
+            if (firstTaskNumber == null) return Ok(Fail("今天的内部养护任务码不足，无法为所有装备编号"));
+            int nextTaskNumber = firstTaskNumber.Value;
             var order = new Models.Order { type = InternalCareRules.OrderType, order_source = "internal_care", source_order_no = input.requestId,
-                shop = input.shop.Trim(), staff_id = staff.id, valid = 1, dealed = 1, biz_date = now, create_date = now };
+                shop = input.shop.Trim(), code = batchCode, staff_id = staff.id, valid = 1, dealed = 1, biz_date = now, create_date = now };
             _db.order.Add(order);
             await _db.SaveChangesAsync();
-            order.code = "NB_" + now.ToString("yyMMdd") + "_" + order.id;
             foreach (var e in input.equipment)
             {
                 var care = new Care { order_id = order.id, biz_type = InternalCareRules.OrderType, equipment = e.equipment!,
                     serials = e.serials!.Trim(), brand = e.brand!.Trim(), scale = e.scale!.Trim(), valid = 1,
+                    task_flow_code = taskPrefix + (nextTaskNumber++).ToString("D3", CultureInfo.InvariantCulture),
                     need_edge = e.edge ? 1 : 0, edge_degree = e.edge ? (string.IsNullOrWhiteSpace(e.edgeDegree) ? "89" : e.edgeDegree.Trim()) : null,
                     need_wax = e.wax ? 1 : 0, free_wax = e.machineWax ? 1 : 0, maintain_board = e.maintainBoard ? 1 : 0,
                     need_unwax = e.unwax ? 1 : 0, need_repair = e.repair ? 1 : 0,
                     repair_memo = e.repair ? e.repairMemo!.Trim() : null, create_date = now };
                 _db.care.Add(care);
                 await _db.SaveChangesAsync();
-                care.task_flow_code = "NB-" + now.ToString("yyMMdd") + "-" + care.id;
                 foreach (int id in e.imageIds.Distinct()) _db.careImage.Add(new CareImage { care_id = care.id, image_id = id, title = "开单照片" });
                 void Step(string name, int sort, string memo = "") => _db.careTask.Add(new CareTask { care_id = care.id, task_name = name, sort = sort, memo = memo, create_date = now });
                 Step("安全检查", 10);

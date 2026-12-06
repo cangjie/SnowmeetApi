@@ -10,6 +10,7 @@ using SnowmeetApi.Controllers.Order;
 using SnowmeetApi.Data;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Models;
+using SnowmeetApi.Services;
 namespace SnowmeetApi.Controllers
 {
     [Route("api/[controller]/[action]")]
@@ -315,6 +316,7 @@ namespace SnowmeetApi.Controllers
             public string cell { get; set; } = "";
             public string maskedCell { get; set; } = "";
             public int? paymentId { get; set; }
+            public string couponWarning { get; set; } = "";
         }
 
         public class ReceptCheckinPhoneBody
@@ -492,11 +494,14 @@ namespace SnowmeetApi.Controllers
             {
                 return Ok(_checkinError("无权限"));
             }
+            bool couponOk = !ReceptCheckinRules.IsVerified(sq) || await _ensureOldCustomerCoupon(sq.id);
+            var view = await _staffCheckinView(sq);
+            if (!couponOk) view.couponWarning = "老顾客券检查失败，请重新扫码重试";
             return Ok(new ApiResult<ReceptCheckinView>()
             {
                 code = 0,
                 message = "",
-                data = await _staffCheckinView(sq)
+                data = view
             });
         }
 
@@ -552,11 +557,14 @@ namespace SnowmeetApi.Controllers
             sq.update_date = now;
             _db.scanQrCode.Entry(sq).State = EntityState.Modified;
             await _db.SaveChangesAsync();
+            bool couponOk = !ReceptCheckinRules.IsVerified(sq) || await _ensureOldCustomerCoupon(sq.id);
+            var view = await _customerCheckinView(sq);
+            if (!couponOk) view.couponWarning = "老顾客券检查失败，请告知店员";
             return Ok(new ApiResult<ReceptCheckinView>()
             {
                 code = 0,
                 message = "",
-                data = await _customerCheckinView(sq)
+                data = view
             });
         }
 
@@ -605,11 +613,14 @@ namespace SnowmeetApi.Controllers
             sq.update_date = DateTime.Now;
             _db.scanQrCode.Entry(sq).State = EntityState.Modified;
             await _db.SaveChangesAsync();
+            bool couponOk = await _ensureOldCustomerCoupon(sq.id);
+            var view = await _customerCheckinView(sq);
+            if (!couponOk) view.couponWarning = "老顾客券检查失败，请告知店员";
             return Ok(new ApiResult<ReceptCheckinView>()
             {
                 code = 0,
                 message = "",
-                data = await _customerCheckinView(sq)
+                data = view
             });
         }
 
@@ -684,6 +695,12 @@ namespace SnowmeetApi.Controllers
                 return (null, null, null);
             }
             return (openId.Trim(), unionId, sess);
+        }
+
+        private async Task<bool> _ensureOldCustomerCoupon(int checkinId)
+        {
+            try { await new ReceptOldCustomerCouponService(_db).EnsureAsync(checkinId); return true; }
+            catch (Exception ex) { Console.Error.WriteLine("扫码接待优惠券检查失败: " + ex); return false; }
         }
 
         private async Task<ReceptCheckinView> _staffCheckinView(ScanQrCode sq)

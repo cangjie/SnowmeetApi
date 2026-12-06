@@ -13,6 +13,80 @@ namespace SnowmeetApi.Tests;
 public class InternalCareIntegrationTests
 {
     [Fact]
+    public async Task CreatedBatchesNumberIndependentlyByShopAndNeverReuseVoidedNumbers()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var day = DateTime.Now.ToString("yyMMdd");
+        await using (var db = f.NewContext())
+        {
+            db.UploadFile.Add(new UploadFile { id = 701, staff_id = 9, purpose = "内部养护开单", file_path_name = "/board.jpg" });
+            db.order.AddRange(new Order { code = "CL_NB_" + day + "_03", type = InternalCareRules.OrderType, shop = "崇礼旗舰店", valid = 0 },
+                new Order { code = "NB_" + day + "_500", type = InternalCareRules.OrderType, shop = "崇礼旗舰店", valid = 1 });
+            await db.SaveChangesAsync();
+        }
+        InternalCareController.CreateRequest Input(string shop) => new() { requestId = Guid.NewGuid().ToString(), shop = shop, equipment = new()
+        { new() { equipment = "单板", serials = "A", brand = "Burton", scale = "150", edge = true, imageIds = new() { 701 } } } };
+        async Task<ApiResult<object>> Create(InternalCareController.CreateRequest input)
+        {
+            await using var db = f.NewContext();
+            var response = await new InternalCareController(db).Create(input, "session-1");
+            return Assert.IsType<ApiResult<object>>(Assert.IsType<OkObjectResult>(response.Result).Value);
+        }
+        var cl = Input("崇礼旗舰店");
+        var wl = Input("万龙服务中心");
+        var first = await Create(cl);
+        Assert.Equal(0, first.code);
+        Assert.Equal(0, (await Create(cl)).code);
+        Assert.Equal(0, (await Create(Input("崇礼旗舰店"))).code);
+        Assert.Equal(0, (await Create(wl)).code);
+        await using (var db = f.NewContext())
+        {
+            var created = await db.order.Where(o => o.order_source == "internal_care").OrderBy(o => o.id).Select(o => o.code).ToListAsync();
+            Assert.Equal(new[] { "CL_NB_" + day + "_04", "CL_NB_" + day + "_05", "WL_NB_" + day + "_01" }, created);
+            var tasks = await db.care.Where(c => c.order != null && c.order.order_source == "internal_care")
+                .OrderBy(c => c.id).Select(c => c.task_flow_code).ToListAsync();
+            Assert.Equal(new[] { "NB-" + day + "-001", "NB-" + day + "-002", "NB-" + day + "-003" }, tasks);
+            Assert.True(await db.order.AnyAsync(o => o.code == "NB_" + day + "_500"));
+            db.order.Add(new Order { code = "CL_NB_" + day + "_99", type = InternalCareRules.OrderType, shop = "崇礼旗舰店", valid = 0 });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, (await Create(Input("崇礼旗舰店"))).code);
+        Assert.Equal(0, (await Create(Input("万龙服务中心"))).code);
+        await using var verify = f.NewContext();
+        Assert.True(await verify.care.AnyAsync(c => c.task_flow_code == "NB-" + day + "-004"));
+    }
+
+    [Fact]
+    public async Task TaskCodeCapacityIsCheckedForEntireBatchBeforeCreatingAnyBoard()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var prefix = InternalCareRules.TaskPrefix(DateTime.Now);
+        await using (var db = f.NewContext())
+        {
+            db.UploadFile.AddRange(new UploadFile { id = 801, staff_id = 9, purpose = "内部养护开单", file_path_name = "/1.jpg" },
+                new UploadFile { id = 802, staff_id = 9, purpose = "内部养护开单", file_path_name = "/2.jpg" });
+            db.care.Add(new Care { equipment = "单板", task_flow_code = prefix + "998", valid = 0 });
+            await db.SaveChangesAsync();
+        }
+        var input = new InternalCareController.CreateRequest { requestId = Guid.NewGuid().ToString(), shop = "崇礼旗舰店", equipment = new()
+        {
+            new() { equipment = "单板", serials = "A", brand = "Burton", scale = "150", edge = true, imageIds = new() { 801 } },
+            new() { equipment = "双板", serials = "B", brand = "Head", scale = "160", wax = true, imageIds = new() { 802 } }
+        } };
+        await using (var db = f.NewContext())
+        {
+            var failed = await new InternalCareController(db).Create(input, "session-1");
+            Assert.Equal(1, Assert.IsType<ApiResult<object>>(Assert.IsType<OkObjectResult>(failed.Result).Value).code);
+            Assert.False(await db.order.AnyAsync(o => o.order_source == "internal_care"));
+        }
+        input.equipment.RemoveAt(1);
+        await using var final = f.NewContext();
+        var success = await new InternalCareController(final).Create(input, "session-1");
+        Assert.Equal(0, Assert.IsType<ApiResult<object>>(Assert.IsType<OkObjectResult>(success.Result).Value).code);
+        Assert.True(await final.care.AnyAsync(c => c.task_flow_code == prefix + "999"));
+    }
+
+    [Fact]
     public async Task FiltersWholeBatchesByDateShopAndStatusBeforePagingAndStats()
     {
         await using var f = await CoachFixture.Create(withPricing: false);
@@ -185,6 +259,8 @@ public class InternalCareIntegrationTests
         var cares = await read.care.Where(c => c.order_id == order.id).Include(c => c.tasks).Include(c => c.careImages).ToListAsync();
         Assert.Equal(2, cares.Count);
         Assert.Equal(2, cares.Select(c => c.task_flow_code).Distinct().Count());
+        Assert.Equal(new[] { InternalCareRules.TaskPrefix(order.create_date) + "001", InternalCareRules.TaskPrefix(order.create_date) + "002" },
+            cares.OrderBy(c => c.id).Select(c => c.task_flow_code).ToArray());
         // 品牌表原来是空的：两个品牌是在内部开单的可串行化事务里建的，两件装备各指向自己的
         var brands = await read.brand.ToListAsync();
         Assert.Equal(new[] { "A:单板 Burton", "B:双板 Head" }, cares.OrderBy(c => c.serials)
