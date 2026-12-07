@@ -20,6 +20,49 @@ public class RestaurantSelfPayTests
         await new OrderController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).DealSuccessPaidOrder(orderId, paymentId);
     }
     [Theory]
+    [InlineData(28)]
+    [InlineData(31)]
+    [InlineData(34)]
+    public async Task DesignatedStaffDefaultToTestButCanOptOutBeforeCustomerSubmits(int staffId)
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.staff.Add(new Staff { id = staffId, name = "测试店员", title_level = 300, valid = 1 });
+        (await f.Db.staffSocialAccount.AsTracking().SingleAsync(x => x.staff_id == 9)).staff_id = staffId;
+        await f.Db.SaveChangesAsync();
+        await C(f).Create(new() { flowVersion = 2 }, "session-1");
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3");
+        var initial = View(R(await C(f).StaffStatus(s.id, "session-1")));
+        Assert.True(initial.GetProperty("isTest").GetBoolean()); Assert.False(initial.GetProperty("testLocked").GetBoolean());
+        Assert.Equal(0, R(await C(f).SetTestOrder(new() { id = s.id, isTest = false }, "session-1")).code);
+        var selection = new RestaurantSelfPayController.TablesBody { id = s.id, independent = true, allocationMode = "first", tables = new() {
+            new() { tableNo = "厅1" }, new() { tableNo = "厅2", amount = 0m } } };
+        Assert.Equal(0, R(await C(f).SelectTables(selection, "session-1")).code);
+        Assert.False(View(R(await C(f).StaffStatus(s.id, "session-1"))).GetProperty("isTest").GetBoolean());
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 50m }, "session-3")).code);
+        s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.Equal(0, (await f.NewContext().order.SingleAsync(x => x.id == s.order_id)).is_test);
+        Assert.Equal(0, R(await C(f).SelectTables(selection, "session-1")).code);
+    }
+    [Fact]
+    public async Task DesignatedStaffCanUncheckAfterOrderIsCreatedAndToggleBack()
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.staff.Add(new Staff { id = 28, name = "测试店员", title_level = 300, valid = 1 });
+        (await f.Db.staffSocialAccount.AsTracking().SingleAsync(x => x.staff_id == 9)).staff_id = 28;
+        await f.Db.SaveChangesAsync();
+        await C(f).Create(new() { flowVersion = 2 }, "session-1"); var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3");
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 20m }, "session-3")).code);
+        s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.Equal(1, (await f.NewContext().order.SingleAsync(x => x.id == s.order_id)).is_test);
+        await MarkPaid(f, s.order_id!.Value, s.payment_id!.Value);
+        Assert.Equal(0, R(await C(f).SetTestOrder(new() { id = s.id, isTest = false }, "session-1")).code);
+        Assert.Equal(0, (await f.NewContext().order.SingleAsync(x => x.id == s.order_id)).is_test);
+        Assert.Equal(0, R(await C(f).SetTestOrder(new() { id = s.id, isTest = true }, "session-1")).code);
+        Assert.Equal(1, (await f.NewContext().order.SingleAsync(x => x.id == s.order_id)).is_test);
+    }
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task TestFlagIsSavedBeforeOrAfterCustomerPays(bool markBeforePayment)

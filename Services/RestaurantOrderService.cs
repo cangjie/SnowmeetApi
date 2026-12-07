@@ -11,8 +11,9 @@ namespace SnowmeetApi.Services;
 
 public sealed class RestaurantOrderService(ApplicationDBContext db)
 {
-    public async Task<Order> CreateAsync(RestaurantOrderRequest request, int staffId)
+    public async Task<Order> CreateAsync(RestaurantOrderRequest request, int staffId, bool? isTestOverride = null)
     {
+        var isTest = isTestOverride ?? (request.isTest || staffId == 28 || staffId == 31 || staffId == 34);
         if (!Guid.TryParse(request.requestId, out var requestGuid)) throw new InvalidOperationException("下单请求标识无效");
         var requestId = requestGuid.ToString();
         var table = (request.tableNo ?? "").Trim();
@@ -79,7 +80,7 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
             var saved = await db.order.AsNoTracking().SingleAsync(x => x.id == existing.order_id);
             saved.discounts = await db.discount.AsNoTracking().Where(d => d.order_id == saved.id && d.valid == 1).ToListAsync();
             if (!existing.is_original || saved.staff_id != staffId || saved.type != "餐饮" || saved.valid != 1 || existing.table_no != table
-                || (existing.amount ?? (decimal)saved.total_amount) != request.amount || saved.is_test != (request.isTest || staffId == 28 || staffId == 31 || staffId == 34 ? 1 : 0)
+                || (existing.amount ?? (decimal)saved.total_amount) != request.amount || saved.is_test != (isTest ? 1 : 0)
                 || existing.discount_amount != request.discount
                 || (existing.entertain ?? (saved.entertain == 1)) != request.entertain
                 || (requestedCheckout != null && existing.checkout_time != requestedCheckout)
@@ -128,7 +129,7 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
             contact_gender = gender, total_amount = (double)gross, paying_amount = (double)due,
             entertain = hasEntertain ? 1 : 0, dealed = additional.Count > 0 ? (due == 0 ? 1 : 0) : (request.entertain ? 1 : 0),
             create_date = now, biz_date = now, valid = 1, recepting = 0,
-            is_test = request.isTest || staffId == 28 || staffId == 31 || staffId == 34 ? 1 : 0
+            is_test = isTest ? 1 : 0
         };
         var linked = await new ReceptOrderMemberService(db).PrepareAsync(order, staffId, request.receptCheckinId);
         db.order.Add(order);

@@ -55,13 +55,17 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     private const string AllocationLogField = "restaurant_selfpay_tables";
     private static bool IndependentSubmission(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.submission_json) && s.submission_json.TrimStart().StartsWith("{");
     private static bool IndependentTables(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.tables_json) && s.tables_json.TrimStart().StartsWith("{");
-    private static bool ForcedTest(RestaurantSelfPaySession s) => s.staff_id == 28 || s.staff_id == 31 || s.staff_id == 34;
+    private static bool DefaultTest(RestaurantSelfPaySession s) => s.staff_id == 28 || s.staff_id == 31 || s.staff_id == 34;
+    private static bool? ChosenTest(RestaurantSelfPaySession s)
+    {
+        if (!IndependentTables(s)) return null;
+        using var doc = JsonDocument.Parse(s.tables_json!);
+        if (!doc.RootElement.TryGetProperty("isTest", out var value)) return null;
+        return value.ValueKind == JsonValueKind.True ? true : value.ValueKind == JsonValueKind.False ? false : null;
+    }
     private static bool TestOrder(RestaurantSelfPaySession s)
     {
-        if (ForcedTest(s)) return true;
-        if (!IndependentTables(s)) return false;
-        using var doc = JsonDocument.Parse(s.tables_json!);
-        return doc.RootElement.TryGetProperty("isTest", out var value) && value.ValueKind == JsonValueKind.True;
+        return ChosenTest(s) ?? DefaultTest(s);
     }
     private static bool DefaultAllocation(RestaurantSelfPaySession s)
     {
@@ -113,7 +117,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             tables, hasPhone = member != null && !string.IsNullOrWhiteSpace(member.cell),
             amounts = LegacyAmounts(s), totalAmount = total, tablesSelected = tables.Length > 0,
             allocationMode = DefaultAllocation(s) ? "first" : "manual",
-            isTest = TestOrder(s), testLocked = ForcedTest(s),
+            isTest = TestOrder(s), testLocked = false,
             tablesApplied = applied, paymentSucceeded = paid, orderReady,
             allocationError = AllocationError(tables, total),
             orderId = s.order_id, paymentId = s.payment_id };
@@ -218,9 +222,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 if (useDefault) for (var i = 0; i < tables.Length; i++) tables[i].amount = i == 0 ? null : 0m;
                 var selection = useDefault ? JsonSerializer.Serialize(new { version = 2, tables, allocationMode = "first" })
                     : JsonSerializer.Serialize(new { version = 2, tables });
-                if (TestOrder(s) && !ForcedTest(s))
+                if (ChosenTest(s) is bool chosenTest)
                 {
-                    var node = JsonNode.Parse(selection)!.AsObject(); node["isTest"] = true; selection = node.ToJsonString();
+                    var node = JsonNode.Parse(selection)!.AsObject(); node["isTest"] = chosenTest; selection = node.ToJsonString();
                 }
                 if (await TablesApplied(s) && s.tables_json != selection) return Ok(Error("桌号已记入订单，不能重复修改"));
                 s.tables_json = selection;
@@ -241,7 +245,6 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
             if (!s.code.StartsWith("rs_v", StringComparison.Ordinal) || (s.tables_json != null && !IndependentTables(s))) return Ok(Error("此收款使用旧版流程"));
             if ((!IsLive(s) && s.order_id == null) || s.scan_date == null) return Ok(Error("扫码已失效"));
-            if (ForcedTest(s) && !body.isTest) return Ok(Error("当前店员的订单自动记为测试订单"));
             async Task<bool> Save()
             {
                 await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
@@ -250,7 +253,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     var order = await db.order.AsTracking().SingleOrDefaultAsync(o => o.id == s.order_id && o.valid == 1
                         && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.source_order_no == s.code);
                     if (order == null) throw new InvalidOperationException("订单状态已变化，请核查订单");
-                    var next = body.isTest || ForcedTest(s) ? 1 : 0;
+                    var next = body.isTest ? 1 : 0;
                     if (order.is_test != next)
                     {
                         db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "is_test", order.id, "餐饮自助收款测试订单设置",
@@ -259,7 +262,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     }
                 }
                 var node = s.tables_json == null ? new JsonObject { ["version"] = 2, ["tables"] = new JsonArray() } : JsonNode.Parse(s.tables_json)!.AsObject();
-                if (body.isTest && !ForcedTest(s)) node["isTest"] = true; else node.Remove("isTest");
+                node["isTest"] = body.isTest;
                 s.tables_json = node.ToJsonString();
                 await db.SaveChangesAsync(); await tx.CommitAsync(); return true;
             }
@@ -392,7 +395,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 var request = new RestaurantOrderRequest { requestId = LineId(s.code, 0).ToString(),
                     tableNo = independent ? PlaceholderTable : tables[0].tableNo, amount = independent ? total : amounts[0], memberId = memberId, isTest = TestOrder(s),
                     additionalLines = independent ? new() : tables.Skip(1).Select((table, i) => new RestaurantAppendRequest { requestId = LineId(s.code, i + 1).ToString(), tableNo = table.tableNo, amount = amounts[i + 1] }).ToList() };
-                var order = await new RestaurantOrderService(db).CreateAsync(request, s.staff_id);
+                var order = await new RestaurantOrderService(db).CreateAsync(request, s.staff_id, independent ? TestOrder(s) : null);
                 if (s.order_id != null && s.order_id != order.id) return Ok(Error("订单状态异常，请联系店员"));
                 s.order_id = order.id;
                 if (s.payment_id == null) {
