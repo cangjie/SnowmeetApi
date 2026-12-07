@@ -108,6 +108,8 @@ namespace SnowmeetApi
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Ops.SupplierBalanceDailyReportJob>();
             // 每天 07:00 检查今天在售的雪票明天是否依然可售，有缺失时用企业微信「报表」应用发预警给苍杰、布乖
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Ops.SkipassNextDaySaleAlertJob>();
+            // 养护发板或租赁结算后异步发放多呆餐券；失败保留待处理事件，后续重试。
+            if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.FoodVoucherJob>();
             // 每天北京时间 01:00 汇总所有会员有效储值账户的流水
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Deposit.DepositSummaryDailyJob>();
             services.AddScoped<SnowmeetApi.Services.Tickets.IMiniTicketTokenProvider, SnowmeetApi.Services.Tickets.MiniTicketTokenProvider>();

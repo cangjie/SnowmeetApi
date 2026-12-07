@@ -1,0 +1,314 @@
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using SnowmeetApi.Helpers;
+using SnowmeetApi.Controllers;
+using SnowmeetApi.Models;
+using SnowmeetApi.Services;
+
+namespace SnowmeetApi.Tests;
+
+public class FoodVoucherTests
+{
+    private static FoodVoucherService Service(CoachFixture f) => new(f.NewContext(), f.Config, new HttpContextAccessor());
+    private static async Task Template(CoachFixture f)
+    {
+        f.Db.ticketTemplate.Add(new TicketTemplate { id = 24, name = "多呆一会儿吧餐券", type = "餐券", biz_type = "餐饮",
+            memo = "指定菜品或饮品", miniapp_recept_path = "", valid = 1, expire_date = DateTime.Today.AddDays(90) });
+        await f.Db.SaveChangesAsync();
+    }
+    private static async Task<(int orderId, int eventId)> CareEvent(CoachFixture f, DateTime when, int edge = 1, double repair = 0,
+        string shop = "万龙服务中心", int isTest = 0, bool cancelled = false, int? orderId = null)
+    {
+        await using var db = f.NewContext();
+        int id;
+        if (orderId == null)
+        {
+            var o = new Order { type = "养护", shop = shop, member_id = CoachFixture.StudentA, valid = 1, dealed = 1, is_test = isTest };
+            db.order.Add(o); await db.SaveChangesAsync(); id = o.id;
+        }
+        else id = orderId.Value;
+        var c = new Care { order_id = id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = edge,
+            need_repair = repair > 0 ? 1 : 0, repair_charge = repair, is_cancel = cancelled };
+        db.care.Add(c); await db.SaveChangesAsync();
+        var t = new CareTask { care_id = c.id, task_name = "发板", status = "已完成", end_time = when, valid = 1 };
+        db.careTask.Add(t); await db.SaveChangesAsync();
+        var log = CoreDataModLog.CreateManualLog("care_task", "status", t.id, "发板", null, 9, "未开始", "已完成", null);
+        log.create_date = when; db.coreDataModLog.Add(log); await db.SaveChangesAsync();
+        return (id, log.id);
+    }
+
+    [Fact]
+    public async Task CareEventsGrantOncePerOrderAndDoNotBackfillEarlierEvents()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1);
+        await CareEvent(f, since.AddSeconds(-1));
+        var first = await CareEvent(f, since.AddSeconds(1));
+        await CareEvent(f, since.AddSeconds(2), orderId: first.orderId);
+        await CareEvent(f, since.AddSeconds(3), isTest: 1);
+        await CareEvent(f, since.AddSeconds(4), cancelled: true);
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        var ticket = Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+        Assert.Equal(first.orderId, ticket.order_id); Assert.Equal(CoachFixture.StudentA, ticket.member_id);
+        Assert.Equal("餐饮", ticket.biz_type); Assert.Equal(1, ticket.valid); Assert.Equal(1, ticket.is_active);
+        Assert.Equal(DateTime.Today.AddDays(90), ticket.expire_date!.Value);
+    }
+
+    [Fact]
+    public async Task RealCareFinishProducesAnEventForCouponJob()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int orderId, taskId;
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            var care = new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 };
+            db.care.Add(care); await db.SaveChangesAsync();
+            var task = new CareTask { care_id = care.id, task_name = "发板", status = "未开始", valid = 1 };
+            db.careTask.Add(task); await db.SaveChangesAsync(); taskId = task.id;
+        }
+        var since = DateTime.Now.AddSeconds(-1);
+        await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            .SetTaskStatus(taskId, "已完成", "发板测试", "session-1");
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task CompletedRepairsAcrossSameOrderMustExceed200()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1);
+        var first = await CareEvent(f, since.AddSeconds(1), edge: 0, repair: 100);
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        await CareEvent(f, since.AddSeconds(2), edge: 0, repair: 100, orderId: first.orderId);
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        await CareEvent(f, since.AddSeconds(3), edge: 0, repair: .01, orderId: first.orderId);
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+    }
+
+    [Fact]
+    public async Task SameMemberGetsOneCouponForEachEligibleOrder()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1);
+        var first = await CareEvent(f, DateTime.Now);
+        var second = await CareEvent(f, DateTime.Now);
+        await CareEvent(f, DateTime.Now, shop: "崇礼旗舰店");
+        Assert.Equal(2, await Service(f).SweepAsync(since));
+        var ids = await f.NewContext().ticket.Where(t => t.template_id == 24).Select(t => t.order_id).ToListAsync();
+        Assert.Contains(first.orderId, ids); Assert.Contains(second.orderId, ids); Assert.Equal(2, ids.Count);
+    }
+
+    private static Order Rental(string shop, double rent, double discount, double deposit = 500, double confirmedRefund = 0)
+    {
+        var payment = new OrderPayment { id = 10, status = "支付成功", pay_method = "微信支付", amount = deposit, valid = 1 };
+        var rental = new Rental { id = 20, valid = 1, settled = 1,
+            details = new() { new RentalDetail { id = 30, rental_id = 20, valid = 1, charge_type = "租金", amount = rent },
+                new RentalDetail { id = 31, rental_id = 20, valid = 1, charge_type = "赔偿金", amount = 20 } },
+            discounts = new() { new Discount { id = 40, biz_id = 20, sub_biz_id = 30, amount = discount, valid = 1 },
+                new Discount { id = 41, biz_id = 20, sub_biz_id = 31, amount = 20, valid = 1 } } };
+        return new Order { type = "租赁", shop = shop, valid = 1, member_id = CoachFixture.StudentA,
+            rentals = new() { rental }, payments = new() { payment },
+            guarantys = new() { new Guaranty { valid = 1, amount = deposit, biz_type = "租赁", guarantyPayments = new() { new GuarantyPayment { payment = payment } } } } };
+    }
+
+    [Theory]
+    [InlineData("万龙服务中心", 200, false)]
+    [InlineData("万龙服务中心", 200.01, true)]
+    [InlineData("万龙体验中心", 200.01, true)]
+    [InlineData("崇礼旗舰店", 150, false)]
+    [InlineData("崇礼旗舰店", 150.01, true)]
+    [InlineData("其他门店", 500, false)]
+    public void RentalThresholdUsesNetRentAndAllRefunds(string shop, double netRent, bool expected)
+    {
+        var order = Rental(shop, netRent + 20, 20, deposit: 1000);
+        var refund = (decimal)(1000 - netRent);
+        Assert.Equal((decimal)netRent, FoodVoucherRules.NetRent(order));
+        Assert.Equal(expected, FoodVoucherRules.IsEligibleRent(order, refund));
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, refund - .01m));
+    }
+
+    [Fact]
+    public void RentalCanQualifyWithNoRefundWhenFullySettledAndPaid()
+    {
+        var order = Rental("万龙服务中心", 250, 0, deposit: 250);
+        Assert.True(FoodVoucherRules.IsEligibleRent(order, 0));
+        order.paying_amount = 1;
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, 0));
+    }
+
+    [Fact]
+    public void DebtPaymentDoesNotCountAsPaidRent()
+    {
+        var order = Rental("万龙服务中心", 250, 0, deposit: 250);
+        order.payments[0].is_debt = 1;
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, 0));
+    }
+
+    [Fact]
+    public void PartiallyReturnedRentalOrderDoesNotQualify()
+    {
+        var order = Rental("万龙服务中心", 250, 0, deposit: 500);
+        order.rentals.Add(new Rental { valid = 1, settled = 0 });
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, 250));
+    }
+
+    [Fact]
+    public void CompletedComplimentaryCareStillQualifies()
+    {
+        var order = new Order { type = "养护", shop = "万龙服务中心", valid = 1, member_id = CoachFixture.StudentA };
+        var care = new Care { equipment = "单板", valid = 1, need_edge = 1, entertain = true };
+        Assert.True(FoodVoucherRules.IsEligibleCare(order, care, new[] { care }));
+    }
+
+    [Fact]
+    public async Task InvalidTemplateDoesNotMarkEventAndCanBeRetried()
+    {
+        await using var f = await CoachFixture.Create();
+        var since = DateTime.Now.AddMinutes(-1); var e = await CareEvent(f, since.AddSeconds(1));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Service(f).ProcessAsync("care", e.eventId, since));
+        Assert.Empty(await f.NewContext().coreDataModLog.Where(l => l.table_name == "food_voucher_event").ToListAsync());
+        await Template(f);
+        Assert.True(await Service(f).ProcessAsync("care", e.eventId, since));
+    }
+
+    private static async Task<(int orderId, int paymentId, int rentalId)> SeedRental(CoachFixture f, double deposit, double rent)
+    {
+        await using var db = f.NewContext();
+        var order = new Order { type = "租赁", shop = "万龙服务中心", valid = 1, member_id = CoachFixture.StudentA, dealed = 1 };
+        db.order.Add(order); await db.SaveChangesAsync();
+        var payment = new OrderPayment { order_id = order.id, status = "支付成功", pay_method = "微信支付", amount = deposit, valid = 1, paid_date = DateTime.Now.AddHours(-1) };
+        db.orderPayment.Add(payment); await db.SaveChangesAsync();
+        var guaranty = new Guaranty { order_id = order.id, valid = 1, amount = deposit, biz_type = "租赁" };
+        db.guaranty.Add(guaranty); await db.SaveChangesAsync();
+        db.guarantyPayment.Add(new GuarantyPayment { guaranty_id = guaranty.id, payment_id = payment.id });
+        var rental = new Rental { order_id = order.id, valid = 1, settled = 1, start_date = DateTime.Now.AddDays(-1) };
+        db.rental.Add(rental); await db.SaveChangesAsync();
+        db.rentalDetail.Add(new RentalDetail { rental_id = rental.id, charge_type = "租金", amount = rent, valid = 1, rental_date = DateTime.Today });
+        await db.SaveChangesAsync();
+        return (order.id, payment.id, rental.id);
+    }
+
+    [Fact]
+    public async Task SplitRefundGrantsOnlyAfterLastConfirmedRefundAndNeverTwice()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var now = DateTime.Now; var since = now.AddMinutes(-1);
+        var ids = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 100, state = 1, create_date = now });
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 150, state = 0, refund_id = "processing-id", create_date = now });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        await using (var db = f.NewContext())
+        {
+            var pending = await db.orderPaymentRefund.AsTracking().SingleAsync(r => r.order_id == ids.orderId && r.state == 0);
+            pending.state = 1; pending.update_date = DateTime.Now; await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        var ticket = Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+        Assert.Equal(ids.orderId, ticket.order_id);
+    }
+
+    [Fact]
+    public async Task NoRefundSettlementEventGrantsCoupon()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 250, 250);
+        await using (var db = f.NewContext())
+        {
+            var log = CoreDataModLog.CreateManualLog("Rental", "settled", ids.rentalId, "归还租赁物", null, 9, "0", "1", null);
+            db.coreDataModLog.Add(log); await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == ids.orderId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task RefundCompletedBeforeActivationIsNotBackfilled()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 250, state = 1, create_date = since.AddMinutes(-1) });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task RentalCouponsAreGrantedSeparatelyForTwoOrdersOfSameMember()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var a = await SeedRental(f, 500, 250); var b = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = a.orderId, payment_id = a.paymentId, reason = "租赁退押金", amount = 250, state = 1 });
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = b.orderId, payment_id = b.paymentId, reason = "租赁退押金", amount = 250, state = 1 });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(2, await Service(f).SweepAsync(since));
+        Assert.Equal(2, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+    }
+
+    [Fact]
+    public async Task ActivationTimePersistsAcrossRestart()
+    {
+        await using var f = await CoachFixture.Create();
+        var first = DateTime.Now.AddMinutes(-5);
+        Assert.Equal(first, await Service(f).ActivateAsync(first));
+        Assert.Equal(first, await Service(f).ActivateAsync(DateTime.Now));
+    }
+
+    [Fact]
+    public async Task ConcurrentFinishesOnSameOrderCreateOnlyOneTicket()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var first = await CareEvent(f, DateTime.Now);
+        var second = await CareEvent(f, DateTime.Now, orderId: first.orderId);
+        var results = await Task.WhenAll(Service(f).ProcessAsync("care", first.eventId, since),
+            Service(f).ProcessAsync("care", second.eventId, since));
+        Assert.Single(results.Where(x => x));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == first.orderId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task BenefitSettlementCanCompleteAZeroRefundOrderAfterReturn()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 250, 250);
+        await using (var db = f.NewContext())
+        {
+            db.rentalBenefitSettlement.Add(new RentalBenefitSettlement { order_id = ids.orderId, staff_id = 9, rent_payable = 250, create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == ids.orderId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task FinalizedCardSaleCanCompleteAZeroRefundOrder()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 350, 250);
+        await using (var db = f.NewContext())
+        {
+            db.retail.Add(new Retail { order_id = ids.orderId, order_type = "租赁附加", product_id = 200,
+                punch_card_id = 999, deal_price = 100, valid = 1, create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == ids.orderId).ToListAsync());
+    }
+}
