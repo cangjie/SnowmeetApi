@@ -1251,6 +1251,7 @@ namespace SnowmeetApi.Controllers
             public decimal? restaurantPaidAmount { get; set; }
             public decimal? restaurantRefundAmount { get; set; }
             public decimal? restaurantBalanceAmount { get; set; }
+            public bool? depositFilterApplied { get; set; }
 
             public static PagedOrderResult Create(List<SnowmeetApi.Models.Order> filtered, int pageIndex, int pageSize, bool includeEarnTotal)
             {
@@ -1273,7 +1274,8 @@ namespace SnowmeetApi.Controllers
             bool? isPackage = null, bool? isOnCredit = null, bool? haveDiscount = null, string? status = null, string? cell = null,
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? rentStatus = null,
-            string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null)
+            string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null,
+            bool? hasDeposit = null)
         {
             shop = shop == null ? null : Util.UrlDecode(shop);
             if (crossShopOnly && string.IsNullOrWhiteSpace(shop)) shop = null;
@@ -1348,12 +1350,17 @@ namespace SnowmeetApi.Controllers
                 isTest, isEntertain, isPackage, isOnCredit, haveDiscount, status, null, null, haveWarranty, retailType, keyword, isSummerCare,
                 rentCategoryId, rentItemName, useCard, cell, rentStatus, hasRetailFilter, crossShopOnly, brandId: brandId);
             List<SnowmeetApi.Models.Order> filtered = OrderQueryRules.FilterByCustomerCellSuffix(orders, cell);
+            // 与订单列表的「储值」标签保持同一口径，并在分页及全结果汇总之前筛选。
+            if (hasDeposit != null)
+                filtered = filtered.Where(o => (o.payments ?? new List<OrderPayment>()).Any(p => p.valid == 1
+                    && p.status == "支付成功" && p.pay_method == "储值支付") == hasDeposit.Value).ToList();
             // 同 GetOrdersByStaff：零售列表不显示「顾客自助买卡、还没付款」的单
             if (type == "零售")
             {
                 filtered = OrderQueryRules.ExcludeUnpaidSelfServiceCardOrders(filtered);
             }
             PagedOrderResult result = PagedOrderResult.Create(filtered, pageIndex, pageSize, type == "养护");
+            result.depositFilterApplied = hasDeposit != null ? true : null;
             if (type == "餐饮")
             {
                 static decimal Money(double value) => Math.Round((decimal)value, 2, MidpointRounding.AwayFromZero);
