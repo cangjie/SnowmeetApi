@@ -37,7 +37,8 @@ public static class FoodVoucherRules
         return decimal.Round(total, 2, MidpointRounding.AwayFromZero);
     }
 
-    public static bool IsEligibleRent(Order order, decimal confirmedRefunds)
+    public static bool IsEligibleRent(Order order, decimal confirmedRefunds, decimal? refundsBeforeActivation = null,
+        decimal? paidBeforeActivation = null, bool returnedBeforeActivation = false)
     {
         if (order.valid != 1 || order.is_test != 0 || order.type != "租赁" || order.member_id == null
             || order.rentals == null || order.rentals.Count == 0 || order.rentals.Any(r => r.valid == 1 && r.settled != 1)
@@ -55,7 +56,15 @@ public static class FoodVoucherRules
         var beforeCard = paidGuaranty - charge + (decimal)order.depositPaidAmount;
         var needed = Math.Max(0m, (decimal)order.RefundableAfterCardSale((double)beforeCard));
         var paidAfterRefund = order.availablePayments.Where(p => p.is_debt == 0).Sum(p => (decimal)p.amount) - confirmedRefunds;
+        if (needed > 0m && refundsBeforeActivation.HasValue && refundsBeforeActivation.Value + 0.001m >= needed) return false;
+        if (refundsBeforeActivation > 0m && paidBeforeActivation.HasValue
+            && decimal.Round(paidBeforeActivation.Value - refundsBeforeActivation.Value - charge - (decimal)order.rentCardSaleAmount,
+                2, MidpointRounding.AwayFromZero) == 0m) return false;
+        if (returnedBeforeActivation && paidBeforeActivation.HasValue && refundsBeforeActivation.HasValue
+            && refundsBeforeActivation.Value + 0.001m >= needed
+            && decimal.Round(paidBeforeActivation.Value - refundsBeforeActivation.Value - charge - (decimal)order.rentCardSaleAmount,
+                2, MidpointRounding.AwayFromZero) == 0m) return false;
         return rent > threshold && confirmedRefunds + 0.001m >= needed
-            && paidAfterRefund + 0.001m >= charge + (decimal)order.rentCardSaleAmount;
+            && decimal.Round(paidAfterRefund - charge - (decimal)order.rentCardSaleAmount, 2, MidpointRounding.AwayFromZero) == 0m;
     }
 }

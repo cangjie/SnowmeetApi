@@ -149,11 +149,28 @@ public class FoodVoucherTests
     }
 
     [Fact]
+    public void MissingGuarantyRecordCannotMakeUnreturnedDepositLookSettled()
+    {
+        var order = Rental("万龙服务中心", 250, 0, deposit: 500);
+        order.guarantys.Clear();
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, 0));
+        Assert.True(FoodVoucherRules.IsEligibleRent(order, 250));
+    }
+
+    [Fact]
     public void PartiallyReturnedRentalOrderDoesNotQualify()
     {
         var order = Rental("万龙服务中心", 250, 0, deposit: 500);
         order.rentals.Add(new Rental { valid = 1, settled = 0 });
         Assert.False(FoodVoucherRules.IsEligibleRent(order, 250));
+    }
+
+    [Fact]
+    public void RentalTestOrderDoesNotIssueARealCoupon()
+    {
+        var order = Rental("万龙服务中心", 250, 0, deposit: 250);
+        order.is_test = 1;
+        Assert.False(FoodVoucherRules.IsEligibleRent(order, 0));
     }
 
     [Fact]
@@ -241,6 +258,84 @@ public class FoodVoucherTests
         {
             db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
                 reason = "租赁退押金", amount = 250, state = 1, create_date = since.AddMinutes(-1) });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task HistoricalFullyRefundedOrderIsNotGrantedWhenClosedLater()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            var order = await db.order.AsTracking().SingleAsync(o => o.id == ids.orderId);
+            order.closed = 1; order.close_date = DateTime.Now;
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 250, state = 1, create_date = since.AddMinutes(-1) });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task RepeatedReturnDoesNotBackfillAnAlreadySettledZeroRefundOrder()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 250, 250);
+        await using (var db = f.NewContext())
+        {
+            var oldReturn = CoreDataModLog.CreateManualLog("Rental", "settled", ids.rentalId, "归还租赁物", null, 9, "0", "1", null);
+            oldReturn.create_date = since.AddMinutes(-1);
+            var repeat = CoreDataModLog.CreateManualLog("Rental", "settled", ids.rentalId, "归还租赁物", null, 9, "0", "1", null);
+            repeat.create_date = DateTime.Now;
+            db.coreDataModLog.AddRange(oldReturn, repeat); await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task OldReturnWithNewPaymentCanCompleteSettlementAfterActivation()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 250, 250);
+        await using (var db = f.NewContext())
+        {
+            var oldReturn = CoreDataModLog.CreateManualLog("Rental", "settled", ids.rentalId, "归还租赁物", null, 9, "0", "1", null);
+            oldReturn.create_date = since.AddMinutes(-1); db.coreDataModLog.Add(oldReturn);
+            var payment = await db.orderPayment.AsTracking().SingleAsync(p => p.id == ids.paymentId);
+            payment.paid_date = DateTime.Now;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == ids.orderId).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LaterRefundDoesNotBackfillAnOrderAlreadyRefundedBeforeActivation(bool missingGuaranty)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            if (missingGuaranty)
+            {
+                var guaranty = await db.guaranty.AsTracking().SingleAsync(g => g.order_id == ids.orderId);
+                guaranty.valid = 0;
+            }
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 250, state = 1, create_date = since.AddMinutes(-1) });
+            var laterPayment = new OrderPayment { order_id = ids.orderId, status = "支付成功", pay_method = "微信支付",
+                amount = 250, valid = 1, paid_date = DateTime.Now };
+            db.orderPayment.Add(laterPayment); await db.SaveChangesAsync();
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = laterPayment.id,
+                reason = "租赁退押金", amount = 250, state = 1, create_date = DateTime.Now });
             await db.SaveChangesAsync();
         }
         Assert.Equal(0, await Service(f).SweepAsync(since));

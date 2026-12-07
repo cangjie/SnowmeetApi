@@ -68,10 +68,6 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "return" && m.key_value == log.id)
             orderby log.id select log.id).Take(100).ToListAsync();
-        var closed = await db.order.AsNoTracking().Where(o => o.type == "租赁" && o.closed == 1 && o.valid == 1 && o.is_test == 0
-                && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店") && o.close_date >= since
-                && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "close" && m.key_value == o.id))
-            .OrderBy(o => o.id).Select(o => o.id).Take(100).ToListAsync();
         var payments = await (from p in db.orderPayment.AsNoTracking() join o in db.order.AsNoTracking() on p.order_id equals o.id
             where o.type == "租赁" && o.valid == 1 && o.is_test == 0
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店") && p.status == "支付成功" && p.paid_date >= since
@@ -101,7 +97,7 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             orderby r.id select r.id).Take(100).ToListAsync();
         int granted = 0;
         foreach (var (kind, id) in care.Select(id => ("care", id)).Concat(refunds.Select(id => ("refund", id)))
-            .Concat(returns.Select(id => ("return", id))).Concat(closed.Select(id => ("close", id)))
+            .Concat(returns.Select(id => ("return", id)))
             .Concat(payments.Select(id => ("payment", id))).Concat(benefits.Select(id => ("benefit", id)))
             .Concat(punches.Select(id => ("punch", id))).Concat(seasons.Select(id => ("season", id))).Concat(cardSales.Select(id => ("card_sale", id))))
         {
@@ -131,8 +127,6 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             "return" => await (from log in db.coreDataModLog.AsNoTracking() join r in db.rental.AsNoTracking() on log.key_value equals r.id
                 where log.id == eventId && log.table_name == "Rental" && log.field_name == "settled" && log.current_value == "1"
                     && log.prev_value != "1" && log.create_date >= since select r.order_id).FirstOrDefaultAsync(),
-            "close" => await db.order.AsNoTracking().Where(o => o.id == eventId && o.closed == 1 && o.close_date >= since)
-                .Select(o => (int?)o.id).FirstOrDefaultAsync(),
             "benefit" => await db.rentalBenefitSettlement.AsNoTracking().Where(b => b.order_id == eventId && b.create_date >= since)
                 .Select(b => (int?)b.order_id).FirstOrDefaultAsync(),
             _ => null
@@ -167,8 +161,18 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                 var loaded = await new OrderController(db, config, http).GetOrder(orderId.Value);
                 var paidIds = loaded.availablePayments.Select(p => p.id).ToArray();
                 var confirmed = await db.orderPaymentRefund.AsNoTracking().Where(r => paidIds.Contains(r.payment_id) && r.state == 1)
-                    .Select(r => r.amount).ToListAsync();
-                eligible = FoodVoucherRules.IsEligibleRent(loaded, confirmed.Sum(x => (decimal)x));
+                    .Select(r => new { r.amount, r.create_date, r.update_date }).ToListAsync();
+                var prior = confirmed.Where(r => (r.update_date ?? r.create_date) < since).Sum(r => (decimal)r.amount);
+                var priorPaid = loaded.availablePayments.Where(p => p.is_debt == 0 && (p.paid_date ?? p.create_date) < since)
+                    .Sum(p => (decimal)p.amount);
+                var rentals = loaded.rentals.Where(r => r.valid == 1).ToArray();
+                var rentalIds = rentals.Select(r => r.id).ToArray();
+                var returnedBefore = await db.coreDataModLog.AsNoTracking().Where(l => l.table_name == "Rental" && l.field_name == "settled"
+                    && l.current_value == "1" && l.create_date < since && rentalIds.Contains(l.key_value))
+                    .Select(l => l.key_value).Distinct().ToListAsync();
+                bool allReturnedBefore = rentals.Length > 0 && rentals.All(r => r.settled == 1
+                    && (returnedBefore.Contains(r.id) || (r.update_date ?? r.create_date) < since));
+                eligible = FoodVoucherRules.IsEligibleRent(loaded, confirmed.Sum(x => (decimal)x.amount), prior, priorPaid, allReturnedBefore);
             }
             bool granted = false;
             if (eligible && order?.member_id != null && await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)
