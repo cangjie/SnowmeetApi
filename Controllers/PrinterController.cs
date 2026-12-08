@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Data;
+using SnowmeetApi.Helpers;
 using SnowmeetApi.Models;
 using SnowmeetApi.Models.Users;
 namespace SnowmeetApi.Controllers
@@ -30,7 +31,8 @@ namespace SnowmeetApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Printer>>>> GetPrinterByScene(string shop)
         {
-            shop = Util.UrlDecode(shop);
+            // 万龙体验中心开的养护单共用万龙服务中心的打印机（与价目/券/教练卡的 ResolveCareShop 口径一致）
+            shop = CarePricingRules.ResolveCareShop(Util.UrlDecode(shop ?? ""));
             List<Printer> l = await _db.printer.Where(p => p.shop == shop && p.valid && p.region != null)
                 .OrderBy(p => p.region).ThenBy(p => p.sort).AsNoTracking().ToListAsync();
             return Ok(new ApiResult<List<Printer>>()
