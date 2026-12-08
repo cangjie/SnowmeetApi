@@ -1512,14 +1512,19 @@ namespace SnowmeetApi.Tests
         [InlineData("https://dimg04.c-ctrip.com/images/0450l12000ub6ustm1A2C.png", true)]
         [InlineData("https://www.zowoyoo.com/qr/abc.png", true)]
         [InlineData("https://zowoyoo.com/a.png", true)]
-        [InlineData("http://www.zowoyoo.com/qr/abc.png", false)]          // 只取 https
+        [InlineData("http://www.zowoyoo.com/qr/abc.png", true)]
+        [InlineData("http://img01.taobaocdn.com/bao/uploaded/i3/O1CN01kFI9QkstBLB0PAye_!!6000000004382-2-eticket.png", true)]
+        [InlineData("https://img.alicdn.com/tfs/abc.png", true)]
         [InlineData("https://evil.com/zowoyoo.com/a.png", false)]
         [InlineData("https://zowoyoo.com.evil.com/a.png", false)]          // 后缀骗不了
         [InlineData("https://evilzowoyoo.com/a.png", false)]
+        [InlineData("https://eviltaobaocdn.com/a.png", false)]
+        [InlineData("http://127.0.0.1/a.png", false)]
+        [InlineData("ftp://img01.taobaocdn.com/a.png", false)]
         [InlineData("file:///etc/passwd", false)]
         [InlineData("", false)]
         [InlineData(null, false)]
-        public void 二维码图片只取供应商域名下的https图片(string? url, bool expect)
+        public void 二维码图片只取供应商域名下的图片(string? url, bool expect)
         {
             Assert.Equal(expect, SkipassSaleRules.IsAllowedQrImageUrl(url));
         }
