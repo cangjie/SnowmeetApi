@@ -173,6 +173,8 @@ public sealed class RestaurantOrderAppendService(ApplicationDBContext db)
                 throw new InvalidOperationException("餐饮明细已修改，请刷新后重试");
             await ApplyPaymentHistoryWithEditProtectionAsync(lines, eligiblePayments, refunds);
             if (remove && !line.can_delete) throw new InvalidOperationException("该明细已有付款或退款记录，无法删除");
+            if (remove && await RestaurantVoucherService.HasRedemptionAsync(db, orderId, lineId))
+                throw new InvalidOperationException("这条明细核销过餐券，请先撤销核销再删除");
             var paid = decimal.Round((decimal)eligiblePayments.Sum(p => p.amount), 2);
             var netPaid = Math.Max(0m, paid - decimal.Round((decimal)refunds.Where(r => r.state == 1).Sum(r => r.amount), 2));
             var before = System.Text.Json.JsonSerializer.Serialize(new { line.table_no, line.amount, line.discount_amount, line.entertain, line.checkout_time, line.memo });

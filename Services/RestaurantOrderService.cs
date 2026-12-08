@@ -127,7 +127,8 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
             member_id = request.memberId, staff_id = staffId, contact_name = name, contact_num = cell,
             memo = memo,
             contact_gender = gender, total_amount = (double)gross, paying_amount = (double)due,
-            entertain = hasEntertain ? 1 : 0, dealed = additional.Count > 0 ? (due == 0 ? 1 : 0) : (request.entertain ? 1 : 0),
+            // 应收为 0（招待，或减免到 0、金额本身为 0）没有钱要收，开单即生效。
+            entertain = hasEntertain ? 1 : 0, dealed = due == 0 ? 1 : 0,
             create_date = now, biz_date = now, valid = 1, recepting = 0,
             is_test = isTest ? 1 : 0
         };
@@ -165,7 +166,7 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
         }
         if (additional.Count > 0)
             db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "restaurant_create_batch", order.id, "餐饮多桌开单", null, staffId, null, batchHash, null));
-        db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "OrderState", order.id, "餐饮开单", null, staffId, null, (additional.Count > 0 ? due == 0 : request.entertain) ? "已下单" : "待支付", "桌号 " + table));
+        db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "OrderState", order.id, "餐饮开单", null, staffId, null, due == 0 ? "已下单" : "待支付", "桌号 " + table));
         if (linked) db.coreDataModLog.Add(ReceptOrderMemberService.ChangeLog(order.id, order.member_id!.Value, staffId, request.receptCheckinId!.Value));
         await db.SaveChangesAsync();
         await tx.CommitAsync();

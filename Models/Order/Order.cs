@@ -851,7 +851,9 @@ namespace SnowmeetApi.Models
                     return Order.PayType.无需支付.ToString();
                 }
                 string type = Order.PayType.未支付.ToString();
-                if (paying_amount != null && paidAmount == 0)
+                // 0 元餐饮单开单即生效，paying_amount 记的是 0，不能当成「还没付」。
+                if (paying_amount != null && paidAmount == 0
+                    && !(this.type == "餐饮" && order_source == RestaurantOrder.OrderSource && dealed == 1 && totalCharge == 0))
                 {
                     return type;
                 }

@@ -29,6 +29,31 @@ public class RestaurantOrderTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.AppendAsync(order.id, new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = "厅4" }, 9));
     }
 
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(88, 88)]
+    public async Task SingleTableWithNothingToCollectTakesEffectAtCreationAndIsNotEntertainment(double amount, double discount)
+    {
+        await using var fixture = await CoachFixture.Create();
+        var request = Request(Guid.NewGuid().ToString());
+        request.amount = (decimal)amount; request.discount = (decimal)discount; request.memberId = CoachFixture.StudentA;
+        var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
+        Assert.Equal(1, order.dealed);
+        Assert.Equal(0, order.paying_amount);
+        Assert.Equal(0, order.entertain);
+        var db = fixture.NewContext();
+        var loaded = await db.order.Include(o => o.discounts).Include(o => o.payments).SingleAsync(o => o.id == order.id);
+        Assert.Equal(0, loaded.totalCharge);
+        Assert.Equal("已下单", loaded.orderStatus);
+        Assert.Equal("无需支付", loaded.payType);
+        Assert.Empty(loaded.payments);
+        var log = await db.coreDataModLog.SingleAsync(x => x.key_value == order.id && x.table_name == "Order" && x.field_name == "OrderState");
+        Assert.Equal("已下单", log.current_value);
+        // 重复提交返回同一张单
+        var again = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(request, 9);
+        Assert.Equal(order.id, again.id);
+    }
+
     [Fact]
     public async Task FirstTableEntertainedOtherTableStillRequiresPayment()
     {
@@ -818,7 +843,7 @@ public class RestaurantOrderTests
     }
 
     [Fact]
-    public async Task FullyDiscountedOrderUsesFreeConfirmation()
+    public async Task FullyDiscountedOrderNeedsNoPaymentAndOlderPendingOnesCanStillBeConfirmed()
     {
         await using var fixture = await CoachFixture.Create();
         var request = Request(Guid.NewGuid().ToString()); request.discount = request.amount!.Value;
@@ -827,6 +852,8 @@ public class RestaurantOrderTests
         var payment = await controller.GetWepayPayment(order.id, null, "session-1");
         var rejected = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>(payment.Result).Value);
         Assert.Equal("本单无需在线支付", rejected.message);
+        // 部署前开的 0 元单还停在 dealed=0，仍走原来的「确认生效」
+        await fixture.NewContext().order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s.SetProperty(o => o.dealed, 0));
         var response = await controller.EffectUnpaidOrder(order.id, "免费", false, "session-1");
         var result = Assert.IsType<ApiResult<Order>>(Assert.IsType<OkObjectResult>(response.Result).Value);
         Assert.Equal(0, result.code);

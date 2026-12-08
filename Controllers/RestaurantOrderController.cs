@@ -18,6 +18,43 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
         public string? expectedMemo { get; set; }
     }
 
+    public sealed class RedeemVoucherRequest
+    {
+        public int lineId { get; set; }
+        public string? code { get; set; }
+        public string? memo { get; set; }
+    }
+
+    public sealed class RevokeVoucherRequest
+    {
+        public int redemptionId { get; set; }
+    }
+
+    [HttpGet("{orderId}")]
+    public Task<ActionResult<ApiResult<object?>>> GetVouchers(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+        => Voucher(sessionKey, sessionType, async (service, _) => await service.GetStateAsync(orderId));
+
+    [HttpGet("{orderId}")]
+    public Task<ActionResult<ApiResult<object?>>> CheckVoucher(int orderId, int lineId, string code, string sessionKey, string sessionType = "wechat_mini_openid")
+        => Voucher(sessionKey, sessionType, async (service, _) => await service.CheckAsync(orderId, lineId, code));
+
+    [HttpPost("{orderId}")]
+    public Task<ActionResult<ApiResult<object?>>> RedeemVoucher(int orderId, [FromBody] RedeemVoucherRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+        => Voucher(sessionKey, sessionType, async (service, staffId) => await service.RedeemAsync(orderId, request?.lineId ?? 0, request?.code, request?.memo, staffId));
+
+    [HttpPost("{orderId}")]
+    public Task<ActionResult<ApiResult<object?>>> RevokeVoucher(int orderId, [FromBody] RevokeVoucherRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+        => Voucher(sessionKey, sessionType, async (service, staffId) => await service.RevokeAsync(orderId, request?.redemptionId ?? 0, staffId));
+
+    private async Task<ActionResult<ApiResult<object?>>> Voucher(string sessionKey, string sessionType,
+        Func<RestaurantVoucherService, int, Task<object>> action)
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<object?> { code = 1, message = "没有权限" });
+        try { return Ok(new ApiResult<object?> { code = 0, message = "", data = await action(new RestaurantVoucherService(db), staff.id) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<object?> { code = 1, message = ex.Message }); }
+    }
+
     [HttpPost]
     public async Task<ActionResult<ApiResult<Models.Order?>>> Create([FromBody] RestaurantOrderRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
     {

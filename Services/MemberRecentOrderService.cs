@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Data;
+using SnowmeetApi.Helpers;
 
 namespace SnowmeetApi.Services
 {
@@ -14,7 +15,8 @@ namespace SnowmeetApi.Services
     ///   支付 = Order.availablePayments 里支付成功的合计（Order.paidAmount）：微信 / 支付宝成功就算，其它方式要 valid = 1；
     ///        租赁单的支付里含押金，所以单独给退款：页面上的「实付」= 支付 − 退款（2026-11-14 用户：押金不能算实付）；
     ///   退款 = 这些可用支付上已受理的退款合计（Order.refundAmount）：state = 1 或有退款单号；
-    ///   券 = 订单上已使用的券：ticket.order_id，或这单养护装备的 ticket_code（同名券合并，带数量）；
+    ///   券 = 订单上已使用的券：ticket.order_id，或这单养护装备的 ticket_code，或餐饮订单上核销的餐券（同名券合并，带数量）；
+    ///        多呆餐券的 ticket.order_id 是赠券的来源订单，不算这张单「用了」它；
     ///   卡 = 次卡 / 季卡核销（punch_card_used，valid）和学员卡使用（coach_card_use）。
     ///   次卡「余几次」= 这一单用完之后还剩几次（按核销时间先后累计），不是卡现在的余额；季卡不限次数没有余次。
     /// </summary>
@@ -81,17 +83,26 @@ namespace SnowmeetApi.Services
                 .Select(c => new { orderId = c.order_id!.Value, code = c.ticket_code! })
                 .AsNoTracking().ToListAsync();
             List<string> careCodes = cares.Select(c => c.code).Distinct().ToList();
-            var tickets = await _db.ticket
-                .Where(t => t.used == 1 && ((t.order_id != null && ids.Contains(t.order_id.Value)) || careCodes.Contains(t.code)))
-                .Select(t => new { t.code, t.name, t.order_id })
+            // 多呆餐券的 ticket.order_id 记的是「哪张订单赠的」，用在哪张餐饮订单上记在 discount 行里。
+            var meals = await _db.discount
+                .Where(d => d.valid == 1 && d.biz_type == RestaurantVoucherService.DiscountType
+                    && d.order_id != null && ids.Contains(d.order_id.Value) && d.ticket_code != null)
+                .Select(d => new { orderId = d.order_id!.Value, code = d.ticket_code! })
                 .AsNoTracking().ToListAsync();
-            // 每张已使用的券挂到订单上：ticket.order_id 优先，没有就按养护装备上的券号；同一张券只算一次
+            List<string> mealCodes = meals.Select(d => d.code).Distinct().ToList();
+            var tickets = await _db.ticket
+                .Where(t => t.used == 1 && ((t.order_id != null && ids.Contains(t.order_id.Value) && t.template_id != FoodVoucherRules.TemplateId)
+                    || careCodes.Contains(t.code) || mealCodes.Contains(t.code)))
+                .Select(t => new { t.code, t.name, t.order_id, t.template_id })
+                .AsNoTracking().ToListAsync();
+            // 每张已使用的券挂到订单上：ticket.order_id 优先，没有就按养护装备上的券号 / 餐饮核销记录；同一张券只算一次
             var seen = new HashSet<(int, string)>();
             foreach (var t in tickets)
             {
                 var orderIds = new List<int>();
-                if (t.order_id != null && byId.ContainsKey(t.order_id.Value)) orderIds.Add(t.order_id.Value);
+                if (t.order_id != null && t.template_id != FoodVoucherRules.TemplateId && byId.ContainsKey(t.order_id.Value)) orderIds.Add(t.order_id.Value);
                 orderIds.AddRange(cares.Where(c => c.code == t.code).Select(c => c.orderId));
+                orderIds.AddRange(meals.Where(d => d.code == t.code).Select(d => d.orderId));
                 foreach (int orderId in orderIds.Distinct())
                 {
                     if (!byId.TryGetValue(orderId, out var order) || !seen.Add((orderId, t.code))) continue;

@@ -358,4 +358,119 @@ public class RestaurantSelfPayTests
             .GetOrderFromPaymentByCustomer(paymentId, "session-3");
         Assert.Equal(0, ((ApiResult<SnowmeetApi.Models.Order?>)((OkObjectResult)orderResult.Result!).Value!).code);
     }
+
+    private static async Task<RestaurantSelfPaySession> Scanned(CoachFixture f, string customer = "session-3")
+    {
+        await C(f).Create(new() { flowVersion = 2 }, "session-1");
+        var s = await f.NewContext().restaurantSelfPaySession.OrderByDescending(x => x.id).FirstAsync();
+        Assert.Equal(0, R(await C(f).Scan(new() { code = s.code, flowVersion = 2 }, customer)).code);
+        return s;
+    }
+    private static RestaurantSelfPayController.TablesBody Pick(int id, params string[] tables) => new() {
+        id = id, independent = true, allocationMode = "first", tables = tables.Select(t => new RestaurantSelfPayController.TableInput { tableNo = t, amount = 0m }).ToList() };
+
+    [Fact]
+    public async Task StaffCanCloseAScannedBillAtZeroWithoutAPayment()
+    {
+        await using var f = await CoachFixture.Create();
+        var s = await Scanned(f, "session-new");
+        Assert.Equal("请先确认桌号", R(await C(f).Free(new() { id = s.id }, "session-1")).message);
+        Assert.Equal(0, R(await C(f).SelectTables(Pick(s.id, "厅1", "卡2"), "session-1")).code);
+
+        var result = R(await C(f).Free(new() { id = s.id }, "session-1"));
+        Assert.Equal(0, result.code);
+        var view = View(result);
+        Assert.True(view.GetProperty("free").GetBoolean());
+        Assert.True(view.GetProperty("orderReady").GetBoolean());
+        Assert.True(view.GetProperty("tablesApplied").GetBoolean());
+        Assert.False(view.GetProperty("paymentSucceeded").GetBoolean());
+        Assert.Equal("free", view.GetProperty("stage").GetString());
+        Assert.Equal(0, R(await C(f).Free(new() { id = s.id }, "session-1")).code); // 重复点不会多开单
+
+        var db = f.NewContext();
+        s = await db.restaurantSelfPaySession.SingleAsync();
+        var order = await db.order.Include(o => o.discounts).Include(o => o.payments).SingleAsync();
+        Assert.Equal(s.order_id, order.id);
+        Assert.Null(s.payment_id);
+        Assert.Empty(order.payments);
+        Assert.Equal(0, order.total_amount);
+        Assert.Equal(1, order.dealed);
+        Assert.Equal(0, order.entertain);
+        Assert.Equal("已下单", order.orderStatus);
+        Assert.Equal("无需支付", order.payType);
+        Assert.Equal(s.code, order.source_order_no);
+        // 扫码顾客记到订单上，他名下的券才能核销
+        Assert.NotNull(order.member_id);
+        Assert.Contains(await db.memberSocialAccount.Where(x => x.member_id == order.member_id).ToListAsync(),
+            x => x.type == "wechat_mini_openid" && x.num == "mini-new");
+        var lines = await db.restaurantOrder.OrderBy(x => x.id).ToListAsync();
+        Assert.Equal(new[] { "厅1", "卡2" }, lines.Select(x => x.table_no).ToArray());
+        Assert.All(lines, x => Assert.Equal(0m, x.amount));
+
+        var customer = View(R(await C(f).CustomerStatus(s.code, "session-new")));
+        Assert.True(customer.GetProperty("free").GetBoolean());
+        var pay = R(await C(f).Submit(new() { code = s.code, totalAmount = 20m }, "session-new"));
+        Assert.Equal("订单金额已确认，请联系店员处理", pay.message);
+        Assert.Empty(await f.NewContext().orderPayment.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ZeroIsOnlyForTheIssuingStaffAndCustomerStillCannotTypeIt()
+    {
+        await using var f = await CoachFixture.Create();
+        var s = await Scanned(f);
+        Assert.Equal(0, R(await C(f).SelectTables(Pick(s.id, "厅1"), "session-1")).code);
+        Assert.Equal("没有权限", R(await C(f).Free(new() { id = s.id }, "session-3")).message);
+        Assert.Equal("没有权限", R(await C(f).Free(new() { id = s.id }, "session-7")).message);
+        Assert.Equal("请输入正确的付款金额", R(await C(f).Submit(new() { code = s.code, totalAmount = 0m }, "session-3")).message);
+        Assert.Empty(await f.NewContext().order.ToListAsync());
+        Assert.False(View(R(await C(f).StaffStatus(s.id, "session-1"))).GetProperty("free").GetBoolean());
+    }
+
+    [Fact]
+    public async Task ZeroNeedsAScannedCustomerAndAllTablesAtZero()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new() { flowVersion = 2 }, "session-1");
+        var waiting = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.StartsWith("请顾客先扫码", R(await C(f).Free(new() { id = waiting.id }, "session-1")).message);
+
+        var s = await Scanned(f);
+        var manual = new RestaurantSelfPayController.TablesBody { id = s.id, independent = true, allocationMode = "manual",
+            tables = new() { new() { tableNo = "厅1", amount = 30m }, new() { tableNo = "厅2", amount = 0m } } };
+        Assert.Equal(0, R(await C(f).SelectTables(manual, "session-1")).code);
+        Assert.Equal("0 元单的各桌金额须为 0", R(await C(f).Free(new() { id = s.id }, "session-1")).message);
+        Assert.Empty(await f.NewContext().order.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ZeroIsRefusedOnceTheCustomerSubmittedAnAmount()
+    {
+        await using var f = await CoachFixture.Create();
+        var s = await Scanned(f);
+        Assert.Equal(0, R(await C(f).SelectTables(Pick(s.id, "厅1"), "session-1")).code);
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 30m }, "session-3")).code);
+        Assert.Equal("顾客已提交付款金额，不能改为 0 元", R(await C(f).Free(new() { id = s.id }, "session-1")).message);
+        var order = Assert.Single(await f.NewContext().order.ToListAsync());
+        Assert.Equal(30, order.total_amount);
+    }
+
+    [Fact]
+    public async Task ZeroBillFollowsTheTestFlagAndItsVoucherCanBeRedeemed()
+    {
+        await using var f = await CoachFixture.Create();
+        var s = await Scanned(f);
+        Assert.Equal(0, R(await C(f).SetTestOrder(new() { id = s.id, isTest = true }, "session-1")).code);
+        Assert.Equal(0, R(await C(f).SelectTables(Pick(s.id, "厅1"), "session-1")).code);
+        Assert.Equal(0, R(await C(f).Free(new() { id = s.id }, "session-1")).code);
+        var order = await f.NewContext().order.SingleAsync();
+        Assert.Equal(1, order.is_test);
+        Assert.Equal(CoachFixture.StudentA, order.member_id);
+        f.Db.ticket.Add(new Ticket { code = "100000001", name = "多呆一会儿吧餐券", template_id = 24, member_id = CoachFixture.StudentA,
+            open_id = "mini-3", valid = 1, is_active = 1, create_date = DateTime.Now, expire_date = DateTime.Today.AddDays(3) });
+        await f.Db.SaveChangesAsync();
+        var state = await new RestaurantVoucherService(f.NewContext()).GetStateAsync(order.id);
+        Assert.True(state.canRedeem);
+        Assert.Single(state.memberVouchers);
+    }
 }
