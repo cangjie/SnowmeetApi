@@ -79,6 +79,7 @@ namespace SnowmeetApi.Data
             modelBuilder.Entity<RestaurantOrder>().HasIndex(x => x.request_id).IsUnique();
             modelBuilder.Entity<RestaurantOrder>().Property(x => x.discount_amount).HasPrecision(18, 2);
             modelBuilder.Entity<RestaurantOrder>().Property(x => x.amount).HasPrecision(18, 2);
+            modelBuilder.Entity<RestaurantSelfPaySession>().Property(x => x.bill_amount).HasPrecision(18, 2);
             FnbSchemaConfiguration.Configure(modelBuilder, Database.IsSqlServer());
             CoachSchemaConfiguration.Configure(modelBuilder);
             TrialReservationSchemaConfiguration.Configure(modelBuilder);

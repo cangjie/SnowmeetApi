@@ -21,4 +21,6 @@ public class RestaurantSelfPaySession
     public DateTime expire_date { get; set; }
     public DateTime? scan_date { get; set; }
     public bool stopped { get; set; }
+    // 店员出码时照美团账单填的金额，只做记录（以后和美团订单对应），不参与收款。
+    public decimal? bill_amount { get; set; }
 }

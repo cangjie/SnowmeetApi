@@ -19,6 +19,81 @@ public class RestaurantSelfPayTests
         await db.SaveChangesAsync();
         await new OrderController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).DealSuccessPaidOrder(orderId, paymentId);
     }
+    [Fact]
+    public async Task TablesChosenBeforeTheQrCodeAreAppliedWhenTheCustomerPays()
+    {
+        await using var f = await CoachFixture.Create();
+        var created = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 88m, tables = new() {
+            new() { tableNo = "散台" }, new() { tableNo = " A12 ", amount = 9m } } }, "session-1")));
+        Assert.Equal(88m, created.GetProperty("billAmount").GetDecimal());
+        Assert.Equal("waiting_scan", created.GetProperty("stage").GetString());
+        Assert.True(created.GetProperty("tablesSelected").GetBoolean());
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        var scanned = View(R(await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3")));
+        Assert.Equal("ready", scanned.GetProperty("stage").GetString());
+        // 账单金额只给店员记录用：顾客看不到，也不影响他付多少
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, scanned.GetProperty("billAmount").ValueKind);
+        // 店员端此后什么都不点：顾客提交金额时桌号就记进订单
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 66.5m }, "session-3")).code);
+        s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        var lines = await f.NewContext().restaurantOrder.Where(x => x.order_id == s.order_id).OrderByDescending(x => x.is_original).ToListAsync();
+        Assert.Equal(new[] { "散台", "A12" }, lines.Select(x => x.table_no).ToArray());
+        Assert.Equal(new decimal?[] { 66.5m, 0m }, lines.Select(x => (decimal?)x.amount).ToArray());
+        await MarkPaid(f, s.order_id!.Value, s.payment_id!.Value);
+        var done = View(R(await C(f).StaffStatus(s.id, "session-1")));
+        Assert.True(done.GetProperty("paymentSucceeded").GetBoolean());
+        Assert.True(done.GetProperty("tablesApplied").GetBoolean());
+        Assert.True(done.GetProperty("orderReady").GetBoolean());
+        Assert.Equal(88m, done.GetProperty("billAmount").GetDecimal());
+        Assert.Equal(66.5, (await f.NewContext().order.SingleAsync(o => o.id == s.order_id)).total_amount, 2);
+        Assert.Equal(66.5, (await f.NewContext().orderPayment.SingleAsync(x => x.id == s.payment_id)).amount, 2);
+    }
+    [Theory]
+    [InlineData(null)]
+    [InlineData("-1")]
+    [InlineData("1.234")]
+    [InlineData("10000000.01")]
+    public async Task ChoosingTablesBeforeTheQrCodeNeedsAValidBillAmount(string? text)
+    {
+        await using var f = await CoachFixture.Create();
+        var result = R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first",
+            billAmount = text == null ? null : decimal.Parse(text, System.Globalization.CultureInfo.InvariantCulture),
+            tables = new() { new() { tableNo = "厅1" } } }, "session-1"));
+        Assert.Equal(1, result.code);
+        Assert.Equal("请填写正确的美团账单金额", result.message);
+        Assert.Equal(0, await f.NewContext().restaurantSelfPaySession.CountAsync());
+    }
+    [Fact]
+    public async Task CreatingAQrCodeRejectsBadTablesAndKeepsTheOldRequestWorking()
+    {
+        await using var f = await CoachFixture.Create();
+        Assert.Equal(1, R(await C(f).Create(new() { flowVersion = 2, tables = new() }, "session-1")).code);
+        Assert.Equal(1, R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", tables = new() {
+            new() { tableNo = "厅1" }, new() { tableNo = "厅1" } } }, "session-1")).code);
+        Assert.Equal(1, R(await C(f).Create(new() { flowVersion = 2, tables = new() {
+            new() { tableNo = "厅1" }, new() { tableNo = "厅2" } } }, "session-1")).code);
+        Assert.Equal(1, R(await C(f).Create(new() { flowVersion = 2, allocationMode = "x", tables = new() { new() { tableNo = "厅1" } } }, "session-1")).code);
+        Assert.Equal(0, await f.NewContext().restaurantSelfPaySession.CountAsync());
+        var old = View(R(await C(f).Create(new() { flowVersion = 2 }, "session-1")));
+        Assert.False(old.GetProperty("tablesSelected").GetBoolean());
+        Assert.Null((await f.NewContext().restaurantSelfPaySession.SingleAsync()).bill_amount);
+    }
+    [Fact]
+    public async Task TablesChosenBeforeTheQrCodeStillWorkForAZeroBillAndTheTestFlag()
+    {
+        await using var f = await CoachFixture.Create();
+        await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 0m, tables = new() { new() { tableNo = "散台" } } }, "session-1");
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3");
+        var flagged = View(R(await C(f).SetTestOrder(new() { id = s.id, isTest = true }, "session-1")));
+        Assert.Equal("散台", flagged.GetProperty("tables")[0].GetProperty("tableNo").GetString());
+        var free = View(R(await C(f).Free(new() { id = s.id }, "session-1")));
+        Assert.True(free.GetProperty("tablesApplied").GetBoolean());
+        s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+        Assert.Equal(1, (await f.NewContext().order.SingleAsync(o => o.id == s.order_id)).is_test);
+        Assert.Equal("散台", (await f.NewContext().restaurantOrder.SingleAsync(x => x.order_id == s.order_id)).table_no);
+        Assert.Equal(0m, s.bill_amount);
+    }
     [Theory]
     [InlineData(28)]
     [InlineData(31)]

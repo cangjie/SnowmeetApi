@@ -35,6 +35,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public class PhoneBody { public string code { get; set; } = ""; public string encData { get; set; } = ""; public string iv { get; set; } = ""; }
     public class SubmitBody { public string code { get; set; } = ""; public List<decimal>? amounts { get; set; } public decimal? totalAmount { get; set; } }
     public class ScanBody { public string code { get; set; } = ""; public int flowVersion { get; set; } }
+    // 先定桌号再出码时带 tables 和 billAmount；旧版小程序只带 flowVersion。
+    public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
     private static bool IsLive(RestaurantSelfPaySession s) => !s.stopped && (s.scan_date.HasValue
@@ -114,7 +116,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         bool paid = payment?.valid == 1 && payment.status == "支付成功";
         bool free = IsFree(s);
         bool orderReady = (paid || free) && s.order_id != null && await db.order.AsNoTracking().AnyAsync(o => o.id == s.order_id && o.valid == 1 && o.dealed == 1);
-        return new { id = s.id, code = customer ? null : s.code,
+        return new { id = s.id, code = customer ? null : s.code, billAmount = customer ? null : s.bill_amount,
             qrText = customer ? null : ReceptCheckinRules.QR_URL_PREFIX + s.code,
             stage = !IsLive(s) && s.order_id == null ? "expired" : s.scan_date == null ? "waiting_scan"
                 : free ? "free" : s.order_id != null && payment?.status == "支付成功" ? "paid" : s.payment_id != null ? "payment"
@@ -134,16 +136,48 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         : s.open_id != null && s.open_id != customer.wechat_openid.Trim() ? "二维码已被其他顾客使用" : null;
     private async Task<Staff?> StaffFor(string sessionKey) => await Util.GetStaffBySessionKey(db, sessionKey, "wechat_mini_openid");
 
+    private static (TableInput[] tables, string? error) CleanTables(List<TableInput>? input)
+    {
+        var tables = (input ?? new()).Select(x => new TableInput { tableNo = (x?.tableNo ?? "").Trim(), amount = x?.amount }).ToArray();
+        bool invalid = tables.Length == 0 || tables.Length > 20 || tables.Any(x => x.tableNo.Length == 0 || x.tableNo.Length > 30
+                || (x.amount.HasValue && (x.amount < 0 || x.amount > 10000000m || decimal.Round(x.amount.Value, 2) != x.amount)))
+            || tables.Select(x => x.tableNo).Distinct().Count() != tables.Length;
+        return (tables, invalid ? "请选择有效且不重复的桌号，并填写正确金额" : null);
+    }
+    private static (string? selection, string? error) IndependentSelection(TableInput[] tables, string? allocationMode)
+    {
+        if (allocationMode != null && allocationMode != "first" && allocationMode != "manual") return (null, "金额分配方式无效");
+        bool useDefault = allocationMode == "first";
+        if (!useDefault && tables.Length > 1 && tables.Any(x => x.amount == null)) return (null, "多桌请填写每桌金额");
+        // Store the intent, not a snapshot: the customer may enter the total later.
+        if (useDefault) for (var i = 0; i < tables.Length; i++) tables[i].amount = i == 0 ? null : 0m;
+        return (useDefault ? JsonSerializer.Serialize(new { version = 2, tables, allocationMode = "first" })
+            : JsonSerializer.Serialize(new { version = 2, tables }), null);
+    }
+
     [HttpPost]
-    public async Task<ActionResult<ApiResult<object?>>> Create([FromBody] ScanBody body, string sessionKey)
+    public async Task<ActionResult<ApiResult<object?>>> Create([FromBody] CreateBody body, string sessionKey)
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        string? selection = null;
+        if (body?.tables != null)
+        {
+            if (body.flowVersion < 2) return Ok(Error("请更新小程序后重试"));
+            var (tables, tableError) = CleanTables(body.tables);
+            if (tableError != null) return Ok(Error(tableError));
+            var (json, modeError) = IndependentSelection(tables, body.allocationMode);
+            if (modeError != null) return Ok(Error(modeError));
+            selection = json;
+            if (body.billAmount is not decimal bill || bill < 0 || bill > 10000000m || decimal.Round(bill, 2) != bill)
+                return Ok(Error("请填写正确的美团账单金额"));
+        }
         // Older QR codes contain only hexadecimal characters after rs_. A non-hex marker
         // identifies the parallel flow without changing the existing database schema.
         var token = Guid.NewGuid().ToString("N");
         var code = body?.flowVersion >= 2 ? "rs_v" + token.Substring(0, 31) : "rs_" + token;
-        var s = new RestaurantSelfPaySession { code = code, staff_id = staff.id,
+        var s = new RestaurantSelfPaySession { code = code, staff_id = staff.id, tables_json = selection,
+            bill_amount = selection == null ? null : body!.billAmount,
             create_date = DateTime.Now, expire_date = DateTime.Now.AddMinutes(ScanMinutes) };
         db.restaurantSelfPaySession.Add(s); await db.SaveChangesAsync();
         return Ok(OkData(await View(s, false)));
@@ -206,10 +240,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
             if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
             if ((!IsLive(s) && s.order_id == null) || s.scan_date == null) return Ok(Error("扫码已失效"));
-            var tables = (body.tables ?? new()).Select(x => new TableInput { tableNo = (x?.tableNo ?? "").Trim(), amount = x?.amount }).ToArray();
-            if (tables.Length == 0 || tables.Length > 20 || tables.Any(x => x.tableNo.Length == 0 || x.tableNo.Length > 30
-                    || (x.amount.HasValue && (x.amount < 0 || x.amount > 10000000m || decimal.Round(x.amount.Value, 2) != x.amount)))
-                || tables.Select(x => x.tableNo).Distinct().Count() != tables.Length) return Ok(Error("请选择有效且不重复的桌号，并填写正确金额"));
+            var (tables, tableError) = CleanTables(body.tables);
+            if (tableError != null) return Ok(Error(tableError));
             if (!body.independent)
             {
                 if (s.submission_json != null || IndependentTables(s)) return Ok(Error("顾客已确认金额，不能修改桌号"));
@@ -220,13 +252,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             else
             {
                 if (s.submission_json != null && !IndependentSubmission(s)) return Ok(Error("此收款使用旧版流程，请联系店员处理"));
-                if (body.allocationMode != null && body.allocationMode != "first" && body.allocationMode != "manual") return Ok(Error("金额分配方式无效"));
-                bool useDefault = body.allocationMode == "first";
-                if (!useDefault && tables.Length > 1 && tables.Any(x => x.amount == null)) return Ok(Error("多桌请填写每桌金额"));
-                // Store the intent, not a snapshot: the customer may enter the total later.
-                if (useDefault) for (var i = 0; i < tables.Length; i++) tables[i].amount = i == 0 ? null : 0m;
-                var selection = useDefault ? JsonSerializer.Serialize(new { version = 2, tables, allocationMode = "first" })
-                    : JsonSerializer.Serialize(new { version = 2, tables });
+                var (selection, modeError) = IndependentSelection(tables, body.allocationMode);
+                if (modeError != null) return Ok(Error(modeError));
                 if (ChosenTest(s) is bool chosenTest)
                 {
                     var node = JsonNode.Parse(selection)!.AsObject(); node["isTest"] = chosenTest; selection = node.ToJsonString();
