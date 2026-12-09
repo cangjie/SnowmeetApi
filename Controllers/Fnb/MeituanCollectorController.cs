@@ -92,6 +92,59 @@ namespace SnowmeetApi.Controllers.Fnb
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
         }
 
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>>> TableUnpaidOrders(
+            string? tableNo = null,
+            string? sessionKey = null,
+            bool refresh = false)
+        {
+            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            string normalizedTable = MeituanOrderSyncService.NormalizeTableNo(tableNo);
+            if (string.IsNullOrEmpty(normalizedTable))
+            {
+                return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
+                {
+                    code = 0,
+                    message = "",
+                    data = new MeituanOrderViewService.TableUnpaidMeituanResponse { collectorOnline = true }
+                });
+            }
+
+            string? refreshWarning = null;
+            if (refresh)
+            {
+                var trig = await _trigger.TriggerTodayAsync(force: false, wait: true, ct: ct, timeout: TimeSpan.FromSeconds(25));
+                if (!trig.Ok)
+                    refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近缓存";
+            }
+
+            var res = await _trigger.GetUnpaidOrdersAsync(normalizedTable, ct);
+            if (!res.Ok || res.Data is not System.Text.Json.JsonElement el)
+            {
+                return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
+                {
+                    code = 0,
+                    message = "",
+                    data = new MeituanOrderViewService.TableUnpaidMeituanResponse
+                    {
+                        collectorOnline = false,
+                        message = res.Error ?? "美团采集机暂不可达",
+                        refreshWarning = refreshWarning
+                    }
+                });
+            }
+
+            var parsed = MeituanOrderViewService.ParseCollectorUnpaid(el);
+            parsed.refreshWarning = refreshWarning;
+            return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
+            {
+                code = 0,
+                message = "",
+                data = parsed
+            });
+        }
+
         [HttpPost]
         public async Task<ActionResult<ApiResult<MeituanOrderSyncService.SyncBatchResult>>> MatchAndSync([FromBody] MeituanOrderSyncService.SyncBatchRequest body)
         {

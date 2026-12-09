@@ -165,6 +165,8 @@ namespace SnowmeetApi.Models
         public RestaurantOrder? restaurantInfo { get; set; }
         [NotMapped]
         public List<RestaurantOrder> restaurantLines { get; set; } = new();
+        [NotMapped]
+        public MeituanOrderListSummary? meituanSummary { get; set; }
         public List<OrderPayment>? payments { get; set; } = new List<OrderPayment>();
         public List<OrderPaymentRefund>? refunds { get; set; } = new List<OrderPaymentRefund>();
         //public List<PaymentShare>? shares { get; set; } = new List<PaymentShare>();

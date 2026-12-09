@@ -90,4 +90,18 @@ namespace SnowmeetApi.Models
         [ForeignKey("meituan_order_id")]
         public MeituanOrder? meituanOrder { get; set; }
     }
+
+    public sealed class MeituanOrderListSummary
+    {
+        public int linkedCount { get; set; }
+        public List<string> orderNos { get; set; } = new();
+        public string firstStatusName { get; set; } = "";
+        public decimal totalAmount { get; set; }
+        public decimal totalReceivable { get; set; }
+        public decimal totalPayed { get; set; }
+        public decimal totalDiscount { get; set; }
+        public decimal totalAmountDiff { get; set; }
+        public bool hasAmountDiff { get; set; }
+        public List<string> matchTiers { get; set; } = new();
+    }
 }

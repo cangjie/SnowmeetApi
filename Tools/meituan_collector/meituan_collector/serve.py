@@ -79,7 +79,7 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
     beat = HeartbeatClient(config, lambda: build_payload(
         state, session.waiting_login, session.login_restored_at, sanitizer.sanitize_text))
     beat_task = asyncio.create_task(beat.run())
-    trigger = (TriggerServer(config.trigger_host, config.trigger_port, config.trigger_token)
+    trigger = (TriggerServer(config.trigger_host, config.trigger_port, config.trigger_token, out_dir=config.out)
                if config.trigger_port else None)
     closed = asyncio.Event()
     try:

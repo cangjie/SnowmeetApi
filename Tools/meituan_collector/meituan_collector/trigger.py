@@ -5,20 +5,86 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 from .config import Config
 from .log import log
+from .storage import read_json
 
+BEIJING = timezone(timedelta(hours=8))
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 DEFAULT_WAIT_TIMEOUT = 240.0
 MAX_HEADER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 64 * 1024
+_TABLE_CLEAN_RE = re.compile(r"[\s【】\[\]\(\)（）]+")
+
+
+def _normalize_table(raw: str | None) -> str:
+    return _TABLE_CLEAN_RE.sub("", (raw or "").strip())
+
+
+def _load_unpaid_orders(out_dir: Path | None, table_filter: str) -> list[dict[str, Any]]:
+    if out_dir is None:
+        return []
+    orders_root = out_dir / "orders"
+    if not orders_root.exists():
+        return []
+    today = datetime.now(BEIJING).date()
+    days = [today.isoformat(), (today - timedelta(days=1)).isoformat()]
+    norm_filter = _normalize_table(table_filter)
+    seen: dict[str, tuple[int, dict[str, Any]]] = {}
+
+    for day in days:
+        day_dir = orders_root / day
+        if not day_dir.is_dir():
+            continue
+        for path in sorted(day_dir.glob("店内_*.json")):
+            try:
+                doc = read_json(path)
+            except Exception as e:
+                log.warning("读取订单缓存失败 %s：%s", path, e)
+                continue
+            if not isinstance(doc, dict) or doc.get("kind") != "店内":
+                continue
+            det = doc.get("detail") or {}
+            ob = det.get("orderBase") or (doc.get("list") or {}).get("orderBase") or {}
+            if ob.get("status") != 200:
+                continue
+            order_no = str(ob.get("orderNo") or "").strip()
+            if not order_no or order_no in seen:
+                continue
+            raw_table = ob.get("tableName")
+            norm_table = _normalize_table(raw_table if isinstance(raw_table, str) else "")
+            if norm_filter and norm_table != norm_filter:
+                continue
+            order_time = ob.get("orderTime")
+            sort_time = int(order_time) if isinstance(order_time, (int, float)) else 0
+            compact = {
+                "order_no": order_no,
+                "business_date": str(ob.get("businessTime") or day).replace("/", "-"),
+                "raw_table_name": raw_table,
+                "table_no": norm_table,
+                "updated_at": doc.get("updatedAt"),
+                "version": int(doc.get("version") or 1),
+                "detail": {
+                    "orderBase": ob,
+                    "itemList": det.get("itemList") or [],
+                    "discountList": det.get("discountList") or [],
+                    "payList": det.get("payList") or [],
+                    "onAccount": det.get("onAccount"),
+                },
+            }
+            seen[order_no] = (sort_time, compact)
+
+    ordered = sorted(seen.values(), key=lambda x: (x[0], x[1]["order_no"]), reverse=True)
+    return [item for _, item in ordered]
 
 
 def _truthy(value: str | None) -> bool:
@@ -51,13 +117,15 @@ def _round_summary(result: Any, warnings: list[str], ok: bool = True, error: str
 class TriggerServer:
     """轻量 asyncio HTTP 服务，支持 GET /status 与 POST /trigger/today。"""
 
-    def __init__(self, host: str, port: int, token: str | None = None, wait_timeout: float = DEFAULT_WAIT_TIMEOUT):
+    def __init__(self, host: str, port: int, token: str | None = None,
+                 wait_timeout: float = DEFAULT_WAIT_TIMEOUT, out_dir: Path | None = None):
         if host not in LOOPBACK_HOSTS and not token:
             raise ValueError(f"非本机监听地址（{host}）必须配置 trigger_token。")
         self.host = host
         self.port = port
         self.token = token or ""
         self.wait_timeout = wait_timeout
+        self.out_dir = out_dir
         self.wakeup = asyncio.Event()
         self.round_running = False
         self.waiting_login = False
@@ -177,6 +245,24 @@ class TriggerServer:
                     "backfill_pending": self.backfill_pending,
                     "last_round": self.last_round,
                     "last_trigger": self.last_trigger,
+                })
+                return
+
+            if path == "/unpaid":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                table_raw = (query.get("table", [""])[0] or "").strip()
+                orders = await asyncio.to_thread(_load_unpaid_orders, self.out_dir, table_raw)
+                await self._send_json(writer, 200, {
+                    "ok": True,
+                    "table": table_raw,
+                    "normalized_table": _normalize_table(table_raw),
+                    "fetched_at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
+                    "last_round_at": (self.last_round or {}).get("at"),
+                    "round_running": self.round_running,
+                    "waiting_login": self.waiting_login,
+                    "orders": orders,
                 })
                 return
 

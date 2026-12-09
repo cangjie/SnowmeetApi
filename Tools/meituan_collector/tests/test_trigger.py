@@ -160,3 +160,66 @@ class TriggerServerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await extra_fut)["orders"], 6)
         finally:
             await srv.stop()
+
+    async def test_unpaid_endpoint_filters_and_normalizes_table(self):
+        from datetime import datetime
+        from meituan_collector.trigger import BEIJING
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            today_str = datetime.now(BEIJING).date().isoformat()
+            yest_str = (datetime.now(BEIJING).date() - timedelta(days=1)).isoformat()
+            old_str = (datetime.now(BEIJING).date() - timedelta(days=3)).isoformat()
+            (out_dir / "orders" / today_str).mkdir(parents=True)
+            (out_dir / "orders" / yest_str).mkdir(parents=True)
+            (out_dir / "orders" / old_str).mkdir(parents=True)
+
+            def write_doc(day: str, fname: str, kind: str, status: int, table: str, order_no: str, order_time: int):
+                doc = {
+                    "kind": kind,
+                    "version": 2,
+                    "updatedAt": f"{day} 20:00:00",
+                    "detail": {
+                        "orderBase": {
+                            "orderNo": order_no,
+                            "status": status,
+                            "statusName": "未结账" if status == 200 else "已结账",
+                            "tableName": table,
+                            "businessTime": day,
+                            "orderTime": order_time,
+                            "amount": 12000,
+                            "receivable": 10000,
+                            "discount": 2000,
+                            "payed": 0,
+                        },
+                        "itemList": [{"name": "锅包肉", "count": 1.0, "price": 6500, "actualPrice": 6500, "totalPrice": 6500, "status": 2}],
+                        "discountList": [],
+                        "payList": [],
+                    },
+                }
+                (out_dir / "orders" / day / fname).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+            write_doc(today_str, "店内_001.json", "店内", 200, "【厅2】", "MT001", 2000)
+            write_doc(today_str, "店内_002.json", "店内", 300, "【厅2】", "MT002", 3000)
+            write_doc(today_str, "外卖_003.json", "外卖", 200, "【厅2】", "MT003", 4000)
+            write_doc(yest_str, "店内_004.json", "店内", 200, "厅 2", "MT004", 1000)
+            write_doc(old_str, "店内_005.json", "店内", 200, "【厅2】", "MT005", 5000)
+
+            srv = TriggerServer("127.0.0.1", 0, token="secret-123", out_dir=out_dir)
+            srv.last_round = {"ok": True, "at": f"{today_str} 20:01:00"}
+            await srv.start()
+            try:
+                base = f"http://127.0.0.1:{srv.bound_port}"
+                q = urllib.parse.urlencode({"table": "厅2"})
+                code, _ = await asyncio.to_thread(_http, f"{base}/unpaid?{q}")
+                self.assertEqual(code, 401)
+
+                code, body = await asyncio.to_thread(
+                    _http, f"{base}/unpaid?{q}", headers={"X-Trigger-Token": "secret-123"})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["normalized_table"], "厅2")
+                self.assertEqual(body["last_round_at"], f"{today_str} 20:01:00")
+                self.assertEqual([o["order_no"] for o in body["orders"]], ["MT001", "MT004"])
+                self.assertEqual(body["orders"][0]["detail"]["itemList"][0]["name"], "锅包肉")
+            finally:
+                await srv.stop()

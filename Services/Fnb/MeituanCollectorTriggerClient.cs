@@ -57,16 +57,22 @@ namespace SnowmeetApi.Services.Fnb
             }
         }
 
-        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default)
+        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default, TimeSpan? timeout = null)
         {
             string qs = $"wait={(wait ? "1" : "0")}&force={(force ? "1" : "0")}";
-            TimeSpan timeout = wait ? TimeSpan.FromSeconds(250) : TimeSpan.FromSeconds(15);
-            return SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", timeout, ct);
+            TimeSpan actualTimeout = timeout ?? (wait ? TimeSpan.FromSeconds(250) : TimeSpan.FromSeconds(15));
+            return SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", actualTimeout, ct);
         }
 
         public Task<TriggerResult> GetStatusAsync(CancellationToken ct = default)
         {
             return SendAsync(HttpMethod.Get, "/status", TimeSpan.FromSeconds(10), ct);
+        }
+
+        public Task<TriggerResult> GetUnpaidOrdersAsync(string tableNo, CancellationToken ct = default)
+        {
+            string qs = Uri.EscapeDataString(tableNo ?? "");
+            return SendAsync(HttpMethod.Get, $"/unpaid?table={qs}", TimeSpan.FromSeconds(8), ct);
         }
 
         async Task<TriggerResult> SendAsync(HttpMethod method, string pathAndQuery, TimeSpan timeout, CancellationToken ct)

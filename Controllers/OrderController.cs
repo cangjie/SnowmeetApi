@@ -1406,10 +1406,12 @@ namespace SnowmeetApi.Controllers
                 var lines = await _db.restaurantOrder.AsNoTracking().Where(r => pagedIds.Contains(r.order_id) && !r.deleted)
                     .OrderByDescending(r => r.is_original).ThenBy(r => r.id).ToListAsync();
                 var linesByOrder = lines.ToLookup(r => r.order_id);
+                var meituanSummaries = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(_db).GetListSummariesAsync(pagedIds);
                 foreach (var order in paged)
                 {
                     order.restaurantLines = linesByOrder[order.id].ToList();
                     order.restaurantInfo = order.restaurantLines.FirstOrDefault();
+                    if (meituanSummaries.TryGetValue(order.id, out var ms)) order.meituanSummary = ms;
                 }
             }
             List<int> punchOrderIds = await _db.punchCardUsed

@@ -120,6 +120,15 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
         catch (InvalidOperationException ex) { return Ok(new ApiResult<List<RestaurantOrder>?> { code = 1, message = ex.Message }); }
     }
 
+    [HttpGet("{orderId}")]
+    public async Task<ActionResult<ApiResult<List<SnowmeetApi.Services.Fnb.MeituanOrderViewService.MeituanOrderDetailView>?>>> GetMeituanOrders(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<List<SnowmeetApi.Services.Fnb.MeituanOrderViewService.MeituanOrderDetailView>?> { code = 1, message = "没有权限" });
+        var list = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(db).GetByOrderIdAsync(orderId, HttpContext?.RequestAborted ?? default);
+        return Ok(new ApiResult<List<SnowmeetApi.Services.Fnb.MeituanOrderViewService.MeituanOrderDetailView>?> { code = 0, message = "", data = list });
+    }
+
     [HttpPost("{orderId}/{lineId}")]
     public async Task<ActionResult<ApiResult<Models.Order?>>> UpdateLine(int orderId, int lineId, [FromBody] RestaurantAppendRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
     {
