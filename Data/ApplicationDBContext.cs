@@ -80,6 +80,17 @@ namespace SnowmeetApi.Data
             modelBuilder.Entity<RestaurantOrder>().Property(x => x.discount_amount).HasPrecision(18, 2);
             modelBuilder.Entity<RestaurantOrder>().Property(x => x.amount).HasPrecision(18, 2);
             modelBuilder.Entity<RestaurantSelfPaySession>().Property(x => x.bill_amount).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrder>().HasIndex(x => x.order_no).IsUnique();
+            modelBuilder.Entity<MeituanOrder>().Property(x => x.amount).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrder>().Property(x => x.receivable).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrder>().Property(x => x.payed).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrder>().Property(x => x.income).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrder>().Property(x => x.discount).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrderLink>().Property(x => x.amount_diff).HasPrecision(18, 2);
+            modelBuilder.Entity<MeituanOrderLink>()
+                .HasOne(x => x.meituanOrder).WithMany(x => x.links).HasForeignKey(x => x.meituan_order_id);
+            modelBuilder.Entity<MeituanOrderModLog>()
+                .HasOne(x => x.meituanOrder).WithMany(x => x.modLogs).HasForeignKey(x => x.meituan_order_id);
             FnbSchemaConfiguration.Configure(modelBuilder, Database.IsSqlServer());
             CoachSchemaConfiguration.Configure(modelBuilder);
             TrialReservationSchemaConfiguration.Configure(modelBuilder);
@@ -312,6 +323,9 @@ namespace SnowmeetApi.Data
         public DbSet<FdOrder> fdOrder { get; set; }
         public DbSet<RestaurantOrder> restaurantOrder { get; set; }
         public DbSet<RestaurantSelfPaySession> restaurantSelfPaySession { get; set; }
+        public DbSet<MeituanOrder> meituanOrder { get; set; }
+        public DbSet<MeituanOrderLink> meituanOrderLink { get; set; }
+        public DbSet<MeituanOrderModLog> meituanOrderModLog { get; set; }
         public DbSet<RentalPricePreset> rentalPricePreset { get; set; }
         public DbSet<RentalBenefitPreference> rentalBenefitPreference { get; set; }
         public DbSet<RentalBenefitRentalPreference> rentalBenefitRentalPreference { get; set; }

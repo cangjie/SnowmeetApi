@@ -460,6 +460,8 @@ class OrderCollector:
             "digest": new_digest, "fullDigest": new_full_digest,
         }
         if old is not None:
+            if isinstance(old.get("sync"), dict):
+                doc["sync"] = old["sync"]
             old_norm = changes.normalize(old.get("detail"), old.get("refunds") or [])
             old_digest = old.get("digest") or changes.digest(old_norm)
             old_full_digest = old.get("fullDigest")
@@ -482,10 +484,35 @@ class OrderCollector:
                 history = file.parent / "history" / f"{file.stem}_v{doc['version'] - 1}.json"
                 write_json(history, old)
                 self._log_change(now, business_date, kind, order_no, doc["version"], described)
+                self._log_field_changes(now, business_date, kind, order_no, doc["version"], described, diff)
                 result.changed += 1
                 log.info("订单 %s 有变化（第 %d 版）：%s", order_no, doc["version"], "；".join(described))
         write_json(file, doc)
         return doc
+
+    def _log_field_changes(self, at: str, business_date: str, kind: str, order_no: str, version: int,
+                           items: list[str], diff: list[dict]) -> None:
+        path = self.out / f"field_changes_{at[:10]}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        summary = "；".join(items)
+        entries = diff if diff else [{"path": "_summary", "old": None, "new": summary}]
+        lines = [
+            json.dumps({
+                "at": at,
+                "business_date": business_date,
+                "kind": kind,
+                "order_no": order_no,
+                "version": version,
+                "path": d.get("path", ""),
+                "old": d.get("old"),
+                "new": d.get("new"),
+                "summary": summary,
+            }, ensure_ascii=False)
+            for d in entries
+        ]
+        with path.open("a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
 
     def _log_change(self, at: str, business_date: str, kind: str, order_no: str, version: int,
                     items: list[str]) -> None:

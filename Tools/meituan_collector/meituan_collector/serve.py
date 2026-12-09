@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from . import locks
+from . import locks, sync
 from .browser import BrowserSession, NeedLogin
 from .config import Config
 from .dishes import DishCatalogCollector
@@ -161,6 +161,13 @@ async def _one_round(session: BrowserSession, main, orders: OrderCollector, stat
         if tracing:
             await session.context.tracing.start(screenshots=True, snapshots=True)
         warnings, round_result = await run_round(session, orders, today_only=today_only, force=force)
+        if round_result is not None and session.config.server_token:
+            sync_days = sorted(set(round_result.days + round_result.backfill_days))
+            if sync_days:
+                try:
+                    await asyncio.to_thread(sync.sync_orders, session.config, None, sync_days)
+                except Exception as e:
+                    log.warning("同步订单到服务器失败（不影响本地采集）：%s", e)
         state.round_done(not warnings, warnings[0] if warnings else None, orders.backfill_pending)
         if tracing:
             await session.context.tracing.stop()

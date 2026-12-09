@@ -5,6 +5,7 @@
                                    抓一轮当天订单和详情；菜品档案每天抓一次（--dishes 强制重抓）
   trigger [--force] [--no-wait] [--status]
                                    向常驻服务发送触发：立刻抓一轮今天订单（或查询状态）
+  sync [--since YYYY-MM-DD]        把本地已抓订单同步匹配并入库到 SnowmeetApi
   cmd <命令> [参数] [--page N]     操作常驻浏览器：pages / goto / click / click-css / fill-css / press /
                                    text / shot / eval / frames / close-page
   probe [--no-browser]             连通性自检，结果保存在 out/probe/
@@ -22,7 +23,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import commands, config as config_mod, locks, probe, trigger
+from . import commands, config as config_mod, locks, probe, sync, trigger
 from .browser import BrowserSession
 from .log import init as init_log, log
 from .orders import OrderCollector
@@ -111,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-wait", action="store_true")
     p.add_argument("--status", action="store_true")
+    p = sub.add_parser("sync")
+    p.add_argument("--since", default=None, help="只同步该营业日及之后（YYYY-MM-DD）")
     p = sub.add_parser("cmd")
     p.add_argument("--page", type=int, default=0)
     p.add_argument("args", nargs=argparse.REMAINDER)
@@ -142,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg, force=args.force, wait=not args.no_wait, status_only=args.status)
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0 if 200 <= code < 300 else 1
+        if args.command == "sync":
+            summary = sync.sync_orders(cfg, since=args.since)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "cmd":
             return asyncio.run(commands.run(cfg, sanitizer, args.args, args.page))
         if args.command == "probe":

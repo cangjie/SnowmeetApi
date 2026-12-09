@@ -95,6 +95,7 @@ namespace SnowmeetApi
             services.AddSingleton(sp => SnowmeetApi.Services.Fnb.MeituanCollectorMonitor.Create(
                 sp.GetRequiredService<IServiceScopeFactory>()));
             services.AddSingleton<SnowmeetApi.Services.Fnb.MeituanCollectorTriggerClient>();
+            services.AddScoped<SnowmeetApi.Services.Fnb.MeituanOrderSyncService>();
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Fnb.MeituanCollectorWatchdog>();
             // 数据库备份脚本（Tools/db_backup）出问题时，由服务器发企业微信提醒
             services.AddSingleton(sp => SnowmeetApi.Services.Ops.BackupAlertService.Create(
