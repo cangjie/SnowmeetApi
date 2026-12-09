@@ -1,10 +1,9 @@
 using System;
 using System.IO;
 using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 
 namespace SnowmeetApi.Services.Fnb
 {
@@ -40,6 +39,8 @@ namespace SnowmeetApi.Services.Fnb
             _configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
         }
 
+        static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+
         public static TriggerConfig? ReadConfig()
         {
             try
@@ -48,7 +49,7 @@ namespace SnowmeetApi.Services.Fnb
                 if (!File.Exists(path)) return null;
                 string raw = File.ReadAllText(path).Trim();
                 if (raw.Length == 0) return null;
-                return JsonConvert.DeserializeObject<TriggerConfig>(raw);
+                return JsonSerializer.Deserialize<TriggerConfig>(raw, JsonOpts);
             }
             catch
             {
@@ -146,12 +147,16 @@ namespace SnowmeetApi.Services.Fnb
             if (string.IsNullOrWhiteSpace(body)) return null;
             try
             {
-                var token = JToken.Parse(body);
-                if (token is JObject obj)
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement.Clone();
+                if (root.ValueKind == JsonValueKind.Object)
                 {
-                    error = obj.Value<string>("message") ?? obj.Value<string>("error");
+                    if (root.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+                        error = msg.GetString();
+                    else if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                        error = err.GetString();
                 }
-                return token;
+                return root;
             }
             catch
             {

@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using SnowmeetApi.Controllers.Fnb;
+using SnowmeetApi.Models;
 using SnowmeetApi.Services.Fnb;
 using Xunit;
 
@@ -60,6 +62,9 @@ public class MeituanCollectorTriggerTests
 
         Assert.True(res.Ok);
         Assert.Equal(202, res.StatusCode);
+        var json = JsonSerializer.Serialize(new ApiResult<object?> { code = 0, message = "", data = res.Data });
+        Assert.Contains("\"ok\":true", json);
+        Assert.Contains("\"status\":\"queued\"", json);
         var req = Assert.Single(handler.Requests);
         Assert.Equal(HttpMethod.Post, req.Method);
         Assert.Equal("http://172.31.40.36:9223/trigger/today?wait=0&force=1", req.RequestUri!.ToString());
@@ -79,6 +84,9 @@ public class MeituanCollectorTriggerTests
 
         Assert.True(res.Ok);
         Assert.Equal(200, res.StatusCode);
+        var json = JsonSerializer.Serialize(new ApiResult<object?> { code = 0, message = "", data = res.Data });
+        Assert.Contains("\"ok\":true", json);
+        Assert.Contains("\"backfill_pending\":10", json);
         var req = Assert.Single(handler.Requests);
         Assert.Equal(HttpMethod.Get, req.Method);
         Assert.Equal("http://172.31.40.36:9223/status", req.RequestUri!.ToString());
