@@ -15,8 +15,11 @@
   "interval_minutes": 3,
   "idle_interval_minutes": 60,
   "active_hours": "06:00-24:00",
-  // 昨天的订单和退款每隔多久再查一次；前天及更早的不再检查
+  // 昨天的订单和退款每隔多久再查一次；配合 recent_days_count 可扩大到近 N 天（如 7 天）定期兜底
   "previous_day_check_minutes": 60,
+  "recent_days_count": 1,
+  // 营业时段每轮最多顺带兜底几个到期的历史日（0 表示不限制）
+  "recent_days_per_active_round": 1,
   // 每隔多久不看指纹、把检查范围内所有订单的详情重抓一遍兜底
   "full_refresh_minutes": 120,
   // 从哪个营业日开始抓（YYYY-MM-DD）。null：从程序第一次运行那天开始。

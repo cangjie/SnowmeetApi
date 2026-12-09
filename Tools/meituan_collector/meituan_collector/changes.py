@@ -10,14 +10,15 @@ import json
 from typing import Any
 
 _ORDER_FIELDS = {
-    "status": "状态码", "statusName": "状态", "amount": "订单金额", "payed": "实付", "income": "收入",
+    "status": "状态码", "statusName": "状态", "amount": "订单金额", "receivable": "应收", "payed": "实付", "income": "收入",
     "discount": "优惠", "refundStatus": "退款状态", "isPartRefund": "部分退款", "partRefundCnt": "部分退款次数",
-    "comment": "整单备注", "customerCount": "人数", "tableName": "桌台",
+    "comment": "整单备注", "customerCount": "人数", "tableName": "桌台", "checkoutTime": "结账时间",
 }
-_MONEY = {"amount", "payed", "income", "discount"}
-_ITEM_FIELDS = ("name", "specs", "count", "price", "actualPrice", "totalPrice", "retreat", "present",
-                "status", "attrs", "comment")
+_MONEY = {"amount", "receivable", "payed", "income", "discount"}
+_ITEM_FIELDS = ("name", "specs", "count", "price", "actualPrice", "totalPrice", "income", "discountAmount",
+                "retreat", "reason", "present", "presentReason", "status", "attrs", "comment")
 _PAY_FIELDS = ("payTypeName", "payed", "status", "type")
+_VOLATILE_KEYS = {"serverTime", "nowTime", "traceId"}
 
 
 def _yuan(v: Any) -> str:
@@ -53,8 +54,60 @@ def normalize(detail: dict | None, refunds: list[dict], wm_list: dict | None = N
         "pays": pays,
         "discounts": detail.get("discountList") or [],
         "refunds": refund_map,
+        "onAccount": detail.get("onAccount") or {},
         "wm": {k: wm.get(k) for k in ("finalSettlement", "partRefundPrice", "settlement")} if wm else {},
     }
+
+
+def _strip_volatile(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_volatile(v) for k, v in value.items() if k not in _VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_strip_volatile(v) for v in value]
+    return value
+
+
+def canonical_payload(detail: dict | None, refunds: list[dict]) -> dict:
+    """保留订单与退款的全部业务字段，只剥离偶发服务端时间戳/trace 噪声。"""
+    return {
+        "detail": _strip_volatile(detail or {}),
+        "refunds": _strip_volatile(refunds or []),
+    }
+
+
+def full_digest(detail: dict | None, refunds: list[dict]) -> str:
+    payload = canonical_payload(detail, refunds)
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def full_diff(old_val: Any, new_val: Any, prefix: str = "") -> list[dict[str, Any]]:
+    """递归比较任意两版完整业务数据，返回 [{"path": "...", "old": ..., "new": ...}]。"""
+    if old_val == new_val:
+        return []
+    diffs: list[dict[str, Any]] = []
+    if isinstance(old_val, dict) and isinstance(new_val, dict):
+        for k in sorted(old_val.keys() | new_val.keys()):
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if k not in old_val:
+                diffs.append({"path": path, "old": None, "new": new_val[k]})
+            elif k not in new_val:
+                diffs.append({"path": path, "old": old_val[k], "new": None})
+            else:
+                diffs.extend(full_diff(old_val[k], new_val[k], path))
+        return diffs
+    if isinstance(old_val, list) and isinstance(new_val, list):
+        n = max(len(old_val), len(new_val))
+        for i in range(n):
+            path = f"{prefix}[{i}]"
+            if i >= len(old_val):
+                diffs.append({"path": path, "old": None, "new": new_val[i]})
+            elif i >= len(new_val):
+                diffs.append({"path": path, "old": old_val[i], "new": None})
+            else:
+                diffs.extend(full_diff(old_val[i], new_val[i], path))
+        return diffs
+    diffs.append({"path": prefix or "$", "old": old_val, "new": new_val})
+    return diffs
 
 
 def digest(norm: dict) -> str:

@@ -269,6 +269,64 @@ class ConfigTest(unittest.TestCase):
         night = config_mod.Config(active_hours="22:00-02:00")
         self.assertTrue(night.is_active_now(datetime(2026, 10, 3, 1, 0)))
         self.assertFalse(night.is_active_now(datetime(2026, 10, 3, 12, 0)))
+        biz = config_mod.Config(active_hours="15:00-04:00")
+        self.assertTrue(biz.is_active_now(datetime(2026, 10, 3, 15, 0)))
+        self.assertTrue(biz.is_active_now(datetime(2026, 10, 4, 3, 59)))
+        self.assertFalse(biz.is_active_now(datetime(2026, 10, 4, 4, 0)))
+        self.assertFalse(biz.is_active_now(datetime(2026, 10, 4, 14, 59)))
+        self.assertTrue(biz.is_cross_midnight_active(datetime(2026, 10, 4, 1, 30)))
+        self.assertFalse(biz.is_cross_midnight_active(datetime(2026, 10, 3, 21, 0)))
+
+
+class FullDiffAndUnpaidTest(unittest.IsolatedAsyncioTestCase):
+    def test_save_tracks_nested_field_change_with_full_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config_mod.Config(output_dir="out")
+            cfg.config_dir = Path(d)
+            collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
+            file = collector._order_file("2026-12-09", "店内", "170549072612090001")
+            r = RoundResult()
+            d1, r1 = _detail()
+            d1["onAccount"] = {"name": "崔洋"}
+            first = collector._save(file, "店内", "170549072612090001", "2026-12-09", None, d1, r1, None, r)
+
+            d2, r2 = _detail()
+            d2["onAccount"] = {"name": "马越"}  # 非 normalize 核心字段的变化也要捕获并可追溯
+            d2["orderBase"]["receivable"] = 2000
+            second = collector._save(file, "店内", "170549072612090001", "2026-12-09", None, d2, r2, first, r)
+
+            self.assertEqual(second["version"], 2)
+            self.assertTrue(second["changed"])
+            diff = second["changes"][-1]["diff"]
+            paths = {entry["path"]: entry for entry in diff}
+            self.assertIn("detail.onAccount.name", paths)
+            self.assertEqual((paths["detail.onAccount.name"]["old"], paths["detail.onAccount.name"]["new"]), ("崔洋", "马越"))
+            self.assertIn("detail.orderBase.receivable", paths)
+            self.assertTrue((file.parent / "history" / f"{file.stem}_v1.json").exists())
+
+    async def test_unpaid_order_always_fetches_detail_even_same_fingerprint(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config_mod.Config(output_dir="out")
+            cfg.config_dir = Path(d)
+            collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
+            file = collector._order_file("2026-12-09", "店内", "170549072612090099")
+            r = RoundResult()
+            d1, r1 = _detail(status="未结账", payed=0)
+            d1["orderBase"]["status"] = 200
+            item = {"orderBase": dict(d1["orderBase"])}
+            collector._save(file, "店内", "170549072612090099", "2026-12-09", item, d1, r1, None, r)
+            collector.state["170549072612090099"] = fingerprint(item["orderBase"])
+
+            fetched = []
+            async def fake_fetch(order_id, warnings):
+                fetched.append(order_id)
+                return d1
+
+            collector._fetch_detail = fake_fetch  # type: ignore[method-assign]
+            await collector._process_order("店内", "999", "170549072612090099", "2026-12-09", item, False, r)
+            self.assertEqual(fetched, ["999"])
+            self.assertEqual(r.details_fetched, 1)
+            self.assertEqual(r.details_skipped, 0)
 
 
 if __name__ == "__main__":

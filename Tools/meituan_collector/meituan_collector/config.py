@@ -29,8 +29,11 @@ class Config:
     interval_minutes: int = 3
     idle_interval_minutes: int = 60
     active_hours: str = "06:00-24:00"
-    # 昨天的订单和退款每隔多久再查一次（过了零点仍要接住昨天订单的退款、取消）；前天及更早的订单不再检查。
+    # 昨天的订单和退款每隔多久再查一次（过了零点仍要接住昨天订单的退款、取消）；
+    # 配合 recent_days_count 可把兜底范围扩大到近 N 天（如 7 天），营业时段每轮最多顺带查 recent_days_per_active_round 个到期日以免拖慢当天 60 秒刷新。
     previous_day_check_minutes: int = 60
+    recent_days_count: int = 1
+    recent_days_per_active_round: int = 1
     # 每隔多久不管指纹变没变，把检查范围内所有订单的详情重抓一遍（兜底：指纹覆盖不到的变化）。
     full_refresh_minutes: int = 120
     # 从哪个营业日开始抓（YYYY-MM-DD）。留空：从程序第一次运行那天开始。
@@ -80,6 +83,15 @@ class Config:
         if end == time(0, 0) or end_s.strip() == "24:00":
             return t >= start
         return start <= t < end if start <= end else (t >= start or t < end)
+
+    def is_cross_midnight_active(self, now: datetime | None = None) -> bool:
+        """营业时段跨零点（如 15:00-04:00）且当前处于零点后的营业尾段（00:00~04:00）时返回 True。"""
+        now = now or datetime.now()
+        start_s, end_s = self.active_hours.split("-")
+        start, end = _parse_hm(start_s), _parse_hm(end_s)
+        if end == time(0, 0) or end_s.strip() == "24:00" or start <= end:
+            return False
+        return now.time() < end
 
 
 def _parse_hm(s: str) -> time:

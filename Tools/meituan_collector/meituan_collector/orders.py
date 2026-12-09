@@ -134,8 +134,11 @@ def is_refund_row(ob: dict) -> bool:
 
 
 def fingerprint(ob: dict) -> str:
-    """订单有变化（状态、金额、退款）才重新打开详情。"""
-    return "|".join(str(ob.get(k)) for k in ("status", "amount", "payed", "refundStatus", "partRefundCnt"))
+    """订单有变化（状态、金额、实收、桌号、备注、退款等）才重新打开详情。"""
+    return "|".join(str(ob.get(k)) for k in (
+        "status", "amount", "receivable", "payed", "income", "discount",
+        "refundStatus", "isPartRefund", "partRefundCnt", "tableName", "comment", "checkoutTime", "customerCount",
+    ))
 
 
 def kind_from_detail(detail: dict) -> str:
@@ -225,6 +228,7 @@ class OrderCollector:
         # 常驻时这两个时间跨轮保留；单次运行（once）每次都会查昨天、都会全量刷新
         self.last_previous_day_check: float | None = None
         self.last_full_refresh: float | None = None
+        self.recent_day_checked: dict[date, float] = {}
         self.backfill_pending = 0
         self._failures = 0  # 详情、退款单打开失败的次数，用来判断某天是否抓完整
 
@@ -238,6 +242,25 @@ class OrderCollector:
     def _due(self, last: float | None, minutes: int) -> bool:
         return last is None or time.monotonic() - last >= minutes * 60
 
+    def _due_recent_days(self, today: date, current_days: list[date]) -> list[date]:
+        start_day = date.fromisoformat(self.coverage["start_date"])
+        count = max(1, self.config.recent_days_count)
+        candidates = [
+            today - timedelta(days=i)
+            for i in range(1, count + 1)
+            if (today - timedelta(days=i)) not in current_days and (today - timedelta(days=i)) >= start_day
+        ]
+        due = [
+            d for d in candidates
+            if self._due(self.recent_day_checked.get(d), self.config.previous_day_check_minutes)
+        ]
+        # 从未查过的优先（按日期从近到远），其后按最久未查排序
+        due.sort(key=lambda d: (0 if d not in self.recent_day_checked else 1, self.recent_day_checked.get(d, 0.0), -d.toordinal()))
+        limit = self.config.recent_days_per_active_round
+        if self.config.is_active_now() and count > 1 and limit > 0:
+            due = due[:limit]
+        return due
+
     async def _run_once(self, today_only: bool = False, force_override: bool = False) -> RoundResult:
         result = RoundResult()
         today = date.today()
@@ -247,16 +270,24 @@ class OrderCollector:
             force = force_override
             regular = [today]
         else:
-            check_previous = self._due(self.last_previous_day_check, self.config.previous_day_check_minutes)
+            current_days = [today]
+            if self.config.is_cross_midnight_active():
+                prev = today - timedelta(days=1)
+                if prev >= date.fromisoformat(self.coverage["start_date"]):
+                    current_days.append(prev)
+            due_recent = self._due_recent_days(today, current_days)
+            check_previous = any(d < today for d in current_days + due_recent)
             force = force_override or self._due(self.last_full_refresh, self.config.full_refresh_minutes)
-            regular = [today] + ([today - timedelta(days=1)] if check_previous else [])
+            regular = current_days + due_recent
         if force:
             log.info("本轮不看指纹，重抓检查范围内（%s）所有订单的详情。", "、".join(d.isoformat() for d in regular))
 
-        # 1. 今天（每轮）和昨天（每隔一段时间）
+        # 1. 当天营业日（每次都查）和近 N 天到期兜底日
         for day in regular:
             complete, _ = await self._check_day(day, force, None, result)
             result.days.append(day.isoformat())
+            if not today_only:
+                self.recent_day_checked[day] = time.monotonic()
             if complete:
                 self._mark_complete(day)
 
@@ -269,6 +300,7 @@ class OrderCollector:
                 log.info("补抓 %s（每轮最多 %d 张详情）……", day.isoformat(), self.config.backfill_details_per_round)
                 complete, remaining = await self._check_day(day, False, budget, result)
                 result.backfill_days.append(day.isoformat())
+                self.recent_day_checked[day] = time.monotonic()
                 if complete:
                     self._mark_complete(day)
                     log.info("补抓 %s 完成。", day.isoformat())
@@ -371,16 +403,19 @@ class OrderCollector:
         return found[-1] if found else None
 
     def _needs_fetch(self, kind: str, order_no: str, business_date: str, item: dict, force: bool) -> bool:
-        if force or not self._order_file(business_date, kind, order_no).exists():
+        ob = item.get("orderBase") or {}
+        if force or ob.get("status") == 200 or not self._order_file(business_date, kind, order_no).exists():
             return True
-        return self.state.get(order_no) != fingerprint(item.get("orderBase") or {})
+        return self.state.get(order_no) != fingerprint(ob)
 
     async def _process_order(self, kind: str, order_id: str, order_no: str, business_date: str,
                              item: dict | None, force: bool, result: RoundResult) -> dict | None:
         file = self._order_file(business_date, kind, order_no)
         old = read_json(file)
-        fp = fingerprint(item.get("orderBase") or {}) if item else None
-        if not force and old is not None and fp is not None and self.state.get(order_no) == fp:
+        ob = (item.get("orderBase") or {}) if item else {}
+        fp = fingerprint(ob) if item else None
+        is_unpaid = item is not None and ob.get("status") == 200
+        if not force and not is_unpaid and old is not None and fp is not None and self.state.get(order_no) == fp:
             result.details_skipped += 1
             return old
 
@@ -417,24 +452,32 @@ class OrderCollector:
               detail: dict | None, refunds: list[dict], old: dict | None, result: RoundResult) -> dict:
         norm = changes.normalize(detail, refunds)
         new_digest = changes.digest(norm)
+        new_full_digest = changes.full_digest(detail, refunds)
         now = _now()
         doc = {
             "kind": kind, "list": item, "detail": detail, "refunds": refunds,
             "firstCapturedAt": now, "capturedAt": now, "version": 1, "changed": False, "changes": [],
-            "digest": new_digest,
+            "digest": new_digest, "fullDigest": new_full_digest,
         }
         if old is not None:
             old_norm = changes.normalize(old.get("detail"), old.get("refunds") or [])
             old_digest = old.get("digest") or changes.digest(old_norm)
+            old_full_digest = old.get("fullDigest")
+            old_payload = changes.canonical_payload(old.get("detail"), old.get("refunds") or [])
+            new_payload = changes.canonical_payload(detail, refunds)
+            full_changed = (new_full_digest != old_full_digest) if old_full_digest else bool(changes.full_diff(old_payload, new_payload))
             doc["firstCapturedAt"] = old.get("firstCapturedAt") or old.get("capturedAt") or now
             doc["version"] = old.get("version") or 1
             doc["changes"] = old.get("changes") or []
             doc["changed"] = bool(doc["changes"])
-            if new_digest != old_digest:
+            if new_digest != old_digest or full_changed:
                 described = changes.describe(old_norm, norm)
+                diff = changes.full_diff(old_payload, new_payload)
                 doc["version"] += 1
                 doc["changed"] = True
-                doc["changes"] = doc["changes"] + [{"at": now, "version": doc["version"], "items": described}]
+                doc["changes"] = doc["changes"] + [{
+                    "at": now, "version": doc["version"], "items": described, "diff": diff,
+                }]
                 # 旧版本留底
                 history = file.parent / "history" / f"{file.stem}_v{doc['version'] - 1}.json"
                 write_json(history, old)

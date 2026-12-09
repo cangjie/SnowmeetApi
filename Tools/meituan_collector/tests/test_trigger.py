@@ -50,6 +50,46 @@ class TodayOnlyOrderCollectorTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(collector.last_previous_day_check)
             self.assertIsNone(collector.last_full_refresh)
 
+    async def test_recent_7_days_paced_one_per_active_round_and_all_when_idle(self):
+        with tempfile.TemporaryDirectory() as d:
+            today = date.today()
+            cfg = config_mod.Config(
+                output_dir="out",
+                start_date=(today - timedelta(days=10)).isoformat(),
+                previous_day_check_minutes=10,
+                recent_days_count=7,
+                recent_days_per_active_round=1,
+            )
+            cfg.config_dir = Path(d)
+            collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
+            seen_days: list[date] = []
+
+            async def fake_check_day(day, force, budget, result):
+                seen_days.append(day)
+                return False, 0
+
+            collector._check_day = fake_check_day  # type: ignore[method-assign]
+            collector._pending_days = lambda _today: []  # type: ignore[method-assign]
+            cfg.is_cross_midnight_active = lambda: False  # type: ignore[method-assign]
+
+            # Active round: checks today + 1 due recent day per round
+            cfg.is_active_now = lambda: True  # type: ignore[method-assign]
+            seen_days.clear()
+            res1 = await collector.run_once()
+            self.assertEqual(seen_days, [today, today - timedelta(days=1)])
+            self.assertEqual(len(res1.days), 2)
+
+            seen_days.clear()
+            res2 = await collector.run_once()
+            self.assertEqual(seen_days, [today, today - timedelta(days=2)])
+            self.assertEqual(len(res2.days), 2)
+
+            # Idle round: checks today + all remaining 5 due recent days (d-3..d-7)
+            cfg.is_active_now = lambda: False  # type: ignore[method-assign]
+            seen_days.clear()
+            await collector.run_once()
+            self.assertEqual(seen_days, [today] + [today - timedelta(days=i) for i in range(3, 8)])
+
 
 class TriggerServerTest(unittest.IsolatedAsyncioTestCase):
     def test_non_loopback_requires_token(self):

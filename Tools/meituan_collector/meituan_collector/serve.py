@@ -128,6 +128,7 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                     continue
                 if trigger is not None:
                     trigger.round_running = True
+                round_start = loop.time()
                 try:
                     async with locks.holding_round(config.out):
                         await _one_round(session, main, orders, state, trigger=trigger)
@@ -138,7 +139,7 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                 # 有待补抓的日子时，非营业时段也按短间隔跑，尽快补完
                 busy = config.is_active_now() or orders.backfill_pending > 0
                 minutes = config.interval_minutes if busy else config.idle_interval_minutes
-                next_run = loop.time() + minutes * 60
+                next_run = max(loop.time() + 5.0, round_start + minutes * 60)
             await _wait_or_trigger(closed, trigger, 5.0)
         log.warning("浏览器窗口被关闭，常驻结束。")
         return 1  # 非 0 退出，让计划任务/启动项把它重新拉起来
