@@ -1,8 +1,10 @@
 """命令行入口：python -m meituan_collector <命令>
 
   serve [--record]                 常驻：浏览器一直开着并保持登录，按间隔自动抓取（部署用这个）
-  once [--dishes | --dishes-only] [--trace]
+  once [--dishes | --dishes-only] [--today-only] [--force] [--trace]
                                    抓一轮当天订单和详情；菜品档案每天抓一次（--dishes 强制重抓）
+  trigger [--force] [--no-wait] [--status]
+                                   向常驻服务发送触发：立刻抓一轮今天订单（或查询状态）
   cmd <命令> [参数] [--page N]     操作常驻浏览器：pages / goto / click / click-css / fill-css / press /
                                    text / shot / eval / frames / close-page
   probe [--no-browser]             连通性自检，结果保存在 out/probe/
@@ -16,10 +18,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 
-from . import commands, config as config_mod, locks, probe
+from . import commands, config as config_mod, locks, probe, trigger
 from .browser import BrowserSession
 from .log import init as init_log, log
 from .orders import OrderCollector
@@ -37,7 +40,10 @@ async def _once(cfg, sanitizer, args) -> int:
         if not await session.ensure_logged_in():
             return 1
         async with locks.holding_round(cfg.out):  # 和常驻程序的一轮互斥
-            warnings = await run_round(session, OrderCollector(session), args.dishes, args.dishes_only)
+            warnings, _ = await run_round(
+                session, OrderCollector(session), args.dishes, args.dishes_only,
+                today_only=args.today_only, force=args.force,
+            )
         if args.trace:
             await session.context.tracing.stop()
         return 0 if not warnings else 3
@@ -98,7 +104,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("once")
     p.add_argument("--dishes", action="store_true")
     p.add_argument("--dishes-only", action="store_true")
+    p.add_argument("--today-only", action="store_true")
+    p.add_argument("--force", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p = sub.add_parser("trigger")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--no-wait", action="store_true")
+    p.add_argument("--status", action="store_true")
     p = sub.add_parser("cmd")
     p.add_argument("--page", type=int, default=0)
     p.add_argument("args", nargs=argparse.REMAINDER)
@@ -125,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(serve(cfg, sanitizer, args.record))
         if args.command == "once":
             return asyncio.run(_once(cfg, sanitizer, args))
+        if args.command == "trigger":
+            code, payload = trigger.send_trigger(
+                cfg, force=args.force, wait=not args.no_wait, status_only=args.status)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if 200 <= code < 300 else 1
         if args.command == "cmd":
             return asyncio.run(commands.run(cfg, sanitizer, args.args, args.page))
         if args.command == "probe":

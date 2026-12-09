@@ -415,6 +415,7 @@ config.sqlServer
 config.fnbAlertReceivers
 config.meituanCollectorToken
 config.meituanCollectorNotify
+config.meituanCollectorTrigger
 config.backupAlertToken
 config.backupAlertReceivers
 meituan_collector_state.json

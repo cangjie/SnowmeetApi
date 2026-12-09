@@ -1,0 +1,162 @@
+using System;
+using System.IO;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace SnowmeetApi.Services.Fnb
+{
+    /// <summary>
+    /// 向美团管家采集机内网触发接口发送指令（POST /trigger/today、GET /status）。
+    /// 配置文件：工作目录下 config.meituanCollectorTrigger（不进 git），格式 {"url":"http://172.31.40.36:9223","token":"..."}。
+    /// </summary>
+    public sealed class MeituanCollectorTriggerClient
+    {
+        public sealed class TriggerConfig
+        {
+            public string? url { get; set; }
+            public string? token { get; set; }
+        }
+
+        public sealed class TriggerResult
+        {
+            public bool Ok { get; set; }
+            public int StatusCode { get; set; }
+            public string? Error { get; set; }
+            public object? Data { get; set; }
+        }
+
+        static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+        readonly HttpClient _http;
+        readonly Func<TriggerConfig?> _configProvider;
+
+        public MeituanCollectorTriggerClient() : this(SharedHttp, ReadConfig) { }
+
+        public MeituanCollectorTriggerClient(HttpClient http, Func<TriggerConfig?> configProvider)
+        {
+            _http = http ?? throw new ArgumentNullException(nameof(http));
+            _configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
+        }
+
+        public static TriggerConfig? ReadConfig()
+        {
+            try
+            {
+                string path = Path.Combine(Util.workingPath, "config.meituanCollectorTrigger");
+                if (!File.Exists(path)) return null;
+                string raw = File.ReadAllText(path).Trim();
+                if (raw.Length == 0) return null;
+                return JsonConvert.DeserializeObject<TriggerConfig>(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default)
+        {
+            string qs = $"wait={(wait ? "1" : "0")}&force={(force ? "1" : "0")}";
+            TimeSpan timeout = wait ? TimeSpan.FromSeconds(250) : TimeSpan.FromSeconds(15);
+            return SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", timeout, ct);
+        }
+
+        public Task<TriggerResult> GetStatusAsync(CancellationToken ct = default)
+        {
+            return SendAsync(HttpMethod.Get, "/status", TimeSpan.FromSeconds(10), ct);
+        }
+
+        async Task<TriggerResult> SendAsync(HttpMethod method, string pathAndQuery, TimeSpan timeout, CancellationToken ct)
+        {
+            var cfg = _configProvider();
+            string? baseUrl = cfg?.url?.Trim();
+            string? token = cfg?.token?.Trim();
+            if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(token))
+            {
+                return new TriggerResult
+                {
+                    Ok = false,
+                    StatusCode = 0,
+                    Error = "未配置采集机触发地址或令牌（config.meituanCollectorTrigger）"
+                };
+            }
+
+            if (!Uri.TryCreate(baseUrl.TrimEnd('/') + pathAndQuery, UriKind.Absolute, out var uri))
+            {
+                return new TriggerResult
+                {
+                    Ok = false,
+                    StatusCode = 0,
+                    Error = "采集机触发地址格式无效"
+                };
+            }
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            using var req = new HttpRequestMessage(method, uri);
+            req.Headers.TryAddWithoutValidation("X-Trigger-Token", token);
+
+            try
+            {
+                using var resp = await _http.SendAsync(req, cts.Token);
+                string body = await resp.Content.ReadAsStringAsync(cts.Token);
+                object? parsed = TryParseBody(body, out var errorFromJson);
+                if (resp.IsSuccessStatusCode)
+                {
+                    return new TriggerResult
+                    {
+                        Ok = true,
+                        StatusCode = (int)resp.StatusCode,
+                        Data = parsed
+                    };
+                }
+                return new TriggerResult
+                {
+                    Ok = false,
+                    StatusCode = (int)resp.StatusCode,
+                    Error = errorFromJson ?? $"采集机返回异常（HTTP {(int)resp.StatusCode}）",
+                    Data = parsed
+                };
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return new TriggerResult
+                {
+                    Ok = false,
+                    StatusCode = 0,
+                    Error = "连接采集机超时，请检查内网连通性和安全组 9223 端口"
+                };
+            }
+            catch (HttpRequestException ex)
+            {
+                return new TriggerResult
+                {
+                    Ok = false,
+                    StatusCode = 0,
+                    Error = $"无法连接采集机：{ex.Message}"
+                };
+            }
+        }
+
+        static object? TryParseBody(string body, out string? error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(body)) return null;
+            try
+            {
+                var token = JToken.Parse(body);
+                if (token is JObject obj)
+                {
+                    error = obj.Value<string>("message") ?? obj.Value<string>("error");
+                }
+                return token;
+            }
+            catch
+            {
+                return body;
+            }
+        }
+    }
+}

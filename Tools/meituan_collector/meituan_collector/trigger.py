@@ -1,0 +1,268 @@
+"""本地/内网 HTTP 触发接口：让外部命令或服务立刻触发一轮「仅抓今天」的订单采集。"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from http import HTTPStatus
+from typing import Any
+
+from .config import Config
+from .log import log
+
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+DEFAULT_WAIT_TIMEOUT = 240.0
+MAX_HEADER_BYTES = 64 * 1024
+MAX_BODY_BYTES = 64 * 1024
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _round_summary(result: Any, warnings: list[str], ok: bool = True, error: str | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "ok": ok,
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if result is not None:
+        data.update({
+            "days": list(result.days),
+            "backfill_days": list(result.backfill_days),
+            "orders": result.orders,
+            "details_fetched": result.details_fetched,
+            "details_skipped": result.details_skipped,
+            "changed": result.changed,
+            "refunds_seen": result.refunds_seen,
+            "backfill_pending": result.backfill_pending,
+        })
+    if warnings:
+        data["warnings"] = list(warnings)
+    if error:
+        data["error"] = error
+    return data
+
+
+class TriggerServer:
+    """轻量 asyncio HTTP 服务，支持 GET /status 与 POST /trigger/today。"""
+
+    def __init__(self, host: str, port: int, token: str | None = None, wait_timeout: float = DEFAULT_WAIT_TIMEOUT):
+        if host not in LOOPBACK_HOSTS and not token:
+            raise ValueError(f"非本机监听地址（{host}）必须配置 trigger_token。")
+        self.host = host
+        self.port = port
+        self.token = token or ""
+        self.wait_timeout = wait_timeout
+        self.wakeup = asyncio.Event()
+        self.round_running = False
+        self.waiting_login = False
+        self.backfill_pending = 0
+        self.last_round: dict[str, Any] | None = None
+        self.last_trigger: dict[str, Any] | None = None
+        self._pending = False
+        self._pending_force = False
+        self._waiters: list[asyncio.Future[dict[str, Any]]] = []
+        self._server: asyncio.base_events.Server | None = None
+
+    @property
+    def bound_port(self) -> int:
+        if self._server and self._server.sockets:
+            return int(self._server.sockets[0].getsockname()[1])
+        return self.port
+
+    def has_pending(self) -> bool:
+        return self._pending
+
+    def queue(self, force: bool = False) -> asyncio.Future[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending = True
+        self._pending_force = self._pending_force or force
+        self._waiters.append(fut)
+        self.wakeup.set()
+        return fut
+
+    def pop_pending(self) -> tuple[bool, bool, list[asyncio.Future[dict[str, Any]]]]:
+        self.wakeup.clear()
+        if not self._pending:
+            return False, False, []
+        force = self._pending_force
+        waiters = list(self._waiters)
+        self._pending = False
+        self._pending_force = False
+        self._waiters.clear()
+        return True, force, waiters
+
+    def finish(self, waiters: list[asyncio.Future[dict[str, Any]]], summary: dict[str, Any]) -> None:
+        self.last_trigger = summary
+        for fut in waiters:
+            if not fut.done():
+                fut.set_result(summary)
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, self.host, self.port)
+        log.info("触发接口已监听 http://%s:%d（POST /trigger/today、GET /status）。", self.host, self.bound_port)
+
+    async def stop(self) -> None:
+        for fut in self._waiters:
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "server_stopped"})
+        self._waiters.clear()
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    def _authorized(self, headers: dict[str, str]) -> bool:
+        if not self.token:
+            return True
+        given = headers.get("x-trigger-token", "")
+        if not given:
+            auth = headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                given = auth[7:].strip()
+        if not given:
+            return False
+        return hmac.compare_digest(self.token.encode("utf-8"), given.encode("utf-8"))
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            try:
+                raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, ConnectionError):
+                return
+            if len(raw_head) > MAX_HEADER_BYTES:
+                await self._send_json(writer, 431, {"ok": False, "error": "headers_too_large"})
+                return
+            lines = raw_head.decode("latin-1").split("\r\n")
+            request_line = lines[0].split(" ")
+            if len(request_line) < 2:
+                await self._send_json(writer, 400, {"ok": False, "error": "bad_request"})
+                return
+            method, target = request_line[0].upper(), request_line[1]
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            content_len = int(headers.get("content-length") or "0") if headers.get("content-length", "").isdigit() else 0
+            if content_len > MAX_BODY_BYTES:
+                await self._send_json(writer, 413, {"ok": False, "error": "body_too_large"})
+                return
+            if content_len > 0:
+                await asyncio.wait_for(reader.readexactly(content_len), timeout=10)
+
+            if not self._authorized(headers):
+                await self._send_json(writer, 401, {"ok": False, "error": "unauthorized"})
+                return
+
+            parsed = urllib.parse.urlsplit(target)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/status":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                await self._send_json(writer, 200, {
+                    "ok": True,
+                    "round_running": self.round_running,
+                    "waiting_login": self.waiting_login,
+                    "pending_trigger": self._pending,
+                    "backfill_pending": self.backfill_pending,
+                    "last_round": self.last_round,
+                    "last_trigger": self.last_trigger,
+                })
+                return
+
+            if path == "/trigger/today":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                if self.waiting_login:
+                    await self._send_json(writer, 503, {
+                        "ok": False,
+                        "error": "waiting_login",
+                        "message": "美团管家未登录，正在等待人工登录。",
+                    })
+                    return
+                wait = _truthy(query.get("wait", ["0"])[0])
+                force = _truthy(query.get("force", ["0"])[0])
+                fut = self.queue(force=force)
+                if not wait:
+                    await self._send_json(writer, 202, {
+                        "ok": True,
+                        "status": "queued",
+                        "force": force,
+                        "round_running": self.round_running,
+                    })
+                    return
+                try:
+                    summary = await asyncio.wait_for(asyncio.shield(fut), timeout=self.wait_timeout)
+                except TimeoutError:
+                    await self._send_json(writer, 504, {
+                        "ok": False,
+                        "error": "timeout",
+                        "message": "触发已入队或正在执行，等待结果超时。",
+                    })
+                    return
+                status = 503 if summary.get("error") == "need_login" else 200
+                await self._send_json(writer, status, summary)
+                return
+
+            await self._send_json(writer, 404, {"ok": False, "error": "not_found"})
+        except Exception as e:
+            log.warning("处理触发请求出错：%r", e)
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _send_json(writer: asyncio.StreamWriter, status_code: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        phrase = HTTPStatus(status_code).phrase
+        head = (
+            f"HTTP/1.1 {status_code} {phrase}\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+
+def send_trigger(config: Config, force: bool = False, wait: bool = True,
+                 status_only: bool = False, timeout: float = DEFAULT_WAIT_TIMEOUT + 10) -> tuple[int, dict[str, Any]]:
+    """命令行向常驻服务的 trigger_port 发送请求，返回 (HTTP 状态码, JSON 字典)。"""
+    if not config.trigger_port:
+        raise RuntimeError("配置里没有开启 trigger_port，请先在 collector.json 设置 trigger_port（如 9223）。")
+    host = "127.0.0.1" if config.trigger_host in ("0.0.0.0", "::", "") else config.trigger_host
+    if status_only:
+        url = f"http://{host}:{config.trigger_port}/status"
+        method = "GET"
+    else:
+        qs = urllib.parse.urlencode({"wait": "1" if wait else "0", "force": "1" if force else "0"})
+        url = f"http://{host}:{config.trigger_port}/trigger/today?{qs}"
+        method = "POST"
+    headers = {}
+    if config.trigger_token:
+        headers["X-Trigger-Token"] = config.trigger_token
+    req = urllib.request.Request(url, data=b"" if method == "POST" else None, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"ok": False, "error": f"http_{e.code}", "body": raw}

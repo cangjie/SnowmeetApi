@@ -30,5 +30,10 @@
   // 心跳上报：登录失效、电脑停机时由服务器发企业微信提醒（企业微信有 IP 白名单，只能从服务器发）。
   // server_token 找管理员要（与服务器上 config.meituanCollectorToken 一致）；留空则不上报、也不会有提醒。
   "server_url": "https://mini.snowmeet.top",
-  "server_token": ""
+  "server_token": "",
+  // 本地/内网 HTTP 触发接口（用于立即抓一轮当天订单）；trigger_port 为 null 时不启用。
+  // 非本机监听地址（如 0.0.0.0 或内网 IP）时必须设置 trigger_token。
+  "trigger_host": "127.0.0.1",
+  "trigger_port": null,
+  "trigger_token": null
 }

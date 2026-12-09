@@ -228,23 +228,28 @@ class OrderCollector:
         self.backfill_pending = 0
         self._failures = 0  # 详情、退款单打开失败的次数，用来判断某天是否抓完整
 
-    async def run_once(self) -> RoundResult:
+    async def run_once(self, today_only: bool = False, force: bool = False) -> RoundResult:
         self.session.listeners.append(self._save_dictionaries)
         try:
-            return await self._run_once()
+            return await self._run_once(today_only=today_only, force_override=force)
         finally:
             self.session.listeners.remove(self._save_dictionaries)
 
     def _due(self, last: float | None, minutes: int) -> bool:
         return last is None or time.monotonic() - last >= minutes * 60
 
-    async def _run_once(self) -> RoundResult:
+    async def _run_once(self, today_only: bool = False, force_override: bool = False) -> RoundResult:
         result = RoundResult()
         today = date.today()
         self._load_coverage(today)
-        check_previous = self._due(self.last_previous_day_check, self.config.previous_day_check_minutes)
-        force = self._due(self.last_full_refresh, self.config.full_refresh_minutes)
-        regular = [today] + ([today - timedelta(days=1)] if check_previous else [])
+        if today_only:
+            check_previous = False
+            force = force_override
+            regular = [today]
+        else:
+            check_previous = self._due(self.last_previous_day_check, self.config.previous_day_check_minutes)
+            force = force_override or self._due(self.last_full_refresh, self.config.full_refresh_minutes)
+            regular = [today] + ([today - timedelta(days=1)] if check_previous else [])
         if force:
             log.info("本轮不看指纹，重抓检查范围内（%s）所有订单的详情。", "、".join(d.isoformat() for d in regular))
 
@@ -255,27 +260,29 @@ class OrderCollector:
             if complete:
                 self._mark_complete(day)
 
-        # 2. 补抓：start_date 起没抓完整的日子，从早到晚，一天补完再补下一天
-        budget = [self.config.backfill_details_per_round]
-        for day in self._pending_days(today):
-            if budget[0] <= 0:
+        # 2. 补抓：start_date 起没抓完整的日子，从早到晚，一天补完再补下一天（仅当天触发模式跳过补抓）
+        if not today_only:
+            budget = [self.config.backfill_details_per_round]
+            for day in self._pending_days(today):
+                if budget[0] <= 0:
+                    break
+                log.info("补抓 %s（每轮最多 %d 张详情）……", day.isoformat(), self.config.backfill_details_per_round)
+                complete, remaining = await self._check_day(day, False, budget, result)
+                result.backfill_days.append(day.isoformat())
+                if complete:
+                    self._mark_complete(day)
+                    log.info("补抓 %s 完成。", day.isoformat())
+                    continue
+                if remaining:
+                    log.info("补抓 %s：还剩 %d 张详情，下一轮继续。", day.isoformat(), remaining)
                 break
-            log.info("补抓 %s（每轮最多 %d 张详情）……", day.isoformat(), self.config.backfill_details_per_round)
-            complete, remaining = await self._check_day(day, False, budget, result)
-            result.backfill_days.append(day.isoformat())
-            if complete:
-                self._mark_complete(day)
-                log.info("补抓 %s 完成。", day.isoformat())
-                continue
-            if remaining:
-                log.info("补抓 %s：还剩 %d 张详情，下一轮继续。", day.isoformat(), remaining)
-            break
         result.backfill_pending = self.backfill_pending = len(self._pending_days(today))
 
-        if check_previous:
-            self.last_previous_day_check = time.monotonic()
-        if force:
-            self.last_full_refresh = time.monotonic()
+        if not today_only:
+            if check_previous:
+                self.last_previous_day_check = time.monotonic()
+            if force:
+                self.last_full_refresh = time.monotonic()
         return result
 
     async def _check_day(self, day: date, force: bool, budget: list[int] | None,

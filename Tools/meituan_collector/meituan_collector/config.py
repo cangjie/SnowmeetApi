@@ -57,6 +57,10 @@ class Config:
     # server_token 与服务器工作目录 config.meituanCollectorToken 的内容一致；留空则不上报。
     server_url: str = "https://mini.snowmeet.top"
     server_token: str | None = None
+    # 本地/内网触发服务（POST /trigger/today、GET /status）；trigger_port 为空时不启用。
+    trigger_host: str = "127.0.0.1"
+    trigger_port: int | None = None
+    trigger_token: str | None = None
 
     config_dir: Path = field(default=Path.cwd(), repr=False)
 
