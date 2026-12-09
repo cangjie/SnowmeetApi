@@ -167,6 +167,9 @@ namespace SnowmeetApi.Models
         public List<RestaurantOrder> restaurantLines { get; set; } = new();
         [NotMapped]
         public MeituanOrderListSummary? meituanSummary { get; set; }
+        [NotMapped]
+        public bool hasRestaurantVoucher => (discounts ?? new List<Discount>())
+            .Any(d => d.valid == 1 && (d.biz_type ?? "").Trim() == SnowmeetApi.Services.RestaurantVoucherService.DiscountType);
         public List<OrderPayment>? payments { get; set; } = new List<OrderPayment>();
         public List<OrderPaymentRefund>? refunds { get; set; } = new List<OrderPaymentRefund>();
         //public List<PaymentShare>? shares { get; set; } = new List<PaymentShare>();

@@ -102,6 +102,7 @@ namespace SnowmeetApi.Models
         public decimal totalDiscount { get; set; }
         public decimal totalAmountDiff { get; set; }
         public bool hasAmountDiff { get; set; }
+        public bool hasGift { get; set; }
         public List<string> matchTiers { get; set; } = new();
     }
 }

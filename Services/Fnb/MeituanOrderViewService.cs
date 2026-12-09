@@ -187,6 +187,23 @@ namespace SnowmeetApi.Services.Fnb
             return new ParsedDetail(peopleCount, dishes, discounts, normalCount, returnedCount);
         }
 
+        public static bool HasGiftInLatestJson(string? latestJson)
+        {
+            if (string.IsNullOrWhiteSpace(latestJson)) return false;
+            try
+            {
+                using var doc = JsonDocument.Parse(latestJson);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                    !doc.RootElement.TryGetProperty("detail", out var detailEl))
+                    return false;
+                return ParseDetail(detailEl).Dishes.Any(d => d.isGift);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public async Task<Dictionary<int, MeituanOrderListSummary>> GetListSummariesAsync(
             IEnumerable<int> orderIds,
             CancellationToken ct = default)
@@ -228,6 +245,7 @@ namespace SnowmeetApi.Services.Fnb
                     totalDiscount = decimal.Round(distinctOrders.Sum(o => o.discount), 2),
                     totalAmountDiff = decimal.Round(totalDiff, 2),
                     hasAmountDiff = linkRows.Any(l => Math.Abs(l.amount_diff) > 0.01m),
+                    hasGift = distinctOrders.Any(o => HasGiftInLatestJson(o.latest_json)),
                     matchTiers = linkRows.Select(l => l.match_tier).Where(t => !string.IsNullOrWhiteSpace(t)).Distinct().ToList()
                 };
             }

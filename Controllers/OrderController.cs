@@ -1275,7 +1275,7 @@ namespace SnowmeetApi.Controllers
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? rentStatus = null,
             string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null,
-            bool? hasDeposit = null)
+            bool? hasDeposit = null, bool? hasMeituanGift = null, bool? hasVoucher = null)
         {
             shop = shop == null ? null : Util.UrlDecode(shop);
             if (crossShopOnly && string.IsNullOrWhiteSpace(shop)) shop = null;
@@ -1359,6 +1359,19 @@ namespace SnowmeetApi.Controllers
             {
                 filtered = OrderQueryRules.ExcludeUnpaidSelfServiceCardOrders(filtered);
             }
+            if (hasVoucher != null)
+            {
+                filtered = filtered.Where(o => ((o.discounts ?? new List<Discount>())
+                    .Any(d => d.valid == 1 && (d.biz_type ?? "").Trim() == RestaurantVoucherService.DiscountType)) == hasVoucher.Value).ToList();
+            }
+            Dictionary<int, MeituanOrderListSummary>? prefetchedMeituanSummaries = null;
+            if (type == "餐饮" && hasMeituanGift != null && filtered.Count > 0)
+            {
+                prefetchedMeituanSummaries = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(_db)
+                    .GetListSummariesAsync(filtered.Select(o => o.id));
+                filtered = filtered.Where(o =>
+                    (prefetchedMeituanSummaries.TryGetValue(o.id, out var ms) && ms.hasGift) == hasMeituanGift.Value).ToList();
+            }
             PagedOrderResult result = PagedOrderResult.Create(filtered, pageIndex, pageSize, type == "养护");
             result.depositFilterApplied = hasDeposit != null ? true : null;
             if (type == "餐饮")
@@ -1406,7 +1419,8 @@ namespace SnowmeetApi.Controllers
                 var lines = await _db.restaurantOrder.AsNoTracking().Where(r => pagedIds.Contains(r.order_id) && !r.deleted)
                     .OrderByDescending(r => r.is_original).ThenBy(r => r.id).ToListAsync();
                 var linesByOrder = lines.ToLookup(r => r.order_id);
-                var meituanSummaries = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(_db).GetListSummariesAsync(pagedIds);
+                var meituanSummaries = prefetchedMeituanSummaries
+                    ?? await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(_db).GetListSummariesAsync(pagedIds);
                 foreach (var order in paged)
                 {
                     order.restaurantLines = linesByOrder[order.id].ToList();

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using SnowmeetApi.Controllers;
 using SnowmeetApi.Controllers.Fnb;
 using SnowmeetApi.Models;
 using SnowmeetApi.Services.Fnb;
@@ -203,8 +204,10 @@ public class MeituanOrderViewTests
 
         Assert.True(summaries.ContainsKey(74190));
         Assert.False(summaries[74190].hasAmountDiff);
+        Assert.False(summaries[74190].hasGift);
         Assert.Equal("已结账", summaries[74190].firstStatusName);
         Assert.Equal(250m, summaries[74190].totalPayed);
+        Assert.True(MeituanOrderViewService.HasGiftInLatestJson("""{"detail":{"itemList":[{"name":"毛豆","price":100,"actualPrice":0,"totalPrice":0,"status":2}]}}"""));
 
         Assert.True(summaries[74191].hasAmountDiff);
         Assert.Equal(12.50m, summaries[74191].totalAmountDiff);
@@ -316,5 +319,120 @@ public class MeituanOrderViewTests
         Assert.Equal(0, errPayload.code);
         Assert.False(errPayload.data.collectorOnline);
         Assert.Contains("无法连接采集机", errPayload.data.message);
+    }
+
+    [Fact]
+    public async Task PagedRestaurantOrders_FiltersByHasMeituanGiftAndHasVoucher()
+    {
+        await using var f = await CoachFixture.Create();
+        var db = f.NewContext();
+        var today = DateTime.Today.AddHours(19);
+
+        var oGift = new SnowmeetApi.Models.Order
+        {
+            code = "QJ_CY_GIFT",
+            shop = "多呆一会儿吧",
+            type = "餐饮",
+            order_source = RestaurantOrder.OrderSource,
+            biz_date = DateTime.Today,
+            total_amount = 100,
+            valid = 1,
+            dealed = 1,
+            staff_id = 10,
+            create_date = today
+        };
+        var oVoucher = new SnowmeetApi.Models.Order
+        {
+            code = "QJ_CY_VOUCHER",
+            shop = "多呆一会儿吧",
+            type = "餐饮",
+            order_source = RestaurantOrder.OrderSource,
+            biz_date = DateTime.Today,
+            total_amount = 200,
+            valid = 1,
+            dealed = 1,
+            staff_id = 10,
+            create_date = today.AddMinutes(5)
+        };
+        db.order.AddRange(oGift, oVoucher);
+        await db.SaveChangesAsync();
+
+        db.orderPayment.AddRange(
+            new OrderPayment { order_id = oGift.id, amount = 100, pay_method = "微信支付", status = "支付成功", valid = 1, staff_id = 10, paid_date = today, create_date = today },
+            new OrderPayment { order_id = oVoucher.id, amount = 200, pay_method = "微信支付", status = "支付成功", valid = 1, staff_id = 9, paid_date = today, create_date = today });
+        db.discount.Add(new Discount { order_id = oVoucher.id, biz_type = "餐饮券", amount = 0, valid = 1, ticket_code = "T001", create_date = today });
+
+        var mtGift = new MeituanOrder
+        {
+            order_no = "MT_GIFT_1",
+            meituan_order_id = "G1",
+            business_date = DateTime.Today,
+            kind = "店内",
+            status = 300,
+            status_name = "已结账",
+            raw_table_name = "【厅1】",
+            table_no = "厅1",
+            amount = 110,
+            receivable = 100,
+            payed = 100,
+            discount = 10,
+            latest_json = """{"detail":{"orderBase":{},"itemList":[{"name":"毛豆","price":1000,"actualPrice":0,"totalPrice":0,"status":2,"count":1}]}}"""
+        };
+        var mtNormal = new MeituanOrder
+        {
+            order_no = "MT_NORM_1",
+            meituan_order_id = "N1",
+            business_date = DateTime.Today,
+            kind = "店内",
+            status = 300,
+            status_name = "已结账",
+            raw_table_name = "【厅2】",
+            table_no = "厅2",
+            amount = 200,
+            receivable = 200,
+            payed = 200,
+            discount = 0,
+            latest_json = """{"detail":{"orderBase":{},"itemList":[{"name":"锅包肉","price":6500,"actualPrice":6500,"totalPrice":6500,"status":2,"count":1}]}}"""
+        };
+        db.meituanOrder.AddRange(mtGift, mtNormal);
+        await db.SaveChangesAsync();
+        db.meituanOrderLink.AddRange(
+            new MeituanOrderLink { meituan_order_id = mtGift.id, meituan_order_no = mtGift.order_no, order_id = oGift.id, restaurant_order_id = 1, match_tier = "L1", active = true },
+            new MeituanOrderLink { meituan_order_id = mtNormal.id, meituan_order_no = mtNormal.order_no, order_id = oVoucher.id, restaurant_order_id = 2, match_tier = "L1", active = true });
+        await db.SaveChangesAsync();
+
+        var ctrl = new OrderController(f.NewContext(), f.Config, new HttpContextAccessor())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+
+        async Task<OrderController.PagedOrderResult> Query(bool? gift, bool? voucher)
+        {
+            var res = await ctrl.GetOrdersByStaffPaged(
+                orderId: null, shop: "多呆一会儿吧", type: "餐饮", subType: null,
+                startDate: DateTime.Today, endDate: DateTime.Today, sessionKey: "session-7",
+                payOption: null, hasMeituanGift: gift, hasVoucher: voucher, pageIndex: 1, pageSize: 20);
+            var ok = Assert.IsType<OkObjectResult>(res.Result);
+            var api = Assert.IsType<ApiResult<OrderController.PagedOrderResult>>(ok.Value);
+            return api.data;
+        }
+
+        var giftOnly = await Query(true, null);
+        var gItem = Assert.Single(giftOnly.items);
+        Assert.Equal("QJ_CY_GIFT", gItem.code);
+        Assert.True(gItem.meituanSummary?.hasGift);
+        Assert.False(gItem.hasRestaurantVoucher);
+        Assert.Equal(100m, giftOnly.restaurantPaidAmount);
+
+        var voucherOnly = await Query(null, true);
+        var vItem = Assert.Single(voucherOnly.items);
+        Assert.Equal("QJ_CY_VOUCHER", vItem.code);
+        Assert.True(vItem.hasRestaurantVoucher);
+        Assert.False(vItem.meituanSummary?.hasGift);
+        Assert.Equal(200m, voucherOnly.restaurantPaidAmount);
+
+        var noGiftVoucher = await Query(false, false);
+        Assert.Empty(noGiftVoucher.items);
+        Assert.Equal(0m, noGiftVoucher.restaurantPaidAmount);
     }
 }
