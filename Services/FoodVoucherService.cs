@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using System.Threading;
@@ -53,6 +54,182 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     }
 
     /// <summary>
+    /// 查询本订单实际赠送给顾客的全部有效优惠券（含餐券 24、养护完成赠送 16、开板刮蜡券 20 等）。
+    /// 不包含本单核销抵扣掉的券（consumedTicketCodes）。
+    /// </summary>
+    public async Task<List<GrantedCouponSummary>> GetOrderGrantedCouponsAsync(int orderId,
+        IEnumerable<int>? careIds = null, IEnumerable<string>? consumedTicketCodes = null)
+    {
+        List<int> careIdList;
+        if (careIds != null)
+        {
+            careIdList = careIds.Where(id => id > 0).Distinct().ToList();
+        }
+        else
+        {
+            careIdList = await db.care.AsNoTracking()
+                .Where(c => c.order_id == orderId && c.valid == 1)
+                .Select(c => c.id)
+                .ToListAsync();
+        }
+
+        var consumed = (consumedTicketCodes ?? Array.Empty<string>())
+            .Select(c => (c ?? "").Trim())
+            .Where(c => c != "")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var orderTickets = await db.ticket.AsNoTracking()
+            .Where(t => t.valid == 1 && t.order_id == orderId
+                && (t.template_id == FoodVoucherRules.TemplateId || t.channel == "订单赠券"))
+            .ToListAsync();
+
+        var careTickets = careIdList.Count == 0
+            ? new System.Collections.Generic.List<Ticket>()
+            : await db.ticket.AsNoTracking()
+                .Where(t => t.valid == 1 && t.biz_type == "养护" && t.biz_id != null
+                    && careIdList.Contains(t.biz_id.Value)
+                    && ((t.template_id == 16 && t.create_memo == "养护完成赠送")
+                        || t.template_id == CareSealRules.SealTicketTemplateId))
+                .ToListAsync();
+
+        var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return orderTickets.Concat(careTickets)
+            .Where(t =>
+            {
+                var code = (t.code ?? "").Trim();
+                return code != "" && !consumed.Contains(code) && seen.Add(code);
+            })
+            .OrderBy(t => t.template_id == FoodVoucherRules.TemplateId ? 0 : 1)
+            .ThenBy(t => t.create_date)
+            .Select(t => new GrantedCouponSummary
+            {
+                templateId = t.template_id,
+                code = (t.code ?? "").Trim(),
+                name = (t.name ?? "").Trim(),
+                bizType = (t.biz_type ?? "").Trim(),
+                hint = t.template_id switch
+                {
+                    FoodVoucherRules.TemplateId => "可在多呆一会儿吧消费核销",
+                    CareSealRules.SealTicketTemplateId => "下雪季开板刮蜡使用",
+                    16 => "下次养护抵扣或转赠好友",
+                    _ => "在「我的 → 优惠券」中查看使用"
+                },
+                expireDate = t.expire_date
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// 批量判定订单列表中哪些订单实际赠送过有效优惠券（用于养护 / 租赁订单列表的「赠」标签与筛选）。
+    /// 口径与 GetOrderGrantedCouponsAsync 一致，分片查询避免超过 SQL Server 2100 参数上限。
+    /// </summary>
+    public async Task<HashSet<int>> GetOrderIdsWithGrantedCouponsAsync(IEnumerable<Models.Order> orders)
+    {
+        var result = new HashSet<int>();
+        var orderList = (orders ?? Array.Empty<Models.Order>()).Where(o => o != null && o.id > 0).ToList();
+        if (orderList.Count == 0)
+        {
+            return result;
+        }
+
+        var orderIds = orderList.Select(o => o.id).Distinct().ToList();
+        var consumedByOrder = new Dictionary<int, HashSet<string>>();
+        var careToOrder = new Dictionary<int, int>();
+        var needLoadCareOrderIds = new List<int>();
+
+        foreach (var order in orderList)
+        {
+            if (order.cares != null && order.cares.Count > 0)
+            {
+                foreach (var care in order.cares)
+                {
+                    if (care.valid == 1 && care.id > 0)
+                    {
+                        careToOrder[care.id] = order.id;
+                    }
+                    var usedCode = (care.ticket_code ?? "").Trim();
+                    if (usedCode != "")
+                    {
+                        if (!consumedByOrder.TryGetValue(order.id, out var set))
+                        {
+                            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            consumedByOrder[order.id] = set;
+                        }
+                        set.Add(usedCode);
+                    }
+                }
+            }
+            else if (order.type == "养护")
+            {
+                needLoadCareOrderIds.Add(order.id);
+            }
+        }
+
+        const int ChunkSize = 500;
+        for (int i = 0; i < needLoadCareOrderIds.Count; i += ChunkSize)
+        {
+            var chunk = needLoadCareOrderIds.Skip(i).Take(ChunkSize).ToList();
+            var rows = await db.care.AsNoTracking()
+                .Where(c => c.valid == 1 && c.order_id != null && chunk.Contains(c.order_id.Value))
+                .Select(c => new { c.id, OrderId = c.order_id!.Value, c.ticket_code })
+                .ToListAsync();
+            foreach (var row in rows)
+            {
+                careToOrder[row.id] = row.OrderId;
+                var usedCode = (row.ticket_code ?? "").Trim();
+                if (usedCode != "")
+                {
+                    if (!consumedByOrder.TryGetValue(row.OrderId, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        consumedByOrder[row.OrderId] = set;
+                    }
+                    set.Add(usedCode);
+                }
+            }
+        }
+
+        for (int i = 0; i < orderIds.Count; i += ChunkSize)
+        {
+            var chunk = orderIds.Skip(i).Take(ChunkSize).ToList();
+            var rows = await db.ticket.AsNoTracking()
+                .Where(t => t.valid == 1 && t.order_id != null && chunk.Contains(t.order_id.Value)
+                    && (t.template_id == FoodVoucherRules.TemplateId || t.channel == "订单赠券"))
+                .Select(t => new { OrderId = t.order_id!.Value, t.code })
+                .ToListAsync();
+            foreach (var row in rows)
+            {
+                var code = (row.code ?? "").Trim();
+                if (code == "") continue;
+                if (consumedByOrder.TryGetValue(row.OrderId, out var consumed) && consumed.Contains(code)) continue;
+                result.Add(row.OrderId);
+            }
+        }
+
+        var careIds = careToOrder.Keys.ToList();
+        for (int i = 0; i < careIds.Count; i += ChunkSize)
+        {
+            var chunk = careIds.Skip(i).Take(ChunkSize).ToList();
+            var rows = await db.ticket.AsNoTracking()
+                .Where(t => t.valid == 1 && t.biz_type == "养护" && t.biz_id != null && chunk.Contains(t.biz_id.Value)
+                    && ((t.template_id == 16 && t.create_memo == "养护完成赠送")
+                        || t.template_id == CareSealRules.SealTicketTemplateId))
+                .Select(t => new { CareId = t.biz_id!.Value, t.code })
+                .ToListAsync();
+            foreach (var row in rows)
+            {
+                if (!careToOrder.TryGetValue(row.CareId, out int orderId)) continue;
+                var code = (row.code ?? "").Trim();
+                if (code == "") continue;
+                if (consumedByOrder.TryGetValue(orderId, out var consumed) && consumed.Contains(code)) continue;
+                result.Add(orderId);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// 基于已加载的订单实例计算餐券发放状态；禁止在此内部再调 OrderController.GetOrder，避免递归。
     /// </summary>
     public async Task<FoodVoucherSummary> GetOrderFoodVoucherStatusAsync(Models.Order order)
@@ -61,12 +238,21 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         {
             return new FoodVoucherSummary();
         }
+        int[]? careIds = order.type == "养护"
+            ? (order.cares ?? new()).Where(c => c.valid == 1).Select(c => c.id).ToArray()
+            : Array.Empty<int>();
+        string[] consumed = (order.cares ?? new())
+            .Select(c => (c.ticket_code ?? "").Trim())
+            .Where(c => c != "")
+            .ToArray();
+        var coupons = await GetOrderGrantedCouponsAsync(order.id, careIds, consumed);
         var granted = await GetOrderFoodVoucherAsync(order.id);
         if (granted != null)
         {
+            granted.coupons = coupons;
             return granted;
         }
-        if (order.type == "租赁" && order.valid == 1 && order.is_test == 0 && order.member_id != null)
+        if (order.type == "租赁" && order.valid == 1 && order.member_id != null)
         {
             var paidIds = order.availablePayments.Select(p => p.id).ToArray();
             if (paidIds.Length > 0)
@@ -108,12 +294,12 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                     var confirmedSum = confirmed.Sum(r => (decimal)r.amount);
                     if (FoodVoucherRules.IsEligibleRent(order, confirmedSum + pendingSubmitted, prior, priorPaid, allReturnedBefore))
                     {
-                        return new FoodVoucherSummary { granted = false, pending = true };
+                        return new FoodVoucherSummary { granted = false, pending = true, coupons = coupons };
                     }
                 }
             }
         }
-        return new FoodVoucherSummary { granted = false, pending = false };
+        return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
     }
 
     public async Task<DateTime> ActivateAsync(DateTime startedAt)
@@ -147,11 +333,11 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             join o in db.order.AsNoTracking() on c.order_id equals o.id
             where log.table_name == "care_task" && log.field_name == "status" && log.current_value == "已完成"
                 && log.prev_value != "已完成" && log.create_date >= since && task.task_name == "发板"
-                && o.type == "养护" && o.shop == "万龙服务中心" && o.valid == 1 && o.is_test == 0
+                && o.type == "养护" && o.shop == "万龙服务中心" && o.valid == 1
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "care" && m.key_value == log.id)
             orderby log.id select log.id).Take(100).ToListAsync();
         var refunds = await (from r in db.orderPaymentRefund.AsNoTracking() join o in db.order.AsNoTracking() on r.order_id equals o.id
-            where (r.reason == "租赁退押金" || r.reason == "购买次卡多退") && r.state == 1 && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+            where (r.reason == "租赁退押金" || r.reason == "购买次卡多退") && r.state == 1 && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && (r.create_date >= since || (r.update_date != null && r.update_date >= since))
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "refund" && m.key_value == r.id)
@@ -160,34 +346,34 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             join rental in db.rental.AsNoTracking() on log.key_value equals rental.id
             join o in db.order.AsNoTracking() on rental.order_id equals o.id
             where log.table_name == "Rental" && log.field_name == "settled" && log.current_value == "1" && log.prev_value != "1"
-                && log.create_date >= since && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+                && log.create_date >= since && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "return" && m.key_value == log.id)
             orderby log.id select log.id).Take(100).ToListAsync();
         var payments = await (from p in db.orderPayment.AsNoTracking() join o in db.order.AsNoTracking() on p.order_id equals o.id
-            where o.type == "租赁" && o.valid == 1 && o.is_test == 0
+            where o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店") && p.status == "支付成功" && p.paid_date >= since
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "payment" && m.key_value == p.id)
             orderby p.id select p.id).Take(100).ToListAsync();
         var benefits = await (from b in db.rentalBenefitSettlement.AsNoTracking() join o in db.order.AsNoTracking() on b.order_id equals o.id
-            where b.create_date >= since && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+            where b.create_date >= since && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "benefit" && m.key_value == b.order_id)
             orderby b.order_id select b.order_id).Take(100).ToListAsync();
         var punches = await (from p in db.punchCardUsed.AsNoTracking() join o in db.order.AsNoTracking() on p.order_id equals o.id
-            where p.valid && p.biz_type == "租赁" && p.create_date >= since && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+            where p.valid && p.biz_type == "租赁" && p.create_date >= since && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "punch" && m.key_value == p.id)
             orderby p.id select p.id).Take(100).ToListAsync();
         var seasons = await (from s in db.rentalSeasonCardUse.AsNoTracking() join o in db.order.AsNoTracking() on s.order_id equals o.id
-            where s.valid && s.create_date >= since && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+            where s.valid && s.create_date >= since && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "season" && m.key_value == s.id)
             orderby s.id select s.id).Take(100).ToListAsync();
         var cardSales = await (from r in db.retail.AsNoTracking() join o in db.order.AsNoTracking() on r.order_id equals o.id
             where r.valid == 1 && r.order_type == "租赁附加" && r.punch_card_id != null
                 && (r.create_date >= since || (r.update_date != null && r.update_date >= since))
-                && o.type == "租赁" && o.valid == 1 && o.is_test == 0
+                && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "card_sale" && m.key_value == r.id)
             orderby r.id select r.id).Take(100).ToListAsync();

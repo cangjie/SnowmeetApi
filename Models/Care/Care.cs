@@ -215,6 +215,8 @@ namespace SnowmeetApi.Models
         public UploadFile? pickImage {get; set;} = null;
         [NotMapped]
         public FoodVoucherSummary? foodVoucher { get; set; } = null;
+        [NotMapped]
+        public List<GrantedCouponSummary> grantedCoupons { get; set; } = new();
     }
     [Table("care_image")]
     public class CareImage

@@ -47,12 +47,16 @@ public class FoodVoucherTests
         await CareEvent(f, since.AddSeconds(-1));
         var first = await CareEvent(f, since.AddSeconds(1));
         await CareEvent(f, since.AddSeconds(2), orderId: first.orderId);
-        await CareEvent(f, since.AddSeconds(3), isTest: 1);
+        var testOrder = await CareEvent(f, since.AddSeconds(3), isTest: 1);
         await CareEvent(f, since.AddSeconds(4), cancelled: true);
-        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Equal(2, await Service(f).SweepAsync(since));
         Assert.Equal(0, await Service(f).SweepAsync(since));
-        var ticket = Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
-        Assert.Equal(first.orderId, ticket.order_id); Assert.Equal(CoachFixture.StudentA, ticket.member_id);
+        var tickets = await f.NewContext().ticket.Where(t => t.template_id == 24).OrderBy(t => t.order_id).ToListAsync();
+        Assert.Equal(2, tickets.Count);
+        Assert.Contains(tickets, t => t.order_id == first.orderId);
+        Assert.Contains(tickets, t => t.order_id == testOrder.orderId);
+        var ticket = tickets.First(t => t.order_id == first.orderId);
+        Assert.Equal(CoachFixture.StudentA, ticket.member_id);
         Assert.Equal("餐饮", ticket.biz_type); Assert.Equal(1, ticket.valid); Assert.Equal(1, ticket.is_active);
         Assert.Equal(DateTime.Today.AddDays(90), ticket.expire_date!.Value);
     }
@@ -81,6 +85,139 @@ public class FoodVoucherTests
         Assert.False(string.IsNullOrEmpty(apiRes.data.foodVoucher.code));
         Assert.Equal(0, await Service(f).SweepAsync(since));
         Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task CareFinishCollectsAllGiftedCouponsForStaffReminderAndExcludesConsumed()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int orderId, taskId;
+        await using (var db = f.NewContext())
+        {
+            db.ticketTemplate.Add(new TicketTemplate
+            {
+                id = CareSealRules.SealTicketTemplateId, name = "开板刮蜡券", type = "养护券", biz_type = "养护",
+                memo = "封板赠券", miniapp_recept_path = "", valid = 1, expire_date = DateTime.Today.AddDays(180)
+            });
+            db.ticket.Add(new Ticket
+            {
+                code = "CONSUMED-16", template_id = 16, name = "已用老顾客券", biz_type = "养护",
+                member_id = CoachFixture.StudentA, open_id = "mini-3", valid = 1, is_active = 1, used = 1
+            });
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            var care = new Care
+            {
+                order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1,
+                need_edge = 1, need_wax = 1, seal_board = 1, ticket_code = "CONSUMED-16"
+            };
+            db.care.Add(care); await db.SaveChangesAsync();
+            var task = new CareTask { care_id = care.id, task_name = "发板", status = "未开始", valid = 1 };
+            db.careTask.Add(task); await db.SaveChangesAsync(); taskId = task.id;
+        }
+        var res = await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            .SetTaskStatus(taskId, "已完成", "扫码取板", "session-1");
+        var ok = Assert.IsType<OkObjectResult>(res.Result);
+        var apiRes = Assert.IsType<ApiResult<Care>>(ok.Value);
+        var careCoupons = apiRes.data!.grantedCoupons;
+        Assert.Equal(3, careCoupons.Count);
+        Assert.Equal(24, careCoupons[0].templateId); // 餐券排第一
+        Assert.Contains(careCoupons, c => c.templateId == 16);
+        Assert.Contains(careCoupons, c => c.templateId == CareSealRules.SealTicketTemplateId);
+        Assert.DoesNotContain(careCoupons, c => c.code == "CONSUMED-16");
+
+        var loadedOrder = await new OrderController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            .GetOrder(orderId);
+        Assert.Equal(3, loadedOrder.grantedCoupons.Count);
+        Assert.Equal(3, loadedOrder.foodVoucher!.coupons.Count);
+    }
+
+    [Fact]
+    public async Task OrderListMarksAndFiltersGrantedCouponsForCareAndRent()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var now = DateTime.Now;
+        int careWithFoodVoucher, careWithOldTicket, careWithoutGift, rentWithGift, rentWithoutGift;
+        await using (var db = f.NewContext())
+        {
+            var c1 = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1, biz_date = now, create_date = now };
+            var c2 = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1, biz_date = now, create_date = now };
+            var c3 = new Order { type = "养护", shop = "崇礼旗舰店", member_id = CoachFixture.StudentB, valid = 1, dealed = 1, biz_date = now, create_date = now };
+            var r1 = new Order { type = "租赁", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1, biz_date = now, create_date = now };
+            var r2 = new Order { type = "租赁", shop = "万龙服务中心", member_id = CoachFixture.StudentB, valid = 1, dealed = 1, biz_date = now, create_date = now };
+            db.order.AddRange(c1, c2, c3, r1, r2);
+            await db.SaveChangesAsync();
+            careWithFoodVoucher = c1.id;
+            careWithOldTicket = c2.id;
+            careWithoutGift = c3.id;
+            rentWithGift = r1.id;
+            rentWithoutGift = r2.id;
+
+            var care1 = new Care { order_id = c1.id, equipment = "单板", biz_type = "养护", valid = 1 };
+            var care2 = new Care { order_id = c2.id, equipment = "单板", biz_type = "养护", valid = 1 };
+            var care3 = new Care { order_id = c3.id, equipment = "单板", biz_type = "养护", valid = 1, ticket_code = "USED_TKT" };
+            db.care.AddRange(care1, care2, care3);
+            await db.SaveChangesAsync();
+
+            db.ticket.Add(new Ticket
+            {
+                code = "CARE_FV_1", template_id = 24, name = "多呆一会儿吧餐券", biz_type = "餐饮",
+                member_id = CoachFixture.StudentA, order_id = c1.id, valid = 1, is_active = 1
+            });
+            db.ticket.Add(new Ticket
+            {
+                code = "CARE_OLD_2", template_id = 16, name = "老顾客优惠券", biz_type = "养护", biz_id = care2.id,
+                member_id = CoachFixture.StudentA, create_memo = "养护完成赠送", valid = 1, is_active = 1
+            });
+            db.ticket.Add(new Ticket
+            {
+                code = "USED_TKT", template_id = 16, name = "老顾客优惠券", biz_type = "养护",
+                member_id = CoachFixture.StudentB, order_id = c3.id, valid = 1, is_active = 1, used = 1
+            });
+            db.ticket.Add(new Ticket
+            {
+                code = "RENT_FV_1", template_id = 24, name = "多呆一会儿吧餐券", biz_type = "餐饮",
+                member_id = CoachFixture.StudentA, order_id = r1.id, valid = 1, is_active = 1
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var ctl = new OrderController(f.NewContext(), f.Config, new HttpContextAccessor());
+        async Task<OrderController.PagedOrderResult> Query(string orderType, bool? hasGrantedCoupon)
+        {
+            var res = await ctl.GetOrdersByStaffPaged(null, null, orderType, null, now.Date, now.Date,
+                "session-7", null, pageIndex: 1, pageSize: 50, hasGrantedCoupon: hasGrantedCoupon);
+            var ok = Assert.IsType<OkObjectResult>(res.Result);
+            var api = Assert.IsType<ApiResult<OrderController.PagedOrderResult>>(ok.Value);
+            return api.data!;
+        }
+
+        var careAll = await Query("养护", null);
+        Assert.Equal(3, careAll.total);
+        Assert.True(careAll.items.Single(o => o.id == careWithFoodVoucher).hasGrantedCoupon);
+        Assert.True(careAll.items.Single(o => o.id == careWithOldTicket).hasGrantedCoupon);
+        Assert.False(careAll.items.Single(o => o.id == careWithoutGift).hasGrantedCoupon);
+
+        var careOnlyGift = await Query("养护", true);
+        Assert.Equal(2, careOnlyGift.total);
+        Assert.All(careOnlyGift.items, o => Assert.True(o.hasGrantedCoupon));
+
+        var careNoGift = await Query("养护", false);
+        Assert.Single(careNoGift.items);
+        Assert.Equal(careWithoutGift, careNoGift.items[0].id);
+
+        var rentAll = await Query("租赁", null);
+        Assert.Equal(2, rentAll.total);
+        Assert.True(rentAll.items.Single(o => o.id == rentWithGift).hasGrantedCoupon);
+        Assert.False(rentAll.items.Single(o => o.id == rentWithoutGift).hasGrantedCoupon);
+
+        var rentOnlyGift = await Query("租赁", true);
+        Assert.Single(rentOnlyGift.items);
+        Assert.Equal(rentWithGift, rentOnlyGift.items[0].id);
+
+        var rentNoGift = await Query("租赁", false);
+        Assert.Single(rentNoGift.items);
+        Assert.Equal(rentWithoutGift, rentNoGift.items[0].id);
     }
 
     [Fact]
@@ -297,11 +434,11 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public void RentalTestOrderDoesNotIssueARealCoupon()
+    public void RentalTestOrderAlsoIssuesCoupon()
     {
         var order = Rental("万龙服务中心", 250, 0, deposit: 250);
         order.is_test = 1;
-        Assert.False(FoodVoucherRules.IsEligibleRent(order, 0));
+        Assert.True(FoodVoucherRules.IsEligibleRent(order, 0));
     }
 
     [Fact]

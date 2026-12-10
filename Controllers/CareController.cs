@@ -1798,7 +1798,10 @@ namespace SnowmeetApi.Controllers
             Care care = await GetCare(careTask.care_id);
             if (care != null && care.order_id != null && status == "已完成" && careTask.task_name == "发板" && !isCancel)
             {
-                care.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherAsync(care.order_id.Value);
+                var voucherService = new FoodVoucherService(_db, _config, _http);
+                care.foodVoucher = await voucherService.GetOrderFoodVoucherAsync(care.order_id.Value);
+                care.grantedCoupons = await voucherService.GetOrderGrantedCouponsAsync(
+                    care.order_id.Value, new[] { care.id }, new[] { care.ticket_code ?? "" });
             }
             //非雪季养护打蜡完成，下一步应该是快递和寄存步骤的开始
             if (care.biz_type == "非雪季养护" && careTask.task_name == "热蜡" && careTask.status == "已完成")
@@ -1945,7 +1948,10 @@ namespace SnowmeetApi.Controllers
             care = await _db.care.Where(c => c.id == careId).Include(c => c.tasks).AsNoTracking().FirstOrDefaultAsync();
             if (care != null && care.order_id != null && !isCancel)
             {
-                care.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherAsync(care.order_id.Value);
+                var voucherService = new FoodVoucherService(_db, _config, _http);
+                care.foodVoucher = await voucherService.GetOrderFoodVoucherAsync(care.order_id.Value);
+                care.grantedCoupons = await voucherService.GetOrderGrantedCouponsAsync(
+                    care.order_id.Value, new[] { care.id }, new[] { care.ticket_code ?? "" });
             }
             return Ok(new ApiResult<Care?>()
             {

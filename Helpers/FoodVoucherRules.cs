@@ -10,7 +10,7 @@ public static class FoodVoucherRules
 
     public static bool IsEligibleCare(Order order, Care current, Care[] completed)
     {
-        if (order.valid != 1 || order.is_test != 0 || order.type != "养护" || order.shop?.Trim() != "万龙服务中心"
+        if (order.valid != 1 || order.type != "养护" || order.shop?.Trim() != "万龙服务中心"
             || order.member_id == null || current.valid != 1 || current.is_cancel)
             return false;
         string product = CarePricingRules.ResolveProductName(current);
@@ -40,7 +40,7 @@ public static class FoodVoucherRules
     public static bool IsEligibleRent(Order order, decimal confirmedRefunds, decimal? refundsBeforeActivation = null,
         decimal? paidBeforeActivation = null, bool returnedBeforeActivation = false)
     {
-        if (order.valid != 1 || order.is_test != 0 || order.type != "租赁" || order.member_id == null
+        if (order.valid != 1 || order.type != "租赁" || order.member_id == null
             || order.rentals == null || order.rentals.Count == 0 || order.rentals.Any(r => r.valid == 1 && r.settled != 1)
             || (order.paying_amount.HasValue && order.paying_amount.Value > 0.001)) return false;
         var threshold = order.shop?.Trim() switch { "万龙服务中心" or "万龙体验中心" => 200m, "崇礼旗舰店" => 150m, _ => 0m };

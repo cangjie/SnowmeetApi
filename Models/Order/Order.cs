@@ -1504,6 +1504,10 @@ namespace SnowmeetApi.Models
 
         [NotMapped]
         public FoodVoucherSummary? foodVoucher { get; set; } = null;
+        [NotMapped]
+        public List<GrantedCouponSummary> grantedCoupons { get; set; } = new();
+        [NotMapped]
+        public bool hasGrantedCoupon { get; set; } = false;
 
     }
 }

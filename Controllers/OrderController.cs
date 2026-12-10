@@ -152,6 +152,7 @@ namespace SnowmeetApi.Controllers
             if (order.type == "养护" || order.type == "租赁")
             {
                 order.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherStatusAsync(order);
+                order.grantedCoupons = order.foodVoucher?.coupons ?? new List<GrantedCouponSummary>();
             }
             return order;
         }
@@ -1279,7 +1280,7 @@ namespace SnowmeetApi.Controllers
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? rentStatus = null,
             string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null,
-            bool? hasDeposit = null, bool? hasMeituanGift = null, bool? hasVoucher = null)
+            bool? hasDeposit = null, bool? hasMeituanGift = null, bool? hasVoucher = null, bool? hasGrantedCoupon = null)
         {
             shop = shop == null ? null : Util.UrlDecode(shop);
             if (crossShopOnly && string.IsNullOrWhiteSpace(shop)) shop = null;
@@ -1376,6 +1377,14 @@ namespace SnowmeetApi.Controllers
                 filtered = filtered.Where(o =>
                     (prefetchedMeituanSummaries.TryGetValue(o.id, out var ms) && ms.hasGift) == hasMeituanGift.Value).ToList();
             }
+            HashSet<int>? prefetchedGrantedCouponOrderIds = null;
+            if ((type == "养护" || type == "租赁") && hasGrantedCoupon != null && filtered.Count > 0)
+            {
+                prefetchedGrantedCouponOrderIds = await new FoodVoucherService(_db, _config, _http)
+                    .GetOrderIdsWithGrantedCouponsAsync(filtered);
+                filtered = filtered.Where(o =>
+                    prefetchedGrantedCouponOrderIds.Contains(o.id) == hasGrantedCoupon.Value).ToList();
+            }
             PagedOrderResult result = PagedOrderResult.Create(filtered, pageIndex, pageSize, type == "养护");
             result.depositFilterApplied = hasDeposit != null ? true : null;
             if (type == "餐饮")
@@ -1438,6 +1447,15 @@ namespace SnowmeetApi.Controllers
             for (int i = 0; i < paged.Count; i++)
             {
                 paged[i].usePunchCard = punchOrderIds.Contains(paged[i].id);
+            }
+            if ((type == "养护" || type == "租赁") && paged.Count > 0)
+            {
+                var grantedCouponIds = prefetchedGrantedCouponOrderIds
+                    ?? await new FoodVoucherService(_db, _config, _http).GetOrderIdsWithGrantedCouponsAsync(paged);
+                for (int i = 0; i < paged.Count; i++)
+                {
+                    paged[i].hasGrantedCoupon = grantedCouponIds.Contains(paged[i].id);
+                }
             }
             // 养护订单列表「新」标识：该顾客第一次下有效养护订单的那一单
             if (type == "养护")
@@ -3658,6 +3676,7 @@ namespace SnowmeetApi.Controllers
                     }
                 }
                 order.foodVoucher = await voucherService.GetOrderFoodVoucherStatusAsync(order);
+                order.grantedCoupons = order.foodVoucher?.coupons ?? new List<GrantedCouponSummary>();
             }
 
             return new ApiResult<Models.Order?>() { code = 0, message = "", data = order };
@@ -4793,6 +4812,7 @@ namespace SnowmeetApi.Controllers
             var granted = await voucherService.GetOrderFoodVoucherAsync(orderId);
             if (granted != null)
             {
+                granted.coupons = await voucherService.GetOrderGrantedCouponsAsync(orderId);
                 return Ok(new ApiResult<FoodVoucherSummary?>
                 {
                     code = 0,

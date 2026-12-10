@@ -1011,7 +1011,6 @@ namespace SnowmeetApi.Controllers
                 && care.valid == 1
                 && care.order != null
                 && care.order.valid == 1
-                && care.order.is_test == 0
                 && care.order.type == "养护"
                 && care.order.shop?.Trim() == "万龙服务中心";
             return (voucher, pending, careFinished, care.is_cancel);
