@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Controllers;
+using SnowmeetApi.Controllers.Order;
 using SnowmeetApi.Models;
 using SnowmeetApi.Services;
 
@@ -70,10 +72,139 @@ public class FoodVoucherTests
             db.careTask.Add(task); await db.SaveChangesAsync(); taskId = task.id;
         }
         var since = DateTime.Now.AddSeconds(-1);
-        await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+        var res = await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
             .SetTaskStatus(taskId, "已完成", "发板测试", "session-1");
-        Assert.Equal(1, await Service(f).SweepAsync(since));
+        var ok = Assert.IsType<OkObjectResult>(res.Result);
+        var apiRes = Assert.IsType<ApiResult<Care>>(ok.Value);
+        Assert.NotNull(apiRes.data?.foodVoucher);
+        Assert.True(apiRes.data!.foodVoucher!.granted);
+        Assert.False(string.IsNullOrEmpty(apiRes.data.foodVoucher.code));
+        Assert.Equal(0, await Service(f).SweepAsync(since));
         Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task CancelCareFinishDoesNotGrantFoodVoucher()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int orderId, taskId;
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            var care = new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 };
+            db.care.Add(care); await db.SaveChangesAsync();
+            var task = new CareTask { care_id = care.id, task_name = "发板", status = "未开始", valid = 1 };
+            db.careTask.Add(task); await db.SaveChangesAsync(); taskId = task.id;
+        }
+        var res = await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            .SetTaskStatus(taskId, "已完成", "取消", "session-1", "wechat_mini_openid", null, null, null, true, "顾客取消");
+        var ok = Assert.IsType<OkObjectResult>(res.Result);
+        var apiRes = Assert.IsType<ApiResult<Care>>(ok.Value);
+        Assert.Null(apiRes.data?.foodVoucher);
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task VerifyCarePickAndPollReportPendingThenGrantedFoodVoucher()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int careId, taskId;
+        string code;
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
+            db.order.Add(order); await db.SaveChangesAsync();
+            var care = new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 };
+            db.care.Add(care); await db.SaveChangesAsync(); careId = care.id;
+            var task = new CareTask { care_id = care.id, task_name = "发板", status = "未开始", valid = 1 };
+            db.careTask.Add(task); await db.SaveChangesAsync(); taskId = task.id;
+            code = CarePickRules.BuildCode(ReceptCheckinRules.NewToken(), careId, 501);
+            db.scanQrCode.Add(new ScanQrCode
+            {
+                id = 501, code = code, platform = "wechat_mini", staff_id = 9, scene = "养护取板",
+                purpose = "顾客扫码验证本人", expire_time = DateTime.Now.AddMinutes(5)
+            });
+            await db.SaveChangesAsync();
+        }
+        var qrController = new QrCodeController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
+        var verifyOk = Assert.IsType<OkObjectResult>((await qrController.VerifyCarePick(code, "session-" + CoachFixture.StudentA)).Result);
+        var verifyView = Assert.IsType<ApiResult<QrCodeController.CarePickView>>(verifyOk.Value).data!;
+        Assert.Equal(CarePickRules.MATCHED, verifyView.stage);
+        Assert.True(verifyView.foodVoucherCheckPending);
+        Assert.False(verifyView.careFinished);
+        Assert.Null(verifyView.foodVoucher);
+
+        await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            .SetTaskStatus(taskId, "已完成", "扫码取板", "session-1");
+
+        var pollOk = Assert.IsType<OkObjectResult>((await qrController.GetCarePickFoodVoucher(code, "session-" + CoachFixture.StudentA)).Result);
+        var pollView = Assert.IsType<ApiResult<QrCodeController.CarePickView>>(pollOk.Value).data!;
+        Assert.True(pollView.careFinished);
+        Assert.False(pollView.foodVoucherCheckPending);
+        Assert.NotNull(pollView.foodVoucher);
+        Assert.True(pollView.foodVoucher!.granted);
+        Assert.False(string.IsNullOrEmpty(pollView.foodVoucher.code));
+    }
+
+    [Fact]
+    public async Task RentalInstantRefundGrantsImmediatelyAndPendingWechatRefundGrantsOnCallback()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var http = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
+
+        // 1. 线下现金退款（state=1 即时完成）→ 退押金返回即含 granted=true
+        var offlineIds = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            var payment = await db.orderPayment.AsTracking().SingleAsync(p => p.id == offlineIds.paymentId);
+            payment.pay_method = "现金";
+            await db.SaveChangesAsync();
+        }
+        var staff = await f.NewContext().staff.AsNoTracking().SingleAsync(s => s.id == 9);
+        var orderCtrl = new OrderController(f.NewContext(), f.Config, http);
+        var loadedOffline = await orderCtrl.GetOrder(offlineIds.orderId);
+        var offlineRes = await orderCtrl.RefundCore(loadedOffline, staff, new List<OrderPaymentRefund>
+        {
+            new() { payment_id = offlineIds.paymentId, amount = 250, reason = "租赁退押金" }
+        });
+        Assert.Equal(0, offlineRes.code);
+        Assert.NotNull(offlineRes.data?.foodVoucher);
+        Assert.True(offlineRes.data!.foodVoucher!.granted);
+        Assert.False(offlineRes.data.foodVoucher.pending);
+
+        // 2. 微信处理中退款（state=0 && refund_id 非空）→ GetOrder 返回 pending=true，回调 Confirm 后立刻发券
+        var wxIds = await SeedRental(f, 500, 250);
+        int pendingRefundId;
+        await using (var db = f.NewContext())
+        {
+            var r = new OrderPaymentRefund
+            {
+                order_id = wxIds.orderId, payment_id = wxIds.paymentId, reason = "租赁退押金",
+                amount = 250, state = 0, refund_id = "wx-ref-001", create_date = DateTime.Now
+            };
+            db.orderPaymentRefund.Add(r);
+            await db.SaveChangesAsync();
+            pendingRefundId = r.id;
+        }
+        var loadedWx = await new OrderController(f.NewContext(), f.Config, http).GetOrder(wxIds.orderId);
+        Assert.NotNull(loadedWx.foodVoucher);
+        Assert.False(loadedWx.foodVoucher!.granted);
+        Assert.True(loadedWx.foodVoucher.pending);
+
+        await using (var db = f.NewContext())
+        {
+            var r = await db.orderPaymentRefund.AsTracking().SingleAsync(x => x.id == pendingRefundId);
+            r.state = 1;
+            r.update_date = DateTime.Now;
+            await db.SaveChangesAsync();
+        }
+        await new OrderPaymentController(f.NewContext(), f.Config, http).SetPaymentRefundSuccess(wxIds.paymentId, pendingRefundId);
+        var afterCallback = await new OrderController(f.NewContext(), f.Config, http).GetOrder(wxIds.orderId);
+        Assert.NotNull(afterCallback.foodVoucher);
+        Assert.True(afterCallback.foodVoucher!.granted);
+        Assert.False(afterCallback.foodVoucher.pending);
+        Assert.False(string.IsNullOrEmpty(afterCallback.foodVoucher.code));
     }
 
     [Fact]

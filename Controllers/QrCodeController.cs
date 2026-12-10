@@ -763,6 +763,10 @@ namespace SnowmeetApi.Controllers
             public DateTime? expireTime { get; set; }
             // 扫码人不是下单会员时，告诉顾客应由哪个手机号的会员来扫
             public string orderMemberMaskedCell { get; set; } = "";
+            public FoodVoucherSummary? foodVoucher { get; set; }
+            public bool foodVoucherCheckPending { get; set; }
+            public bool careFinished { get; set; }
+            public bool isCancel { get; set; }
         }
 
         [HttpGet]
@@ -904,6 +908,27 @@ namespace SnowmeetApi.Controllers
                 Member? orderMember = await _memberHelper.GetWholeMemberById((int)orderMemberId);
                 masked = ReceptCheckinRules.MaskCell(orderMember?.cell);
             }
+            if (stage == CarePickRules.MATCHED)
+            {
+                var voucherState = await _buildCarePickFoodVoucherState(careId);
+                return Ok(new ApiResult<CarePickView>()
+                {
+                    code = 0,
+                    message = "",
+                    data = new CarePickView()
+                    {
+                        id = sq.id,
+                        careId = careId,
+                        code = sq.code,
+                        stage = stage,
+                        orderMemberMaskedCell = masked,
+                        foodVoucher = voucherState.foodVoucher,
+                        foodVoucherCheckPending = voucherState.foodVoucherCheckPending,
+                        careFinished = voucherState.careFinished,
+                        isCancel = voucherState.isCancel
+                    }
+                });
+            }
             return Ok(new ApiResult<CarePickView>()
             {
                 code = 0,
@@ -917,6 +942,79 @@ namespace SnowmeetApi.Controllers
                     orderMemberMaskedCell = masked
                 }
             });
+        }
+
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<CarePickView>>> GetCarePickFoodVoucher(string code, string sessionKey)
+        {
+            code = Util.UrlDecode(code ?? "").Trim();
+            if (!CarePickRules.TryParseCareId(code, out int careId))
+            {
+                return Ok(_checkinError("二维码无效，请让店员换一个码"));
+            }
+            var (openId, _, sess) = await _loadWechatSession(sessionKey);
+            if (sess == null)
+            {
+                return Ok(_checkinError("登录信息失效，请重新扫码"));
+            }
+            ScanQrCode? sq = await _db.scanQrCode.AsNoTracking().Where(s => s.code == code).FirstOrDefaultAsync();
+            if (sq == null)
+            {
+                return Ok(_checkinError("二维码无效，请让店员换一个码"));
+            }
+            var identityHelper = new PaymentIdentityController(_db, _config);
+            int? scannerMemberId = await identityHelper.ResolveScannerMemberId(sessionKey);
+            int? orderMemberId = await _careOrderMemberId(careId);
+            if ((sq.scaner_openid ?? "").Trim() != openId && !(orderMemberId != null && scannerMemberId == orderMemberId))
+            {
+                return Ok(_checkinError("没有权限"));
+            }
+            var voucherState = await _buildCarePickFoodVoucherState(careId);
+            return Ok(new ApiResult<CarePickView>()
+            {
+                code = 0,
+                message = "",
+                data = new CarePickView()
+                {
+                    id = sq.id,
+                    careId = careId,
+                    code = sq.code,
+                    stage = CarePickRules.MATCHED,
+                    foodVoucher = voucherState.foodVoucher,
+                    foodVoucherCheckPending = voucherState.foodVoucherCheckPending,
+                    careFinished = voucherState.careFinished,
+                    isCancel = voucherState.isCancel
+                }
+            });
+        }
+
+        private async Task<(FoodVoucherSummary? foodVoucher, bool foodVoucherCheckPending, bool careFinished, bool isCancel)>
+            _buildCarePickFoodVoucherState(int careId)
+        {
+            var care = await _db.care.AsNoTracking()
+                .Include(c => c.order)
+                .Include(c => c.tasks.Where(t => t.valid == 1 && t.task_name == "发板"))
+                .FirstOrDefaultAsync(c => c.id == careId);
+            if (care == null)
+            {
+                return (null, false, false, false);
+            }
+            FoodVoucherSummary? voucher = null;
+            if (care.order_id != null)
+            {
+                voucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherAsync(care.order_id.Value);
+            }
+            var finishTask = care.tasks?.FirstOrDefault(t => t.valid == 1 && t.task_name == "发板");
+            bool careFinished = care.is_cancel || finishTask?.status == "已完成";
+            bool pending = !(voucher?.granted ?? false)
+                && !careFinished
+                && care.valid == 1
+                && care.order != null
+                && care.order.valid == 1
+                && care.order.is_test == 0
+                && care.order.type == "养护"
+                && care.order.shop?.Trim() == "万龙服务中心";
+            return (voucher, pending, careFinished, care.is_cancel);
         }
 
         private async Task<int?> _careOrderMemberId(int careId)

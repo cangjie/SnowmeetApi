@@ -149,6 +149,10 @@ namespace SnowmeetApi.Controllers
             {
                 order.careCardSale = await CareCardSaleService.GetInfoAsync(_db, order);
             }
+            if (order.type == "养护" || order.type == "租赁")
+            {
+                order.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherStatusAsync(order);
+            }
             return order;
         }
 
@@ -3638,6 +3642,23 @@ namespace SnowmeetApi.Controllers
             }
 
             // 2026-11-02 用户定：万龙租赁的应分记录改在关单时生成（RentController.CloseOrder），不再在退押金时生成。
+            if (order.type == "租赁")
+            {
+                var voucherService = new FoodVoucherService(_db, _config, _http);
+                foreach (var r in refunds.Where(x => x.state == 1))
+                {
+                    try
+                    {
+                        await voucherService.TryGrantForRefundAsync(r.id, r.update_date ?? r.create_date);
+                    }
+                    catch (Exception ex)
+                    {
+                        _db.ChangeTracker.Clear();
+                        Console.Error.WriteLine($"租赁退押金即时发放餐券失败 refund={r.id}：{ex.Message}");
+                    }
+                }
+                order.foodVoucher = await voucherService.GetOrderFoodVoucherStatusAsync(order);
+            }
 
             return new ApiResult<Models.Order?>() { code = 0, message = "", data = order };
         }
@@ -4751,6 +4772,49 @@ namespace SnowmeetApi.Controllers
                 code = 0,
                 message = "",
                 data = OrderCloseHistoryRules.Build(order.closed, order.close_date, logs)
+            });
+        }
+
+        [HttpGet("{orderId}")]
+        public async Task<ActionResult<ApiResult<FoodVoucherSummary?>>> GetFoodVoucherStatus(int orderId,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100)
+            {
+                return Ok(new ApiResult<FoodVoucherSummary?>
+                {
+                    code = 1,
+                    message = "没有权限",
+                    data = null
+                });
+            }
+            var voucherService = new FoodVoucherService(_db, _config, _http);
+            var granted = await voucherService.GetOrderFoodVoucherAsync(orderId);
+            if (granted != null)
+            {
+                return Ok(new ApiResult<FoodVoucherSummary?>
+                {
+                    code = 0,
+                    message = "",
+                    data = granted
+                });
+            }
+            Models.Order order = await GetOrder(orderId);
+            if (order == null)
+            {
+                return Ok(new ApiResult<FoodVoucherSummary?>
+                {
+                    code = 1,
+                    message = "没有找到订单",
+                    data = null
+                });
+            }
+            return Ok(new ApiResult<FoodVoucherSummary?>
+            {
+                code = 0,
+                message = "",
+                data = order.foodVoucher ?? await voucherService.GetOrderFoodVoucherStatusAsync(order)
             });
         }
     }

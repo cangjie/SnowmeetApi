@@ -1772,6 +1772,18 @@ namespace SnowmeetApi.Controllers
                 await _db.SaveChangesAsync();
 
                 if (cancelTransaction != null) await cancelTransaction.CommitAsync();
+                if (status == "已完成" && careTask.task_name == "发板" && !isCancel)
+                {
+                    try
+                    {
+                        await new FoodVoucherService(_db, _config, _http).TryGrantForCareEventAsync(log.id, log.create_date);
+                    }
+                    catch (Exception ex)
+                    {
+                        _db.ChangeTracker.Clear();
+                        Console.Error.WriteLine($"养护发板即时发放餐券失败 task={careTask.id}：{ex.Message}");
+                    }
+                }
             }
             catch
             {
@@ -1784,6 +1796,10 @@ namespace SnowmeetApi.Controllers
                 throw;
             }
             Care care = await GetCare(careTask.care_id);
+            if (care != null && care.order_id != null && status == "已完成" && careTask.task_name == "发板" && !isCancel)
+            {
+                care.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherAsync(care.order_id.Value);
+            }
             //非雪季养护打蜡完成，下一步应该是快递和寄存步骤的开始
             if (care.biz_type == "非雪季养护" && careTask.task_name == "热蜡" && careTask.status == "已完成")
             {
@@ -1927,6 +1943,10 @@ namespace SnowmeetApi.Controllers
             await SetTaskStatus(finishTask.id, "已完成", "验证码", sessionKey, sessionType,
                 null, null, null, isCancel, cancelReason);
             care = await _db.care.Where(c => c.id == careId).Include(c => c.tasks).AsNoTracking().FirstOrDefaultAsync();
+            if (care != null && care.order_id != null && !isCancel)
+            {
+                care.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherAsync(care.order_id.Value);
+            }
             return Ok(new ApiResult<Care?>()
             {
                 code = 0,

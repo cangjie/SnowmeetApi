@@ -213,6 +213,8 @@ namespace SnowmeetApi.Models
         public int? pick_image_id {get; set;} = null;
         [ForeignKey("pick_image_id")]
         public UploadFile? pickImage {get; set;} = null;
+        [NotMapped]
+        public FoodVoucherSummary? foodVoucher { get; set; } = null;
     }
     [Table("care_image")]
     public class CareImage

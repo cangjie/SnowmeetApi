@@ -680,6 +680,19 @@ namespace SnowmeetApi.Controllers.Order
                 SkiPassController _skipassHelper = new SkiPassController(_context, _originConfig, _httpContextAccessor);
                 await _skipassHelper.RefundCallBack(paymentId, refundId);
             }
+            else if (orderType.Trim().Equals("租赁") && refundId.HasValue)
+            {
+                try
+                {
+                    await new SnowmeetApi.Services.FoodVoucherService(_context, _originConfig, _httpContextAccessor)
+                        .TryGrantForRefundAsync(refundId.Value, DateTime.Now);
+                }
+                catch (Exception ex)
+                {
+                    _context.ChangeTracker.Clear();
+                    Console.Error.WriteLine($"微信退押金回调发放餐券失败 refund={refundId.Value}：{ex.Message}");
+                }
+            }
             
         }
 

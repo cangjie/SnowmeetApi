@@ -20,6 +20,102 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     private const string ActivationField = "activation";
     private static readonly SemaphoreSlim[] Gates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
+    public async Task<bool> TryGrantForCareEventAsync(int logId, DateTime eventTime)
+    {
+        var since = await ActivateAsync(eventTime);
+        return await ProcessAsync("care", logId, since);
+    }
+
+    public async Task<bool> TryGrantForRefundAsync(int refundId, DateTime eventTime)
+    {
+        var since = await ActivateAsync(eventTime);
+        return await ProcessAsync("refund", refundId, since);
+    }
+
+    public async Task<FoodVoucherSummary?> GetOrderFoodVoucherAsync(int orderId)
+    {
+        var ticket = await db.ticket.AsNoTracking()
+            .Where(t => t.template_id == FoodVoucherRules.TemplateId && t.order_id == orderId && t.valid == 1)
+            .OrderByDescending(t => t.create_date)
+            .FirstOrDefaultAsync();
+        if (ticket == null)
+        {
+            return null;
+        }
+        return new FoodVoucherSummary
+        {
+            granted = true,
+            pending = false,
+            code = (ticket.code ?? "").Trim(),
+            name = (ticket.name ?? "").Trim(),
+            expireDate = ticket.expire_date
+        };
+    }
+
+    /// <summary>
+    /// 基于已加载的订单实例计算餐券发放状态；禁止在此内部再调 OrderController.GetOrder，避免递归。
+    /// </summary>
+    public async Task<FoodVoucherSummary> GetOrderFoodVoucherStatusAsync(Models.Order order)
+    {
+        if (order == null)
+        {
+            return new FoodVoucherSummary();
+        }
+        var granted = await GetOrderFoodVoucherAsync(order.id);
+        if (granted != null)
+        {
+            return granted;
+        }
+        if (order.type == "租赁" && order.valid == 1 && order.is_test == 0 && order.member_id != null)
+        {
+            var paidIds = order.availablePayments.Select(p => p.id).ToArray();
+            if (paidIds.Length > 0)
+            {
+                var refunds = await db.orderPaymentRefund.AsNoTracking()
+                    .Where(r => paidIds.Contains(r.payment_id))
+                    .Select(r => new { r.state, r.refund_id, r.amount, r.create_date, r.update_date })
+                    .ToListAsync();
+                var pendingSubmitted = refunds.Where(r => r.state == 0 && !string.IsNullOrWhiteSpace(r.refund_id))
+                    .Sum(r => (decimal)r.amount);
+                if (pendingSubmitted > 0m)
+                {
+                    var since = await db.coreDataModLog.AsNoTracking()
+                        .Where(x => x.table_name == MarkerTable && x.field_name == ActivationField && x.key_value == FoodVoucherRules.TemplateId)
+                        .OrderBy(x => x.id)
+                        .Select(x => (DateTime?)x.create_date)
+                        .FirstOrDefaultAsync();
+                    var confirmed = refunds.Where(r => r.state == 1).ToList();
+                    decimal prior = since.HasValue
+                        ? confirmed.Where(r => (r.update_date ?? r.create_date) < since.Value).Sum(r => (decimal)r.amount)
+                        : 0m;
+                    decimal priorPaid = since.HasValue
+                        ? order.availablePayments.Where(p => p.is_debt == 0 && (p.paid_date ?? p.create_date) < since.Value).Sum(p => (decimal)p.amount)
+                        : 0m;
+                    bool allReturnedBefore = false;
+                    if (since.HasValue)
+                    {
+                        var rentals = (order.rentals ?? new()).Where(r => r.valid == 1).ToArray();
+                        var rentalIds = rentals.Select(r => r.id).ToArray();
+                        var returnedBefore = await db.coreDataModLog.AsNoTracking()
+                            .Where(l => l.table_name == "Rental" && l.field_name == "settled"
+                                && l.current_value == "1" && l.create_date < since.Value && rentalIds.Contains(l.key_value))
+                            .Select(l => l.key_value)
+                            .Distinct()
+                            .ToListAsync();
+                        allReturnedBefore = rentals.Length > 0 && rentals.All(r => r.settled == 1
+                            && (returnedBefore.Contains(r.id) || (r.update_date ?? r.create_date) < since.Value));
+                    }
+                    var confirmedSum = confirmed.Sum(r => (decimal)r.amount);
+                    if (FoodVoucherRules.IsEligibleRent(order, confirmedSum + pendingSubmitted, prior, priorPaid, allReturnedBefore))
+                    {
+                        return new FoodVoucherSummary { granted = false, pending = true };
+                    }
+                }
+            }
+        }
+        return new FoodVoucherSummary { granted = false, pending = false };
+    }
+
     public async Task<DateTime> ActivateAsync(DateTime startedAt)
     {
         await Gates[0].WaitAsync();

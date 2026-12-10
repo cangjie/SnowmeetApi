@@ -1502,5 +1502,8 @@ namespace SnowmeetApi.Models
             }
         }
 
+        [NotMapped]
+        public FoodVoucherSummary? foodVoucher { get; set; } = null;
+
     }
 }
