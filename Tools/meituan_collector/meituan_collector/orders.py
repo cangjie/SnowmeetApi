@@ -337,7 +337,7 @@ class OrderCollector:
             ob = item.get("orderBase") or {}
             order_id, order_no = ob.get("id"), ob.get("orderNo")
             if not order_id or not order_no:
-                result.warnings.append(f"{kind} 列表里有一张单缺少 id 或订单号，已跳过")
+                log.info("%s 列表里有一张单缺少 id 或订单号，已跳过", kind)
                 continue
             business_date = (ob.get("businessTime") or day.strftime("%Y/%m/%d")).replace("/", "-")
             if (budget is not None and budget[0] <= 0

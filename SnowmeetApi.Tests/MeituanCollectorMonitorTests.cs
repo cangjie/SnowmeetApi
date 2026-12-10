@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
+using SnowmeetApi.Controllers;
 using SnowmeetApi.Controllers.Fnb;
 using SnowmeetApi.Services.Fnb;
 using Xunit;
@@ -157,5 +158,87 @@ public class MeituanCollectorMonitorTests
     public void TokenCheck(string? expected, string? given, bool ok)
     {
         Assert.Equal(ok, MeituanCollectorController.TokenMatches(expected, given));
+    }
+
+    [Fact]
+    public async Task ScrapeError_AlertsImmediately_RepeatsAfterTwoHours_ThenRecovers()
+    {
+        var m = Create();
+        await m.OnHeartbeat(Beat());
+
+        var errBeat = new MeituanCollectorMonitor.Heartbeat
+        {
+            status = "error",
+            machine = "采集机-1",
+            message = "店内：打开列表页没等到列表数据：Timeout",
+            seconds_since_last_round = 120,
+            last_round_ok = false
+        };
+        var first = await m.OnHeartbeat(errBeat);
+        var msg = Assert.Single(first);
+        Assert.Contains("订单抓取失败", msg);
+        Assert.Contains("Timeout", msg);
+        Assert.Contains("采集机-1", msg);
+
+        _now = _now.AddMinutes(30);
+        Assert.Empty(await m.OnHeartbeat(errBeat));   // 2 小时内不重复
+
+        _now = _now.AddMinutes(95);
+        var again = await m.OnHeartbeat(errBeat);
+        Assert.Contains("再次提醒", Assert.Single(again));
+
+        _now = _now.AddMinutes(10);
+        var back = await m.OnHeartbeat(Beat("ok", sinceRound: 10));
+        Assert.Contains("已恢复正常", Assert.Single(back));
+        Assert.Empty(await m.OnHeartbeat(Beat("ok", sinceRound: 10)));
+    }
+
+    [Fact]
+    public async Task ScrapeError_IgnorableMissingIdWarning_DoesNotAlert()
+    {
+        var m = Create();
+        var res = await m.OnHeartbeat(new MeituanCollectorMonitor.Heartbeat
+        {
+            status = "error",
+            machine = "采集机-1",
+            message = "店内 列表里有一张单缺少 id 或订单号，已跳过",
+            seconds_since_last_round = 10,
+            last_round_ok = false
+        });
+        Assert.Empty(res);
+        Assert.Null(m.Current.error_since_utc);
+    }
+
+    [Fact]
+    public async Task NeedLogin_TakesPrecedenceOverError_NoDoubleRecovery()
+    {
+        var m = Create();
+        await m.OnHeartbeat(new MeituanCollectorMonitor.Heartbeat
+        {
+            status = "error",
+            machine = "采集机-1",
+            message = "接口返回 code=401",
+            seconds_since_last_round = 30,
+            last_round_ok = false
+        });
+        Assert.Single(_sent);
+
+        _now = _now.AddMinutes(2);
+        var login = await m.OnHeartbeat(Beat("need_login"));
+        Assert.Contains("登录已失效", Assert.Single(login));
+        Assert.Null(m.Current.error_since_utc);
+
+        _now = _now.AddMinutes(5);
+        var rec = await m.OnHeartbeat(Beat("ok"));
+        var recMsg = Assert.Single(rec);
+        Assert.Contains("已重新登录", recMsg);
+    }
+
+    [Fact]
+    public void DefaultReceivers_And_ReportAppId_AreConfiguredForCangJie()
+    {
+        Assert.Equal("Snowmeet-CangJie_1", MeituanCollectorMonitor.DefaultReceivers);
+        Assert.Equal(1000008, WeComController.REPORT_AGENT_ID);
+        Assert.Equal("Snowmeet-CangJie_1", MeituanCollectorMonitor.ReadReceivers());
     }
 }

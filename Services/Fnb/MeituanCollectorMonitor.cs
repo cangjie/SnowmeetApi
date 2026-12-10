@@ -3,30 +3,34 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Newtonsoft.Json;
-using SnowmeetApi.Controllers.Fnb;
+using SnowmeetApi.Controllers;
 using SnowmeetApi.Data;
 using Microsoft.Extensions.Configuration;
 
 namespace SnowmeetApi.Services.Fnb
 {
     /// <summary>
-    /// 美团管家采集程序（SnowmeetApi/Tools/meituan_collector，跑在门店电脑上）的状态看护。
-    /// 采集程序每 5 分钟发一次心跳；服务器据此发企业微信提醒——提醒只能从服务器发，
-    /// 因为企业微信接口有 IP 白名单，门店电脑的 IP 不在白名单里。
-    /// 提醒两类：
-    ///   1. 美团管家登录失效（采集程序上报 need_login）：立即提醒，没恢复每 2 小时再提醒；恢复后发「已恢复」。
-    ///   2. 采集电脑停了（关机、断网、程序退出）：超过 20 分钟没收到心跳就提醒，没恢复每 6 小时再提醒；
-    ///      程序还在跑、但超过 2 小时没完成一轮抓取（卡住）也提醒。恢复后发「已恢复」。
+    /// 美团管家采集程序（SnowmeetApi/Tools/meituan_collector，跑在采集电脑上）的状态看护。
+    /// 采集程序每 5 分钟发一次心跳（遇到登录失效/状态变化立即上报）；服务器通过企业微信「报表」应用（WeComController，agentid 1000008）发提醒，
+    /// 默认接收人为苍杰（Snowmeet-CangJie_1，可由工作目录 config.meituanCollectorNotify 覆盖）——提醒只能从服务器发，因为企业微信接口有 IP 白名单。
+    /// 提醒三类：
+    ///   1. 美团管家登录失效（采集程序上报 need_login）：立即提醒，没恢复每 2 小时再提醒；恢复后发「已重新登录」。
+    ///   2. 订单抓取失败（采集程序上报 error，过滤无 id/订单号的占位行提示）：立即提醒，没恢复每 2 小时再提醒；恢复后发「已恢复正常」。
+    ///   3. 采集电脑停机或卡住（offline / stalled）：超过 20 分钟没收到心跳或超过 2 小时未完成一轮就提醒；恢复后发「已恢复」。
     /// 状态存在工作目录的 meituan_collector_state.json，服务重启（发布）不丢。
     /// </summary>
     public sealed class MeituanCollectorMonitor
     {
+        public const string Purpose = "美团采集提醒";
+        public const string DefaultReceivers = "Snowmeet-CangJie_1";
         public static readonly TimeSpan OfflineAfter = TimeSpan.FromMinutes(20);
         public static readonly TimeSpan OfflineRepeat = TimeSpan.FromHours(6);
         public static readonly TimeSpan NeedLoginRepeat = TimeSpan.FromHours(2);
+        public static readonly TimeSpan ErrorRepeat = TimeSpan.FromHours(2);
         public static readonly TimeSpan StalledAfter = TimeSpan.FromHours(2);
         public static readonly TimeSpan StalledRepeat = TimeSpan.FromHours(6);
         static readonly TimeSpan Beijing = TimeSpan.FromHours(8);
@@ -54,9 +58,16 @@ namespace SnowmeetApi.Services.Fnb
             public int backfill_pending { get; set; }
             public DateTime? need_login_since_utc { get; set; }
             public DateTime? need_login_alerted_utc { get; set; }
+            public DateTime? error_since_utc { get; set; }
+            public DateTime? error_alerted_utc { get; set; }
+            public string? error_last_message { get; set; }
             public DateTime? offline_alerted_utc { get; set; }
             public DateTime? stalled_alerted_utc { get; set; }
         }
+
+        public static bool IsIgnorableErrorMessage(string? message) =>
+            !string.IsNullOrWhiteSpace(message)
+            && message.Contains("缺少 id 或订单号，已跳过", StringComparison.Ordinal);
 
         readonly Func<DateTime> _utcNow;
         readonly Func<string, Task<bool>> _send;
@@ -138,6 +149,9 @@ namespace SnowmeetApi.Services.Fnb
 
                 if (h.status == "need_login")
                 {
+                    s.error_since_utc = null;
+                    s.error_alerted_utc = null;
+                    s.error_last_message = null;
                     s.need_login_since_utc ??= now;
                     if (s.need_login_alerted_utc == null || now - s.need_login_alerted_utc.Value >= NeedLoginRepeat)
                     {
@@ -152,15 +166,49 @@ namespace SnowmeetApi.Services.Fnb
                         }
                     }
                 }
-                else if (s.need_login_since_utc != null)
+                else
                 {
-                    if (s.need_login_alerted_utc != null)
+                    if (s.need_login_since_utc != null)
                     {
-                        string msg = $"【美团采集】美团管家已重新登录，订单抓取已恢复（登录失效约 {Span(now - s.need_login_since_utc.Value)}）。";
-                        if (await _send(msg)) sent.Add(msg);
+                        if (s.need_login_alerted_utc != null)
+                        {
+                            string msg = $"【美团采集】美团管家已重新登录，订单抓取已恢复（登录失效约 {Span(now - s.need_login_since_utc.Value)}）。";
+                            if (await _send(msg)) sent.Add(msg);
+                        }
+                        s.need_login_since_utc = null;
+                        s.need_login_alerted_utc = null;
                     }
-                    s.need_login_since_utc = null;
-                    s.need_login_alerted_utc = null;
+
+                    bool isError = h.status == "error" && !IsIgnorableErrorMessage(h.message);
+                    if (isError)
+                    {
+                        s.error_since_utc ??= now;
+                        string reason = string.IsNullOrWhiteSpace(h.message) ? "未知错误" : h.message.Trim();
+                        s.error_last_message = reason;
+                        if (s.error_alerted_utc == null || now - s.error_alerted_utc.Value >= ErrorRepeat)
+                        {
+                            string again = s.error_alerted_utc == null ? "" : $"（已持续 {Span(now - s.error_since_utc.Value)}，再次提醒）";
+                            string msg = $"【美团采集】订单抓取失败{again}。\n" +
+                                         $"失败原因：{reason}\n" +
+                                         $"首次失败时间：{Bj(s.error_since_utc)}，节点：{Where()}。请检查采集程序或美团管家页面。";
+                            if (await _send(msg))
+                            {
+                                sent.Add(msg);
+                                s.error_alerted_utc = now;
+                            }
+                        }
+                    }
+                    else if (s.error_since_utc != null && (h.status == "ok" || h.last_round_ok == true))
+                    {
+                        if (s.error_alerted_utc != null)
+                        {
+                            string msg = $"【美团采集】订单抓取已恢复正常（异常持续约 {Span(now - s.error_since_utc.Value)}）。";
+                            if (await _send(msg)) sent.Add(msg);
+                        }
+                        s.error_since_utc = null;
+                        s.error_alerted_utc = null;
+                        s.error_last_message = null;
+                    }
                 }
 
                 // 卡住后又完成了一轮
@@ -233,8 +281,8 @@ namespace SnowmeetApi.Services.Fnb
         /// <summary>采集程序上报用的令牌：工作目录 config.meituanCollectorToken。文件不存在或为空时一律拒绝。</summary>
         public static string? ReadToken() => ReadConfigLine("config.meituanCollectorToken");
 
-        /// <summary>提醒接收人：工作目录 config.meituanCollectorNotify，一行企业微信 UserId，多个用 | 分隔。缺省不发。</summary>
-        public static string? ReadReceivers() => ReadConfigLine("config.meituanCollectorNotify");
+        /// <summary>提醒接收人：工作目录 config.meituanCollectorNotify，一行企业微信 UserId，多个用 | 分隔。未配置时默认发给苍杰。</summary>
+        public static string? ReadReceivers() => ReadConfigLine("config.meituanCollectorNotify") ?? DefaultReceivers;
 
         static string? ReadConfigLine(string fileName)
         {
@@ -256,16 +304,30 @@ namespace SnowmeetApi.Services.Fnb
             async Task<bool> Send(string text)
             {
                 string? to = ReadReceivers();
-                if (to == null)
+                if (string.IsNullOrWhiteSpace(to))
                 {
-                    Console.WriteLine("[美团采集提醒] 没有配置接收人（config.meituanCollectorNotify），未发送：" + text);
+                    Console.WriteLine("[美团采集提醒] 没有配置接收人，未发送：" + text);
                     return false;
                 }
-                using var scope = scopes.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<ApplicationDBContext>();
-                var config = scope.ServiceProvider.GetRequiredService<IConfiguration>();
-                var res = await new FnbWeComController(db, config).SendText(text, to, "美团采集提醒");
-                return res != null && res.errcode == 0;
+                try
+                {
+                    using var scope = scopes.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<ApplicationDBContext>();
+                    var config = scope.ServiceProvider.GetRequiredService<IConfiguration>();
+                    var http = scope.ServiceProvider.GetService<IHttpContextAccessor>();
+                    var res = await new WeComController(db, config, http!).SendText(text, to, Purpose);
+                    bool accepted = res != null && res.errmsg != null && res.errcode == 0;
+                    if (accepted && !string.IsNullOrWhiteSpace(res!.invaliduser))
+                    {
+                        Console.WriteLine("[美团采集提醒] 有收件人无效：" + res.invaliduser);
+                    }
+                    return accepted;
+                }
+                catch (Exception e)
+                {
+                    Console.WriteLine("[美团采集提醒] 发送异常：" + e.GetType().Name + " " + e.Message);
+                    return false;
+                }
             }
             return new MeituanCollectorMonitor(Send, null, Path.Combine(Util.workingPath, "meituan_collector_state.json"));
         }
