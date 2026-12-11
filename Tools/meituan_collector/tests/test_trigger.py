@@ -35,7 +35,7 @@ class TodayOnlyOrderCollectorTest(unittest.IsolatedAsyncioTestCase):
             collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
             seen_calls: list[tuple[date, bool, object]] = []
 
-            async def fake_check_day(day, force, budget, result):
+            async def fake_check_day(day, force, budget, result, instore_only=False):
                 seen_calls.append((day, force, budget))
                 result.orders += 2
                 return False, 0
@@ -64,7 +64,7 @@ class TodayOnlyOrderCollectorTest(unittest.IsolatedAsyncioTestCase):
             collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
             seen_days: list[date] = []
 
-            async def fake_check_day(day, force, budget, result):
+            async def fake_check_day(day, force, budget, result, instore_only=False):
                 seen_days.append(day)
                 return False, 0
 

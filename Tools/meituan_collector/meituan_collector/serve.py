@@ -22,12 +22,12 @@ from .trigger import TriggerServer, _round_summary
 
 async def run_round(session: BrowserSession, orders: OrderCollector, force_dishes: bool = False,
                     dishes_only: bool = False, today_only: bool = False,
-                    force: bool = False) -> tuple[list[str], RoundResult | None]:
+                    force: bool = False, instore_only: bool = False) -> tuple[list[str], RoundResult | None]:
     """在当前 session.page 上抓一轮：订单（含详情、退款）+ 当天还没抓过的菜品档案。"""
     warnings: list[str] = []
     round_result: RoundResult | None = None
     if not dishes_only:
-        r = await orders.run_once(today_only=today_only, force=force)
+        r = await orders.run_once(today_only=today_only, force=force, instore_only=instore_only)
         round_result = r
         log.info("订单完成（%s）：列表共 %d 单，抓详情 %d 张，未变化跳过 %d 张，内容有变化 %d 张，退款单 %d 笔。%s",
                  "、".join(r.days + [f"补抓 {d}" for d in r.backfill_days]), r.orders, r.details_fetched,
@@ -112,8 +112,10 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                     trigger.round_running = True
                     try:
                         async with locks.holding_round(config.out):
+                            # 触发那一轮只抓店内（用户 2026-12-11 定：外卖不需要）
                             summary = await _one_round(
-                                session, main, orders, state, today_only=True, force=trig_force, trigger=trigger)
+                                session, main, orders, state, today_only=True, force=trig_force, trigger=trigger,
+                                instore_only=True)
                     finally:
                         trigger.round_running = False
                         _sync_trigger_status(trigger, session, orders)
@@ -152,7 +154,7 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
 
 async def _one_round(session: BrowserSession, main, orders: OrderCollector, state: RoundState,
                      today_only: bool = False, force: bool = False,
-                     trigger: TriggerServer | None = None) -> dict:
+                     trigger: TriggerServer | None = None, instore_only: bool = False) -> dict:
     # 每轮在新标签页里抓，抓完关掉；主标签页留给人看和登录。
     tracing = session.config.trace_rounds
     work = await session.context.new_page()
@@ -160,7 +162,8 @@ async def _one_round(session: BrowserSession, main, orders: OrderCollector, stat
     try:
         if tracing:
             await session.context.tracing.start(screenshots=True, snapshots=True)
-        warnings, round_result = await run_round(session, orders, today_only=today_only, force=force)
+        warnings, round_result = await run_round(session, orders, today_only=today_only, force=force,
+                                                 instore_only=instore_only)
         if round_result is not None and session.config.server_token:
             sync_days = sorted(set(round_result.days + round_result.backfill_days))
             if sync_days:

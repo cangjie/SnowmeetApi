@@ -54,6 +54,7 @@ LIST_PAGES = [
     ("外卖", ORIGIN + "/web/report/orderListWM#/rms-report/orderListWM", "/reports/order-detail-platform/list"),
     ("外卖自营", ORIGIN + "/web/report/orderListWMSelf#/rms-report/orderListWMSelf", "/reports/order-detail-self/list"),
 ]
+INSTORE_KIND = "店内"
 PLATFORM_SOURCES = ("美团外卖", "饿了么", "淘宝闪购")
 
 SUMMARY_HEADER = ["营业日", "类型", "来源", "订单号", "下单时间", "状态", "订单金额", "实付", "收入",
@@ -232,10 +233,12 @@ class OrderCollector:
         self.backfill_pending = 0
         self._failures = 0  # 详情、退款单打开失败的次数，用来判断某天是否抓完整
 
-    async def run_once(self, today_only: bool = False, force: bool = False) -> RoundResult:
+    async def run_once(self, today_only: bool = False, force: bool = False,
+                       instore_only: bool = False) -> RoundResult:
+        """instore_only：只抓店内订单列表和详情，跳过外卖平台、外卖自营和退款单列表（触发那一轮用）。"""
         self.session.listeners.append(self._save_dictionaries)
         try:
-            return await self._run_once(today_only=today_only, force_override=force)
+            return await self._run_once(today_only=today_only, force_override=force, instore_only=instore_only)
         finally:
             self.session.listeners.remove(self._save_dictionaries)
 
@@ -261,7 +264,8 @@ class OrderCollector:
             due = due[:limit]
         return due
 
-    async def _run_once(self, today_only: bool = False, force_override: bool = False) -> RoundResult:
+    async def _run_once(self, today_only: bool = False, force_override: bool = False,
+                        instore_only: bool = False) -> RoundResult:
         result = RoundResult()
         today = date.today()
         self._load_coverage(today)
@@ -284,7 +288,7 @@ class OrderCollector:
 
         # 1. 当天营业日（每次都查）和近 N 天到期兜底日
         for day in regular:
-            complete, _ = await self._check_day(day, force, None, result)
+            complete, _ = await self._check_day(day, force, None, result, instore_only=instore_only)
             result.days.append(day.isoformat())
             if not today_only:
                 self.recent_day_checked[day] = time.monotonic()
@@ -318,14 +322,16 @@ class OrderCollector:
         return result
 
     async def _check_day(self, day: date, force: bool, budget: list[int] | None,
-                         result: RoundResult) -> tuple[bool, int]:
+                         result: RoundResult, instore_only: bool = False) -> tuple[bool, int]:
         """查一个营业日：订单列表 → 需要的详情 → 退款单列表 → 汇总表。
         budget 不为空时最多打开这么多张详情（补抓用），剩下的下一轮再来。
+        instore_only 时只查店内列表和详情：不查外卖、退款单，不写汇总表（缺外卖行），也不算抓完整。
         返回（这一天是否已抓完整, 因额度不够还没抓的详情数）。"""
         failures_before = self._failures
         lists_ok = True
         orders: list[tuple[str, dict]] = []
-        for kind, page_url, list_api in LIST_PAGES:
+        pages = [p for p in LIST_PAGES if p[0] == INSTORE_KIND] if instore_only else LIST_PAGES
+        for kind, page_url, list_api in pages:
             items, ok = await self._fetch_list(kind, page_url, list_api, day, result.warnings)
             lists_ok &= ok
             orders += [(kind, i) for i in items]
@@ -351,6 +357,11 @@ class OrderCollector:
             if budget is not None:
                 budget[0] -= result.details_fetched - fetched_before
             rows.append(summary_row(kind, ob, (saved or {}).get("detail"), (saved or {}).get("refunds") or [], saved))
+
+        if instore_only:
+            # 退款单和汇总表留给定时那一轮（营业时段每分钟一次）
+            write_json(self.state_path, self.state)
+            return False, remaining
 
         # 退款单列表：接住订单字段不变的退款（店内部分退款），以及过了零点才发生的退款
         refunds, refunds_ok = await self._fetch_refund_list(day, result.warnings)
