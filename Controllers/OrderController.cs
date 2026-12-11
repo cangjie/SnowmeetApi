@@ -2866,6 +2866,11 @@ namespace SnowmeetApi.Controllers
                 // 外层已持餐饮订单锁，不能再次进入同一个非重入锁。
                 await DealSuccessPaidOrderCore(order, payment.id);
             }
+            else if (order.type == "租赁" && payment.amount == 0 && !payLater)
+            {
+                // 0 元确认没有支付记录，不能通过支付回调查找 payment.id。
+                await DealSuccessPaidOrderUnlocked(order.id, null, staff.id);
+            }
             else await DealSuccessPaidOrder(order.id, payment.id);
             return Ok(new ApiResult<Models.Order>()
             {
@@ -2941,7 +2946,7 @@ namespace SnowmeetApi.Controllers
             await WithRestaurantPaymentLock(orderId, async () => { await DealSuccessPaidOrderUnlocked(orderId, paymentId); return true; });
         }
 
-        private async Task DealSuccessPaidOrderUnlocked(int orderId, int? paymentId)
+        private async Task DealSuccessPaidOrderUnlocked(int orderId, int? paymentId, int? zeroRentConfirmedBy = null)
         {
             if (await new CareCardSaleService(_db, _config, _http).CompletePaidAsync(orderId, paymentId)) return;
             Models.Order order = await _db.order.Where(o => o.id == orderId)
@@ -2951,7 +2956,7 @@ namespace SnowmeetApi.Controllers
             try
             {
                 if (order.type == "养护") await CareCardSaleService.LockAsync(_db, "care-card-order:" + order.id);
-                await DealSuccessPaidOrderCore(order, paymentId);
+                await DealSuccessPaidOrderCore(order, paymentId, zeroRentConfirmedBy);
                 if (careTransaction != null) await careTransaction.CommitAsync();
             }
             catch
@@ -2961,7 +2966,7 @@ namespace SnowmeetApi.Controllers
             }
         }
 
-        private async Task DealSuccessPaidOrderCore(Models.Order order, int? paymentId)
+        private async Task DealSuccessPaidOrderCore(Models.Order order, int? paymentId, int? zeroRentConfirmedBy = null)
         {
             order.dealed = 1;
             order.pay_flow_status = Models.Order.PayFlowStatus.已支付.ToString();
@@ -3019,6 +3024,17 @@ namespace SnowmeetApi.Controllers
             switch (order.type)
             {
                 case "租赁":
+                    if (zeroRentConfirmedBy.HasValue)
+                    {
+                        // 招待项已在 PlaceRentOrder 生效；其余原始租赁按正常发放和计租规则生效。
+                        var rentalIds = await _db.rental.AsNoTracking()
+                            .Where(r => r.order_id == order.id && r.valid == 1 && r.appending == null && !r.entertain)
+                            .Select(r => r.id).ToListAsync();
+                        var rentHelper = new RentController(_db, _config, _http);
+                        foreach (var rentalId in rentalIds)
+                            await rentHelper.EffectRental(rentalId, zeroRentConfirmedBy.Value);
+                        break;
+                    }
                     CoreDataModLog orderLog = CoreDataModLog.CreateManualLog("Order", "", order.id, "租赁支付回调", null, null, null,
                         paymentId.ToString(), "支付成功，开始生效租赁订单");
                     await _db.coreDataModLog.AddAsync(orderLog);
