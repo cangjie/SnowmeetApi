@@ -681,10 +681,16 @@ namespace SnowmeetApi.Controllers
                             // 否则该支付宝账号永远绑不上、下次仍要靠 session 兜底、alipayPayerId getter 也取不到。
                             // member_id 已知时不覆盖订单归属，仅补绑 openid；为空时用物化结果回填。
                             // 例外：免验证订单（订单会员有绑定手机号），付款账号只记在付款记录上，不绑账号、不建会员。
-                            int? orderMemberId = await _db.order.Where(o => o.id == payment.order_id)
-                                .Select(o => o.member_id).FirstOrDefaultAsync();
-                            if (!string.IsNullOrEmpty(payerOpenId)
-                                && !await SnowmeetApi.Helpers.AlipayPayRules.SkipsPhoneVerifyAsync(_db, orderMemberId))
+                            var orderInfo = await _db.order.Where(o => o.id == payment.order_id)
+                                .Select(o => new { o.member_id, o.order_source, o.source_order_no }).FirstOrDefaultAsync();
+                            bool isGuestSelfPay = orderInfo != null
+                                && orderInfo.order_source == Models.RestaurantOrder.OrderSource
+                                && orderInfo.source_order_no != null
+                                && orderInfo.source_order_no.StartsWith("rs_a", StringComparison.Ordinal)
+                                && orderInfo.member_id == null
+                                && payment.member_id == null;
+                            if (!isGuestSelfPay && !string.IsNullOrEmpty(payerOpenId)
+                                && !await SnowmeetApi.Helpers.AlipayPayRules.SkipsPhoneVerifyAsync(_db, orderInfo?.member_id))
                             {
                                 int? resolvedMemberId = await _materializeAlipayMemberOnPaid(payment, payerOpenId);
                                 if (resolvedMemberId != null && payment.member_id == null)

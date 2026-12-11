@@ -548,4 +548,103 @@ public class RestaurantSelfPayTests
         Assert.True(state.canRedeem);
         Assert.Single(state.memberVouchers);
     }
+
+    [Fact]
+    public async Task AlipayQrCreationAndMatchedMemberSkipsPhoneAndPaysDirectly()
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.memberSocialAccount.Add(new MemberSocialAccount { member_id = CoachFixture.StudentA, type = "alipay_payerid", num = "ali-open-3", valid = 1 });
+        f.Db.miniSession.Add(new MiniSession { session_key = "ali-sess-3", session_type = "alipay_payerid", member_id = null,
+            alipay_openid = "ali-open-3", alipay_payerid = "20880003", valid = 1, expire_date = DateTime.Now.AddHours(2) });
+        await f.Db.SaveChangesAsync();
+
+        var created = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 50m, payChannel = "alipay",
+            tables = new() { new() { tableNo = "厅2" } } }, "session-1")));
+        var code = created.GetProperty("code").GetString()!;
+        Assert.StartsWith("rs_a", code);
+        Assert.Equal("alipay", created.GetProperty("payChannel").GetString());
+        Assert.Contains("alipays://platformapi/startapp?appId=2021006157624571&page=", created.GetProperty("qrText").GetString());
+        Assert.Contains(Uri.EscapeDataString("pages/restaurant_self_pay/index?code=" + code), created.GetProperty("qrText").GetString());
+
+        var scanned = View(R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "ali-sess-3")));
+        Assert.True(scanned.GetProperty("hasMember").GetBoolean());
+
+        var submitted = View(R(await C(f).Submit(new() { code = code, totalAmount = 50m }, "ali-sess-3")));
+        var orderId = submitted.GetProperty("orderId").GetInt32();
+        var paymentId = submitted.GetProperty("paymentId").GetInt32();
+        var order = await f.NewContext().order.SingleAsync(o => o.id == orderId);
+        var payment = await f.NewContext().orderPayment.SingleAsync(p => p.id == paymentId);
+        Assert.Equal(CoachFixture.StudentA, order.member_id);
+        Assert.Equal(CoachFixture.StudentA, payment.member_id);
+        Assert.Equal("支付宝", payment.pay_method);
+        Assert.Equal("ali-open-3", payment.ali_buyer_id);
+
+        Assert.True((await RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "ali-sess-3")).allowed);
+        Assert.False((await RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "session-3")).allowed);
+    }
+
+    [Fact]
+    public async Task AlipayUnmatchedGuestSkipsPhoneAndCreatesGuestOrder()
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.miniSession.Add(new MiniSession { session_key = "ali-sess-guest", session_type = "alipay_payerid", member_id = null,
+            alipay_openid = "ali-open-guest", alipay_payerid = "20889999", valid = 1, expire_date = DateTime.Now.AddHours(2) });
+        await f.Db.SaveChangesAsync();
+        int membersBefore = await f.NewContext().member.CountAsync();
+
+        var created = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 20m, payChannel = "alipay",
+            tables = new() { new() { tableNo = "散台" } } }, "session-1")));
+        var code = created.GetProperty("code").GetString()!;
+
+        var scanned = View(R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "ali-sess-guest")));
+        Assert.False(scanned.GetProperty("hasMember").GetBoolean());
+
+        var submitted = View(R(await C(f).Submit(new() { code = code, totalAmount = 20m }, "ali-sess-guest")));
+        var orderId = submitted.GetProperty("orderId").GetInt32();
+        var paymentId = submitted.GetProperty("paymentId").GetInt32();
+        var order = await f.NewContext().order.SingleAsync(o => o.id == orderId);
+        var payment = await f.NewContext().orderPayment.SingleAsync(p => p.id == paymentId);
+        Assert.Null(order.member_id);
+        Assert.Null(payment.member_id);
+        Assert.Equal(membersBefore, await f.NewContext().member.CountAsync());
+    }
+
+    [Fact]
+    public async Task AlipayUnmatchedCustomerAuthorizesPhoneMatchingExistingMemberOrCreatingNewMember()
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.miniSession.Add(new MiniSession { session_key = "ali-sess-existing", session_type = "alipay_payerid", member_id = null,
+            alipay_openid = "ali-open-ex", alipay_payerid = "20881111", valid = 1, expire_date = DateTime.Now.AddHours(2) });
+        f.Db.miniSession.Add(new MiniSession { session_key = "ali-sess-brandnew", session_type = "alipay_payerid", member_id = null,
+            alipay_openid = "ali-open-new", alipay_payerid = "20882222", valid = 1, expire_date = DateTime.Now.AddHours(2) });
+        await f.Db.SaveChangesAsync();
+
+        // 1) 手机号匹配已有会员 StudentB (13800001004)
+        var c1 = C(f);
+        c1.AlipayPhoneDecryptor = _ => "13800001004";
+        var code1 = View(R(await c1.Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 30m, payChannel = "alipay",
+            tables = new() { new() { tableNo = "厅1" } } }, "session-1"))).GetProperty("code").GetString()!;
+        await c1.Scan(new() { code = code1, flowVersion = 2 }, "ali-sess-existing");
+        var verified1 = View(R(await c1.VerifyPhone(new() { code = code1, encData = "enc" }, "ali-sess-existing")));
+        Assert.True(verified1.GetProperty("hasMember").GetBoolean());
+        var sub1 = View(R(await c1.Submit(new() { code = code1, totalAmount = 30m }, "ali-sess-existing")));
+        var order1 = await f.NewContext().order.SingleAsync(o => o.id == sub1.GetProperty("orderId").GetInt32());
+        Assert.Equal(CoachFixture.StudentB, order1.member_id);
+        Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == CoachFixture.StudentB && m.type == "alipay_payerid" && m.num == "ali-open-ex" && m.valid == 1));
+
+        // 2) 手机号未匹配任何会员 → 建新会员 + cell + alipay_payerid
+        var c2 = C(f);
+        c2.AlipayPhoneDecryptor = _ => "13999990001";
+        var code2 = View(R(await c2.Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 40m, payChannel = "alipay",
+            tables = new() { new() { tableNo = "厅3" } } }, "session-1"))).GetProperty("code").GetString()!;
+        await c2.Scan(new() { code = code2, flowVersion = 2 }, "ali-sess-brandnew");
+        var verified2 = View(R(await c2.VerifyPhone(new() { code = code2, encData = "enc" }, "ali-sess-brandnew")));
+        Assert.True(verified2.GetProperty("hasMember").GetBoolean());
+        var sub2 = View(R(await c2.Submit(new() { code = code2, totalAmount = 40m }, "ali-sess-brandnew")));
+        var order2 = await f.NewContext().order.SingleAsync(o => o.id == sub2.GetProperty("orderId").GetInt32());
+        Assert.NotNull(order2.member_id);
+        Assert.True(order2.member_id > CoachFixture.Clerk);
+        Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == order2.member_id && m.type == "cell" && m.num == "13999990001" && m.valid == 1));
+        Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == order2.member_id && m.type == "alipay_payerid" && m.num == "ali-open-new" && m.valid == 1));
+    }
 }

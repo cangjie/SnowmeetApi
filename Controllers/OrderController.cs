@@ -2510,6 +2510,8 @@ namespace SnowmeetApi.Controllers
 
         private async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPaymentCore(int paymentId, string sessionKey)
         {
+            if (!(await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey)).allowed)
+                return Ok(new ApiResult<OrderPayment?> { code = 1, message = "请使用扫码的支付宝支付" });
             // 2026-06-03: 用户原则 alipay 路径推迟建会员到支付成功 notify。
             // 2026-06-06: 用户要求后续下单只提交支付宝 open_id，不再依赖 payer_id。
             // 因此这里仅读取 mini_session.alipay_openid。
