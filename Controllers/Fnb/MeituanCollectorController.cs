@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
@@ -16,6 +18,7 @@ namespace SnowmeetApi.Controllers.Fnb
     /// 美团管家采集程序（Tools/meituan_collector）心跳接收、内网触发及订单匹配入库入口。
     /// 鉴权：请求头 X-Collector-Token，与服务器工作目录 config.meituanCollectorToken 的内容一致才接受；
     /// TriggerToday / TriggerStatus / LinkedOrders / OrderModLogs 也支持职级 >= 100 的员工 sessionKey 调用。
+    /// 例外：临时计时接口 TriggerTimingTest 无需鉴权（用户 2026-12-11 要求，测完应删除）。
     /// 企业微信提醒由 MeituanCollectorMonitor 在服务器上发出（企业微信接口有 IP 白名单）。
     /// </summary>
     [Route("api/[controller]/[action]")]
@@ -26,17 +29,20 @@ namespace SnowmeetApi.Controllers.Fnb
         readonly MeituanCollectorTriggerClient _trigger;
         readonly ApplicationDBContext _db;
         readonly MeituanOrderSyncService _sync;
+        readonly MeituanTriggerTimingGate _timingGate;
 
         public MeituanCollectorController(
             MeituanCollectorMonitor monitor,
             MeituanCollectorTriggerClient trigger,
             ApplicationDBContext db,
-            MeituanOrderSyncService? sync = null)
+            MeituanOrderSyncService? sync = null,
+            MeituanTriggerTimingGate? timingGate = null)
         {
             _monitor = monitor;
             _trigger = trigger;
             _db = db;
             _sync = sync ?? new MeituanOrderSyncService(db);
+            _timingGate = timingGate ?? MeituanTriggerTimingGate.Shared;
         }
 
         public static bool TokenMatches(string? expected, string? given)
@@ -81,6 +87,125 @@ namespace SnowmeetApi.Controllers.Fnb
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var res = await _trigger.TriggerTodayAsync(force: force, wait: wait, ct: ct);
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
+        }
+
+        /// <summary>
+        /// 临时计时测试（无需鉴权，浏览器直接打开）：触发采集机立即抓一轮今天订单，等它抓完，返回各段耗时。
+        /// table 可选：抓完再查这张桌的美团未结账单数，确认新下的单已抓到。
+        /// timeoutSeconds 默认 55（nginx 默认 60 秒断开），可调 5～240。
+        /// 只返回耗时与计数，不返回订单号、菜品、金额；同一时间只放行一个请求，结束后冷却 10 秒。
+        /// </summary>
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<object?>>> TriggerTimingTest(string? table = null, int timeoutSeconds = 55)
+        {
+            string? busy = _timingGate.TryEnter();
+            if (busy != null) return Ok(new ApiResult<object?> { code = 1, message = busy, data = null });
+            try
+            {
+                var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+                int timeout = Math.Clamp(timeoutSeconds, 5, 240);
+                var startedAt = DateTime.Now;
+                var total = Stopwatch.StartNew();
+                var step = Stopwatch.StartNew();
+
+                var status = await _trigger.GetStatusAsync(ct);
+                long statusMs = step.ElapsedMilliseconds;
+
+                step.Restart();
+                var trig = await _trigger.TriggerTodayAsync(force: false, wait: true, ct: ct, timeout: TimeSpan.FromSeconds(timeout));
+                long triggerMs = step.ElapsedMilliseconds;
+                // 我们这边等满 timeout 被掐断时，客户端报的是「连接采集机超时」，这里单独标出来
+                bool timedOut = !trig.Ok && trig.StatusCode == 0 && triggerMs >= timeout * 1000L - 500;
+
+                object? unpaid = null;
+                string normalizedTable = MeituanOrderSyncService.NormalizeTableNo(table);
+                if (!string.IsNullOrEmpty(normalizedTable))
+                {
+                    step.Restart();
+                    var res = await _trigger.GetUnpaidOrdersAsync(normalizedTable, ct);
+                    unpaid = new
+                    {
+                        table = normalizedTable,
+                        ms = step.ElapsedMilliseconds,
+                        ok = res.Ok,
+                        error = res.Error,
+                        count = JsonArrayCount(res.Data, "orders")
+                    };
+                }
+                total.Stop();
+
+                var lastRound = JsonProp(status.Data, "last_round");
+                var data = new
+                {
+                    startedAt = startedAt.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                    finishedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                    totalMs = total.ElapsedMilliseconds,
+                    totalSeconds = Math.Round(total.Elapsed.TotalSeconds, 1),
+                    timeoutSeconds = timeout,
+                    statusBefore = new
+                    {
+                        ms = statusMs,
+                        ok = status.Ok,
+                        error = status.Error,
+                        roundRunning = JsonBool(status.Data, "round_running"),
+                        pendingTrigger = JsonBool(status.Data, "pending_trigger"),
+                        waitingLogin = JsonBool(status.Data, "waiting_login"),
+                        lastRoundAt = lastRound.HasValue ? JsonString(lastRound.Value, "at") : null
+                    },
+                    trigger = new
+                    {
+                        ms = triggerMs,
+                        ok = trig.Ok,
+                        timedOut,
+                        httpStatus = trig.StatusCode,
+                        error = timedOut ? $"等了 {timeout} 秒采集机仍未抓完" : trig.Error,
+                        at = JsonString(trig.Data, "at"),
+                        orders = JsonLong(trig.Data, "orders"),
+                        detailsFetched = JsonLong(trig.Data, "details_fetched"),
+                        detailsSkipped = JsonLong(trig.Data, "details_skipped"),
+                        changed = JsonLong(trig.Data, "changed"),
+                        refundsSeen = JsonLong(trig.Data, "refunds_seen")
+                    },
+                    unpaid
+                };
+                string message = trig.Ok ? "" : (timedOut ? $"等了 {timeout} 秒采集机仍未抓完" : trig.Error ?? "触发失败");
+                return Ok(new ApiResult<object?> { code = trig.Ok ? 0 : 1, message = message, data = data });
+            }
+            finally
+            {
+                _timingGate.Exit();
+            }
+        }
+
+        static JsonElement? JsonProp(object? data, string name)
+        {
+            if (data is JsonElement el && el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v)) return v;
+            return null;
+        }
+
+        static bool? JsonBool(object? data, string name) => JsonProp(data, name)?.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
+
+        static long? JsonLong(object? data, string name)
+        {
+            var v = JsonProp(data, name);
+            return v is { ValueKind: JsonValueKind.Number } n && n.TryGetInt64(out var i) ? i : null;
+        }
+
+        static string? JsonString(object? data, string name)
+        {
+            var v = JsonProp(data, name);
+            return v is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+        }
+
+        static int? JsonArrayCount(object? data, string name)
+        {
+            var v = JsonProp(data, name);
+            return v is { ValueKind: JsonValueKind.Array } a ? a.GetArrayLength() : null;
         }
 
         [HttpGet]
