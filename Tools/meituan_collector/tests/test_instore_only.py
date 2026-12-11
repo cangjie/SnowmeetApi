@@ -6,7 +6,7 @@
 
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +16,7 @@ from meituan_collector.orders import OrderCollector, RoundResult
 
 
 def _collector(tmp: str) -> tuple[OrderCollector, list[str], list[date]]:
-    cfg = config_mod.Config(output_dir="out", start_date=date.today().isoformat())
+    cfg = config_mod.Config(output_dir="out", active_hours="15:00-04:00")
     cfg.config_dir = Path(tmp)
     collector = OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
     kinds: list[str] = []
@@ -32,62 +32,26 @@ def _collector(tmp: str) -> tuple[OrderCollector, list[str], list[date]]:
 
     collector._fetch_list = fake_fetch_list  # type: ignore[method-assign]
     collector._fetch_refund_list = fake_fetch_refund_list  # type: ignore[method-assign]
-    collector._load_coverage(date.today())
     return collector, kinds, refund_days
-
-
-class CheckDayInstoreOnlyTest(unittest.IsolatedAsyncioTestCase):
-    async def test_default_fetches_all_three_lists_and_refunds(self):
-        with tempfile.TemporaryDirectory() as d:
-            collector, kinds, refund_days = _collector(d)
-            day = date.today()
-
-            await collector._check_day(day, False, None, RoundResult())
-
-            self.assertEqual(kinds, ["店内", "外卖", "外卖自营"])
-            self.assertEqual(refund_days, [day])
-            self.assertTrue((collector.out / f"summary_{day.isoformat()}.csv").exists())
-
-    async def test_instore_only_skips_takeaway_lists_and_refunds(self):
-        with tempfile.TemporaryDirectory() as d:
-            collector, kinds, refund_days = _collector(d)
-            day = date.today()
-
-            complete, remaining = await collector._check_day(day, False, None, RoundResult(), instore_only=True)
-
-            self.assertEqual(kinds, ["店内"])
-            self.assertEqual(refund_days, [])
-            self.assertFalse(complete)
-            self.assertEqual(remaining, 0)
-            # 只抓了店内，不能用残缺的结果覆盖当天汇总表（外卖行会丢）
-            self.assertFalse((collector.out / f"summary_{day.isoformat()}.csv").exists())
-
-    async def test_instore_only_never_marks_a_past_day_complete(self):
-        with tempfile.TemporaryDirectory() as d:
-            collector, _, _ = _collector(d)
-            past = date(2026, 12, 1)
-
-            complete, _ = await collector._check_day(past, False, None, RoundResult(), instore_only=True)
-
-            self.assertFalse(complete)
 
 
 class RunOnceInstoreOnlyTest(unittest.IsolatedAsyncioTestCase):
     async def test_run_once_passes_instore_only_to_check_day(self):
         with tempfile.TemporaryDirectory() as d:
             collector, _, _ = _collector(d)
-            calls: list[tuple[date, bool]] = []
+            calls: list[tuple[datetime, bool]] = []
 
-            async def fake_check_day(day, force, budget, result, instore_only=False):
-                calls.append((day, instore_only))
-                return False, 0
+            async def fake_check_window(start, end, force, result, instore_only=False, now=None):
+                calls.append((start, instore_only))
 
-            collector._check_day = fake_check_day  # type: ignore[method-assign]
+            collector._check_window = fake_check_window  # type: ignore[method-assign]
+            now = datetime(2026, 12, 11, 20, 0)
 
-            await collector.run_once(today_only=True, instore_only=True)
-            await collector.run_once(today_only=True)
+            await collector.run_once(today_only=True, instore_only=True, now=now)
+            await collector.run_once(today_only=True, now=now)
 
-            self.assertEqual(calls, [(date.today(), True), (date.today(), False)])
+            start = datetime(2026, 12, 11, 15, 0)
+            self.assertEqual(calls, [(start, True), (start, False)])
 
 
 class RunRoundInstoreOnlyTest(unittest.IsolatedAsyncioTestCase):

@@ -12,21 +12,11 @@
   "direct_interface": null,
   // 调试用代理，例如 socks5://127.0.0.1:1080（和 direct_interface 二选一）
   "proxy": null,
-  "interval_minutes": 3,
-  "idle_interval_minutes": 60,
-  "active_hours": "06:00-24:00",
-  // 昨天的订单和退款每隔多久再查一次；配合 recent_days_count 可扩大到近 N 天（如 7 天）定期兜底
-  "previous_day_check_minutes": 60,
-  "recent_days_count": 1,
-  // 营业时段每轮最多顺带兜底几个到期的历史日（0 表示不限制）
-  "recent_days_per_active_round": 1,
-  // 每隔多久不看指纹、把检查范围内所有订单的详情重抓一遍兜底
+  // 只在抓取时段内每 interval_minutes 分钟抓一轮「最近一个开始时刻（如 15:00）起下的单」，其余时间不抓
+  "interval_minutes": 1,
+  "active_hours": "15:00-04:00",
+  // 每隔多久不看指纹、把窗口内所有订单的详情重抓一遍兜底
   "full_refresh_minutes": 120,
-  // 从哪个营业日开始抓（YYYY-MM-DD）。null：从程序第一次运行那天开始。
-  // 改早，或者电脑停机几天后重新开机，没抓完整的日子都会逐天补上。
-  "start_date": null,
-  // 补抓时每轮最多打开多少张详情，避免补抓耽误当天的抓取
-  "backfill_details_per_round": 20,
   "login_wait_minutes": 10,
   "debug_port": 9222,
   "trace_rounds": false,

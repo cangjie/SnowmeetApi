@@ -1,16 +1,17 @@
 """抓一轮订单。
 
-检查范围：当天每轮都查；昨天每隔 previous_day_check_minutes 查一次（过了零点仍要接住昨天订单的退款、取消）；
-前天及更早的订单不再检查。
-补抓：从 start_date 起，某天的订单、详情、退款都抓全了（且那天已经过去）就记为「完整」（out/coverage.json）。
-电脑停机几天、或把 start_date 改早，没完整的日子会按从早到晚逐天补上；每轮最多补 backfill_details_per_round 张详情。
+检查范围（用户 2026-12-11 定）：按下单时间，只抓「最近一个营业开始时刻（如 15:00）到现在」下的单——
+没过零点抓今天 15:00 起的，过了零点抓昨天 15:00 起的。列表按日期查（过了零点一次查昨天到今天），
+拿回来再按 orderTime 筛到窗口里。
+每天进入抓取时段的第一轮（定时轮次）先把前一晚（昨天 15:00～今天 04:00）完整复查一遍、详情全部重抓，
+接住夜里和上午才发生的退款、改单；复查过的窗口记在 out/night_recheck.json。不再有近 N 天兜底和停机补抓。
 
 每次检查：
-1. 打开报表里的订单列表页（店内、外卖平台、外卖自营），切到「全部订单」，需要时再切到「昨日」；
+1. 打开报表里的订单列表页（店内、外卖平台、外卖自营），切到「全部订单」，需要时再选日期范围；
 2. 列表指纹（状态、金额、退款）有变化的单、新单，打开订单详情（菜品明细在详情里），有退款的再打开退款单详情；
 3. 打开「退款单明细」列表：有新退款、本地还没记录的原订单，重新打开详情和退款单详情
    （店内部分退款后原订单的状态、金额都不变，只能靠退款单列表发现）；
-4. 每隔 full_refresh_minutes 不看指纹，把检查范围内所有订单的详情重抓一遍兜底。
+4. 每隔 full_refresh_minutes 不看指纹，把窗口内所有订单的详情重抓一遍兜底。
 内容和上次保存的不同，就标记为变化：版本号 +1、写明变化内容、旧版本移到 history/，并记入当天的变化日志。
 
 程序只截获页面自己发出的请求的返回结果。接口与字段说明见
@@ -91,6 +92,19 @@ def _now() -> str:
 
 def day_start_ms(day: date) -> int:
     return int(datetime(day.year, day.month, day.day, tzinfo=BEIJING).timestamp() * 1000)
+
+
+def window_ms(dt: datetime) -> int:
+    """窗口端点（北京时间的本地时刻）→ 毫秒时间戳，和列表里的 orderTime 比。"""
+    return int(dt.replace(tzinfo=BEIJING).timestamp() * 1000)
+
+
+def in_window(item: dict, start_ms: int, end_ms: int | None) -> bool:
+    """按下单时间筛：start ≤ orderTime（≤ end）。没有 orderTime 的行（个别退款行）保留，免得漏掉。"""
+    t = (item.get("orderBase") or {}).get("orderTime")
+    if not isinstance(t, (int, float)):
+        return True
+    return t >= start_ms and (end_ms is None or t <= end_ms)
 
 
 def request_start_ms(c: Captured) -> int | None:
@@ -223,186 +237,116 @@ class OrderCollector:
         self.state_path = self.out / "state.json"
         # 订单号 → 指纹，用来跳过没变化的详情
         self.state: dict[str, str] = read_json(self.state_path, {})
-        # 已经抓完整的营业日（补抓用）
-        self.coverage_path = self.out / "coverage.json"
-        self.coverage: dict = {}
-        # 常驻时这两个时间跨轮保留；单次运行（once）每次都会查昨天、都会全量刷新
-        self.last_previous_day_check: float | None = None
+        # 已经复查过「前一晚」的窗口（按窗口开始时刻记），每个窗口只复查一次，重启后也不重复
+        self.night_recheck_path = self.out / "night_recheck.json"
+        # 常驻时跨轮保留；单次运行（once）每次都会全量刷新
         self.last_full_refresh: float | None = None
-        self.recent_day_checked: dict[date, float] = {}
-        self.backfill_pending = 0
-        self._failures = 0  # 详情、退款单打开失败的次数，用来判断某天是否抓完整
+        self.backfill_pending = 0  # 停机补抓已去掉，恒为 0；保留字段给心跳、触发状态用
+        self._failures = 0  # 详情、退款单打开失败的次数
 
     async def run_once(self, today_only: bool = False, force: bool = False,
-                       instore_only: bool = False) -> RoundResult:
-        """instore_only：只抓店内订单列表和详情，跳过外卖平台、外卖自营和退款单列表（触发那一轮用）。"""
+                       instore_only: bool = False, now: datetime | None = None) -> RoundResult:
+        """today_only：触发那一轮，只抓当前窗口，不复查前一晚、不做定时全量刷新。
+        instore_only：只抓店内订单列表和详情，跳过外卖平台、外卖自营和退款单列表（触发那一轮用）。"""
         self.session.listeners.append(self._save_dictionaries)
         try:
-            return await self._run_once(today_only=today_only, force_override=force, instore_only=instore_only)
+            return await self._run_once(today_only=today_only, force_override=force, instore_only=instore_only,
+                                        now=now)
         finally:
             self.session.listeners.remove(self._save_dictionaries)
 
     def _due(self, last: float | None, minutes: int) -> bool:
         return last is None or time.monotonic() - last >= minutes * 60
 
-    def _due_recent_days(self, today: date, current_days: list[date]) -> list[date]:
-        start_day = date.fromisoformat(self.coverage["start_date"])
-        count = max(1, self.config.recent_days_count)
-        candidates = [
-            today - timedelta(days=i)
-            for i in range(1, count + 1)
-            if (today - timedelta(days=i)) not in current_days and (today - timedelta(days=i)) >= start_day
-        ]
-        due = [
-            d for d in candidates
-            if self._due(self.recent_day_checked.get(d), self.config.previous_day_check_minutes)
-        ]
-        # 从未查过的优先（按日期从近到远），其后按最久未查排序
-        due.sort(key=lambda d: (0 if d not in self.recent_day_checked else 1, self.recent_day_checked.get(d, 0.0), -d.toordinal()))
-        limit = self.config.recent_days_per_active_round
-        if self.config.is_active_now() and count > 1 and limit > 0:
-            due = due[:limit]
-        return due
-
     async def _run_once(self, today_only: bool = False, force_override: bool = False,
-                        instore_only: bool = False) -> RoundResult:
+                        instore_only: bool = False, now: datetime | None = None) -> RoundResult:
         result = RoundResult()
-        today = date.today()
-        self._load_coverage(today)
-        if today_only:
-            check_previous = False
-            force = force_override
-            regular = [today]
-        else:
-            current_days = [today]
-            if self.config.is_cross_midnight_active():
-                prev = today - timedelta(days=1)
-                if prev >= date.fromisoformat(self.coverage["start_date"]):
-                    current_days.append(prev)
-            due_recent = self._due_recent_days(today, current_days)
-            check_previous = any(d < today for d in current_days + due_recent)
-            force = force_override or self._due(self.last_full_refresh, self.config.full_refresh_minutes)
-            regular = current_days + due_recent
+        now = now or datetime.now()
+        start = self.config.window_start(now)
+        force = force_override or (not today_only
+                                   and self._due(self.last_full_refresh, self.config.full_refresh_minutes))
+
+        # 1. 每天进入抓取时段后的第一轮（定时轮次）：前一晚完整复查一遍、详情全部重抓
+        if not today_only and self._night_recheck_due(start):
+            prev_start = start - timedelta(days=1)
+            prev_end = self.config.window_end_for(prev_start)
+            log.info("复查前一晚（%s～%s）下的单，详情全部重抓……",
+                     prev_start.strftime("%m-%d %H:%M"), prev_end.strftime("%m-%d %H:%M"))
+            await self._check_window(prev_start, prev_end, True, result, now=now)
+            self._mark_night_rechecked(start)
+
+        # 2. 当前窗口：最近一个营业开始时刻到现在下的单
         if force:
-            log.info("本轮不看指纹，重抓检查范围内（%s）所有订单的详情。", "、".join(d.isoformat() for d in regular))
+            log.info("本轮不看指纹，重抓窗口（%s 起）内所有订单的详情。", start.strftime("%m-%d %H:%M"))
+        await self._check_window(start, None, force, result, instore_only=instore_only, now=now)
 
-        # 1. 当天营业日（每次都查）和近 N 天到期兜底日
-        for day in regular:
-            complete, _ = await self._check_day(day, force, None, result, instore_only=instore_only)
-            result.days.append(day.isoformat())
-            if not today_only:
-                self.recent_day_checked[day] = time.monotonic()
-            if complete:
-                self._mark_complete(day)
-
-        # 2. 补抓：start_date 起没抓完整的日子，从早到晚，一天补完再补下一天（仅当天触发模式跳过补抓）
-        if not today_only:
-            budget = [self.config.backfill_details_per_round]
-            for day in self._pending_days(today):
-                if budget[0] <= 0:
-                    break
-                log.info("补抓 %s（每轮最多 %d 张详情）……", day.isoformat(), self.config.backfill_details_per_round)
-                complete, remaining = await self._check_day(day, False, budget, result)
-                result.backfill_days.append(day.isoformat())
-                self.recent_day_checked[day] = time.monotonic()
-                if complete:
-                    self._mark_complete(day)
-                    log.info("补抓 %s 完成。", day.isoformat())
-                    continue
-                if remaining:
-                    log.info("补抓 %s：还剩 %d 张详情，下一轮继续。", day.isoformat(), remaining)
-                break
-        result.backfill_pending = self.backfill_pending = len(self._pending_days(today))
-
-        if not today_only:
-            if check_previous:
-                self.last_previous_day_check = time.monotonic()
-            if force:
-                self.last_full_refresh = time.monotonic()
+        if force and not today_only:
+            self.last_full_refresh = time.monotonic()
+        result.backfill_pending = self.backfill_pending = 0
         return result
 
-    async def _check_day(self, day: date, force: bool, budget: list[int] | None,
-                         result: RoundResult, instore_only: bool = False) -> tuple[bool, int]:
-        """查一个营业日：订单列表 → 需要的详情 → 退款单列表 → 汇总表。
-        budget 不为空时最多打开这么多张详情（补抓用），剩下的下一轮再来。
-        instore_only 时只查店内列表和详情：不查外卖、退款单，不写汇总表（缺外卖行），也不算抓完整。
-        返回（这一天是否已抓完整, 因额度不够还没抓的详情数）。"""
-        failures_before = self._failures
-        lists_ok = True
+    async def _check_window(self, start: datetime, end: datetime | None, force: bool, result: RoundResult,
+                            instore_only: bool = False, now: datetime | None = None) -> None:
+        """查一个下单时间窗口 [start, end]（end 为空即到现在）：
+        订单列表（按日期范围，一次查完跨的几天）→ 按 orderTime 筛到窗口里 → 需要的详情 → 各天退款单列表 → 汇总表。
+        instore_only 时只查店内列表和详情：不查外卖、退款单，也不写汇总表（缺外卖行）。"""
+        now = now or datetime.now()
+        last_day = (end or now).date()
+        days = [start.date() + timedelta(days=i) for i in range((last_day - start.date()).days + 1)]
+        start_ms = window_ms(start)
+        end_ms = window_ms(end) if end is not None else None
+
         orders: list[tuple[str, dict]] = []
         pages = [p for p in LIST_PAGES if p[0] == INSTORE_KIND] if instore_only else LIST_PAGES
         for kind, page_url, list_api in pages:
-            items, ok = await self._fetch_list(kind, page_url, list_api, day, result.warnings)
-            lists_ok &= ok
-            orders += [(kind, i) for i in items]
+            items, _ = await self._fetch_list(kind, page_url, list_api, days[0], result.warnings, end_day=days[-1])
+            kept = [i for i in items if in_window(i, start_ms, end_ms)]
+            if len(kept) != len(items):
+                log.info("%s：列表 %d 单，其中 %d 单不在下单时间窗口（%s 起）内，跳过", kind, len(items),
+                         len(items) - len(kept), start.strftime("%m-%d %H:%M"))
+            orders += [(kind, i) for i in kept]
         result.orders += len(orders)
 
         rows: list[list[str]] = []
-        remaining = 0
+        business_days: set[str] = {d.isoformat() for d in days}
         for kind, item in orders:
             ob = item.get("orderBase") or {}
             order_id, order_no = ob.get("id"), ob.get("orderNo")
             if not order_id or not order_no:
                 log.info("%s 列表里有一张单缺少 id 或订单号，已跳过", kind)
                 continue
-            business_date = (ob.get("businessTime") or day.strftime("%Y/%m/%d")).replace("/", "-")
-            if (budget is not None and budget[0] <= 0
-                    and self._needs_fetch(kind, str(order_no), business_date, item, force)):
-                remaining += 1
-                old = read_json(self._order_file(business_date, kind, str(order_no)))
-                rows.append(summary_row(kind, ob, (old or {}).get("detail"), (old or {}).get("refunds") or [], old))
-                continue
-            fetched_before = result.details_fetched
+            business_date = (ob.get("businessTime") or days[0].strftime("%Y/%m/%d")).replace("/", "-")
+            business_days.add(business_date)
             saved = await self._process_order(kind, str(order_id), str(order_no), business_date, item, force, result)
-            if budget is not None:
-                budget[0] -= result.details_fetched - fetched_before
             rows.append(summary_row(kind, ob, (saved or {}).get("detail"), (saved or {}).get("refunds") or [], saved))
+        for d in sorted(business_days):
+            if d not in result.days:
+                result.days.append(d)
+        result.days.sort()
 
         if instore_only:
             # 退款单和汇总表留给定时那一轮（营业时段每分钟一次）
             write_json(self.state_path, self.state)
-            return False, remaining
+            return
 
-        # 退款单列表：接住订单字段不变的退款（店内部分退款），以及过了零点才发生的退款
-        refunds, refunds_ok = await self._fetch_refund_list(day, result.warnings)
-        for refund in refunds:
-            result.refunds_seen += 1
-            await self._process_refund(refund, result)
+        # 退款单列表：接住订单字段不变的退款（店内部分退款），以及过了零点、次日上午才发生的退款
+        for day in days:
+            refunds, _ = await self._fetch_refund_list(day, result.warnings)
+            for refund in refunds:
+                result.refunds_seen += 1
+                await self._process_refund(refund, result)
 
         write_json(self.state_path, self.state)
-        write_csv(self.out / f"summary_{day.isoformat()}.csv", SUMMARY_HEADER, rows)
-        complete = (day < date.today() and lists_ok and refunds_ok and remaining == 0
-                    and self._failures == failures_before)
-        return complete, remaining
+        write_csv(self.out / f"summary_{start.date().isoformat()}.csv", SUMMARY_HEADER, rows)
 
-    # ---------- 补抓进度 ----------
+    # ---------- 前一晚复查 ----------
 
-    def _load_coverage(self, today: date) -> dict:
-        cov = read_json(self.coverage_path, {}) or {}
-        # 配置里写了 start_date 就以配置为准；没写就沿用上次记录的；第一次运行从今天开始。
-        start = self.config.start_date or cov.get("start_date") or today.isoformat()
-        date.fromisoformat(start)  # 格式不对就直接报错
-        cov.setdefault("complete", {})
-        if cov.get("start_date") != start:
-            cov["start_date"] = start
-            write_json(self.coverage_path, cov)
-        self.coverage = cov
-        return cov
+    def _night_recheck_due(self, window_start: datetime) -> bool:
+        done = (read_json(self.night_recheck_path, {}) or {}).get("window_start")
+        return done != window_start.strftime("%Y-%m-%d %H:%M")
 
-    def _mark_complete(self, day: date) -> None:
-        if day.isoformat() not in self.coverage["complete"]:
-            self.coverage["complete"][day.isoformat()] = _now()
-            write_json(self.coverage_path, self.coverage)
-
-    def _pending_days(self, today: date) -> list[date]:
-        """start_date 到前天之间还没抓完整的日子（昨天由定时的检查负责）。"""
-        d = date.fromisoformat(self.coverage["start_date"])
-        days = []
-        while d <= today - timedelta(days=2):
-            if d.isoformat() not in self.coverage["complete"]:
-                days.append(d)
-            d += timedelta(days=1)
-        return days
+    def _mark_night_rechecked(self, window_start: datetime) -> None:
+        write_json(self.night_recheck_path, {"window_start": window_start.strftime("%Y-%m-%d %H:%M"), "at": _now()})
 
     # ---------- 单张订单 ----------
 
@@ -655,9 +599,15 @@ class OrderCollector:
 
     async def _switch_to_day(self, api: str, day: date, label: str, warnings: list[str],
                              extra_match=None) -> Captured | None:
-        """把开始、结束日期都设成 day，等日期框真的变了再点查询，等待开始、结束日期都对的那次列表请求。"""
-        want_start = day_start_ms(day)
-        want_end = want_start + 86_400_000 - 1
+        """把开始、结束日期都设成 day。"""
+        return await self._switch_to_range(api, day, day, label, warnings, extra_match)
+
+    async def _switch_to_range(self, api: str, start_day: date, end_day: date, label: str, warnings: list[str],
+                               extra_match=None) -> Captured | None:
+        """开始日期设成 start_day、结束日期设成 end_day，等日期框真的变了再点查询，
+        等待开始、结束日期都对的那次列表请求。"""
+        want_start = day_start_ms(start_day)
+        want_end = day_start_ms(end_day) + 86_400_000 - 1
 
         async def query():
             if not await click_text(self.session, "查询"):
@@ -667,21 +617,24 @@ class OrderCollector:
             return (request_start_ms(c) == want_start and request_end_ms(c) == want_end
                     and (extra_match is None or extra_match(c)))
 
+        span = start_day.isoformat() if start_day == end_day else f"{start_day.isoformat()}～{end_day.isoformat()}"
         for attempt in (1, 2):
-            if not await self._pick_date(0, day) or not await self._pick_date(1, day):
-                log.info("%s：第 %d 次没能在日历里选中 %s", label, attempt, day.isoformat())
+            if not await self._pick_date(0, start_day) or not await self._pick_date(1, end_day):
+                log.info("%s：第 %d 次没能在日历里选中 %s", label, attempt, span)
                 continue
             await asyncio.sleep(1)  # 日期框显示变了之后，页面内部状态还要一会儿才跟上
             try:
                 return await self.session.capture_during(query, api, 15 if attempt == 1 else 30, match)
             except (TimeoutError, PlaywrightError):
                 log.info("%s：第 %d 次查询没等到这一天的数据，%s", label, attempt, "重试" if attempt == 1 else "放弃")
-        warnings.append(f"{label}：没能切到 {day.isoformat()} 的列表")
+        warnings.append(f"{label}：没能切到 {span} 的列表")
         return None
 
     async def _fetch_list(self, kind: str, page_url: str, list_api: str, day: date,
-                          warnings: list[str]) -> tuple[list[dict], bool]:
-        label = f"{kind}（{day.isoformat()}）"
+                          warnings: list[str], end_day: date | None = None) -> tuple[list[dict], bool]:
+        """查 day～end_day（不给 end_day 就是 day 一天）的列表。页面打开默认是今天，只查今天时不用选日期。"""
+        end_day = end_day or day
+        label = f"{kind}（{day.isoformat()}）" if end_day == day else f"{kind}（{day.isoformat()}～{end_day.isoformat()}）"
         result: list[dict] = []
         ok = True
         try:
@@ -703,8 +656,9 @@ class OrderCollector:
             warnings.append(f"{label}：没能切到「{ALL_ORDERS_TAB}」，可能缺取消单、退单")
             ok = False
 
-        if day != date.today():
-            switched = await self._switch_to_day(list_api, day, label, warnings, lambda c: all_orders_ok(kind, c))
+        if (day, end_day) != (date.today(), date.today()):
+            switched = await self._switch_to_range(list_api, day, end_day, label, warnings,
+                                                   lambda c: all_orders_ok(kind, c))
             if switched is None:
                 return result, False
             page = switched

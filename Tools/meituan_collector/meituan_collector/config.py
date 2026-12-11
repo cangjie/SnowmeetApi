@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, fields
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -25,21 +25,19 @@ class Config:
     proxy: str | None = None
     # 可选：让浏览器从这块网卡直接出网（例如 Wi-Fi、en0），绕开电脑上开着的全局 VPN。
     direct_interface: str | None = None
-    # 常驻时的抓取间隔：营业时段内 interval_minutes，其余时间 idle_interval_minutes。
+    # 常驻时只在 active_hours（如 15:00-04:00）内每 interval_minutes 分钟抓一轮，其余时间不抓（触发仍可立即抓）。
+    # 每轮只抓「最近一个营业开始时刻到现在」下单的订单（见 window_start）。
     interval_minutes: int = 3
-    idle_interval_minutes: int = 60
     active_hours: str = "06:00-24:00"
-    # 昨天的订单和退款每隔多久再查一次（过了零点仍要接住昨天订单的退款、取消）；
-    # 配合 recent_days_count 可把兜底范围扩大到近 N 天（如 7 天），营业时段每轮最多顺带查 recent_days_per_active_round 个到期日以免拖慢当天 60 秒刷新。
+    # 每隔多久不管指纹变没变，把窗口内所有订单的详情重抓一遍（兜底：指纹覆盖不到的变化）。
+    full_refresh_minutes: int = 120
+    # 以下是旧的「空闲间隔、近 N 天兜底、停机补抓」参数，2026-12-11 起不再使用（改为每天开抓第一轮复查前一晚）；
+    # 留着只为兼容已有的 collector.json，填了也不起作用。
+    idle_interval_minutes: int = 60
     previous_day_check_minutes: int = 60
     recent_days_count: int = 1
     recent_days_per_active_round: int = 1
-    # 每隔多久不管指纹变没变，把检查范围内所有订单的详情重抓一遍（兜底：指纹覆盖不到的变化）。
-    full_refresh_minutes: int = 120
-    # 从哪个营业日开始抓（YYYY-MM-DD）。留空：从程序第一次运行那天开始。
-    # 改成更早的日期、或电脑停机几天后重新开机，程序都会把没抓完整的日子逐天补上。
     start_date: str | None = None
-    # 补抓时每轮最多打开多少张详情，避免补抓占住太久、耽误当天的抓取。
     backfill_details_per_round: int = 20
     # 只记录这些地址片段命中的接口返回（页面自己发的请求）。
     capture_url_contains: list[str] = field(default_factory=lambda: ["pos.meituan.com/"])
@@ -83,6 +81,20 @@ class Config:
         if end == time(0, 0) or end_s.strip() == "24:00":
             return t >= start
         return start <= t < end if start <= end else (t >= start or t < end)
+
+    def window_start(self, now: datetime | None = None) -> datetime:
+        """抓取窗口的开始：最近一个营业开始时刻（active_hours 的开始，如 15:00）。
+        15:00 之后取今天 15:00；没到 15:00（过了零点、白天）取昨天 15:00。窗口一直到现在。"""
+        now = now or datetime.now()
+        opening = datetime.combine(now.date(), _parse_hm(self.active_hours.split("-")[0]))
+        return opening if now >= opening else opening - timedelta(days=1)
+
+    def window_end_for(self, start: datetime) -> datetime:
+        """以 start 开始的那个营业时段在什么时候结束：跨零点（如 15:00-04:00）是次日 04:00，否则当天；24:00 即次日 0 点。"""
+        start_s, end_s = self.active_hours.split("-")
+        begin, end = _parse_hm(start_s), _parse_hm(end_s)
+        crosses = end_s.strip() == "24:00" or end <= begin
+        return datetime.combine(start.date() + timedelta(days=1 if crosses else 0), end)
 
     def is_cross_midnight_active(self, now: datetime | None = None) -> bool:
         """营业时段跨零点（如 15:00-04:00）且当前处于零点后的营业尾段（00:00~04:00）时返回 True。"""

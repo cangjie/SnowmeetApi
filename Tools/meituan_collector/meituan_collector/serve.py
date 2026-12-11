@@ -1,4 +1,6 @@
-"""常驻：浏览器一直开着并保持登录，按间隔自动抓订单，菜品档案每天抓一次。
+"""常驻：浏览器一直开着并保持登录。只在抓取时段（active_hours，如 15:00-04:00）内每 interval_minutes 分钟
+自动抓一轮「最近一个 15:00 起下的单」，其余时间不抓、每小时只看一眼登录还在不在；服务器触发随时立即抓。
+菜品档案每天抓一次。
 
 部署时只需要让 `python -m meituan_collector serve` 随电脑登录自动启动（见 README）。
 """
@@ -7,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+
+from playwright.async_api import Error as PlaywrightError
 
 from . import locks, sync
 from .browser import BrowserSession, NeedLogin
@@ -18,6 +22,9 @@ from .orders import OrderCollector, RoundResult
 from .recorder import Recorder
 from .sanitizer import Sanitizer
 from .trigger import TriggerServer, _round_summary
+
+# 休息时段（不抓订单）每隔多久回首页看一眼登录状态：失效了白天就报出来，免得到 15:00 开抓才发现
+PAUSE_LOGIN_CHECK_SECONDS = 60 * 60
 
 
 async def run_round(session: BrowserSession, orders: OrderCollector, force_dishes: bool = False,
@@ -99,16 +106,20 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
             trigger.waiting_login = False
         main = session.page
         orders = OrderCollector(session)
-        log.info("常驻浏览器已就绪（调试端口 127.0.0.1:%d）。营业时段 %s 每 %d 分钟抓一轮，其余时间每 %d 分钟。",
-                 config.debug_port, config.active_hours, config.interval_minutes, config.idle_interval_minutes)
+        log.info("常驻浏览器已就绪（调试端口 127.0.0.1:%d）。只在 %s 内每 %d 分钟抓一轮最近一个 %s 起下的单，"
+                 "其余时间不抓；服务器触发随时立即抓。",
+                 config.debug_port, config.active_hours, config.interval_minutes, config.active_hours.split("-")[0])
 
         loop = asyncio.get_running_loop()
         next_run = loop.time()
+        next_login_check = loop.time() + PAUSE_LOGIN_CHECK_SECONDS
+        was_active: bool | None = None
         while not closed.is_set():
             if trigger is not None:
                 has_trig, trig_force, trig_waiters = trigger.pop_pending()
                 if has_trig:
-                    log.info("收到立即抓取今天订单的触发请求（force=%s）。", trig_force)
+                    log.info("收到立即抓取的触发请求（force=%s），抓最近一个 %s 起下的店内订单。",
+                             trig_force, config.active_hours.split("-")[0])
                     trigger.round_running = True
                     try:
                         async with locks.holding_round(config.out):
@@ -121,6 +132,24 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                         _sync_trigger_status(trigger, session, orders)
                     trigger.finish(trig_waiters, summary)
                     continue
+
+            active = config.is_active_now()
+            state.set_active(active)
+            if active != was_active:
+                if active:
+                    log.info("进入抓取时段（%s），每 %d 分钟抓一轮。", config.active_hours, config.interval_minutes)
+                else:
+                    log.info("不在抓取时段（%s），停止自动抓取，到 %s 再开始；期间服务器触发仍会立即抓。",
+                             config.active_hours, config.active_hours.split("-")[0])
+                was_active = active
+            if not active:
+                next_run = loop.time()  # 一进入抓取时段就立刻抓第一轮（含前一晚复查）
+                if loop.time() >= next_login_check and not locks.cmd_recent(config.out):
+                    next_login_check = loop.time() + PAUSE_LOGIN_CHECK_SECONDS
+                    await _pause_login_check(session, main, trigger)
+                    _sync_trigger_status(trigger, session, orders)
+                await _wait_or_trigger(closed, trigger, 5.0)
+                continue
 
             if loop.time() >= next_run:
                 if locks.cmd_recent(config.out):
@@ -138,10 +167,7 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                     if trigger is not None:
                         trigger.round_running = False
                         _sync_trigger_status(trigger, session, orders)
-                # 有待补抓的日子时，非营业时段也按短间隔跑，尽快补完
-                busy = config.is_active_now() or orders.backfill_pending > 0
-                minutes = config.interval_minutes if busy else config.idle_interval_minutes
-                next_run = max(loop.time() + 5.0, round_start + minutes * 60)
+                next_run = max(loop.time() + 5.0, round_start + config.interval_minutes * 60)
             await _wait_or_trigger(closed, trigger, 5.0)
         log.warning("浏览器窗口被关闭，常驻结束。")
         return 1  # 非 0 退出，让计划任务/启动项把它重新拉起来
@@ -150,6 +176,26 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
             await trigger.stop()
         beat_task.cancel()
         await session.close()
+
+
+async def _pause_login_check(session: BrowserSession, main, trigger: TriggerServer | None) -> None:
+    """休息时段不抓订单，只回首页看一眼登录还在不在；失效了就等人登录（心跳会报「需要登录」，服务器发企业微信提醒）。"""
+    session.page = main
+    try:
+        async with locks.holding_round(session.config.out):  # 和触发、cmd 操作互斥
+            await session.goto_home()
+            if not session.on_login_page:
+                return
+            log.warning("休息时段检查发现美团管家登录已失效，等人在浏览器窗口里重新登录。")
+            if trigger is not None:
+                trigger.waiting_login = True
+            try:
+                await session.ensure_logged_in(wait_forever=True)
+            finally:
+                if trigger is not None:
+                    trigger.waiting_login = False
+    except PlaywrightError as e:
+        log.warning("休息时段检查登录状态出错（下个小时再看）：%s", str(e).splitlines()[0] if str(e) else e)
 
 
 async def _one_round(session: BrowserSession, main, orders: OrderCollector, state: RoundState,

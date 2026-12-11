@@ -85,53 +85,6 @@ class SaveVersionTest(unittest.TestCase):
             self.assertEqual(rows[1][3:], ["170549072609230005", "2", "新增退款 7.00（乌苏 红×1.0），原因：错点"])
 
 
-class CoverageTest(unittest.TestCase):
-    def _collector(self, d, start_date=None):
-        cfg = config_mod.Config(output_dir="out", start_date=start_date)
-        cfg.config_dir = Path(d)
-        return OrderCollector(SimpleNamespace(config=cfg, listeners=[]))
-
-    def test_first_run_starts_today_no_backfill(self):
-        with tempfile.TemporaryDirectory() as d:
-            c = self._collector(d)
-            c._load_coverage(date(2026, 10, 3))
-            self.assertEqual(c.coverage["start_date"], "2026-10-03")
-            self.assertEqual(c._pending_days(date(2026, 10, 3)), [])
-            # 10/5 时 10/4 还算「昨天」，由定时检查负责，不进补抓
-            c._mark_complete(date(2026, 10, 3))
-            self.assertEqual(c._pending_days(date(2026, 10, 5)), [])
-            # 到了 10/6，10/4 若还没被查完整（比如 10/5 一整天没开机），就要补
-            self.assertEqual(c._pending_days(date(2026, 10, 6)), [date(2026, 10, 4)])
-
-    def test_downtime_gap_is_backfilled_oldest_first(self):
-        with tempfile.TemporaryDirectory() as d:
-            c = self._collector(d)
-            c._load_coverage(date(2026, 10, 3))
-            c._mark_complete(date(2026, 10, 3))
-            c._mark_complete(date(2026, 10, 4))
-            # 10/5～10/8 停机，10/9 开机：昨天（10/8）由定时检查负责，补 10/5～10/7
-            self.assertEqual(c._pending_days(date(2026, 10, 9)),
-                             [date(2026, 10, 5), date(2026, 10, 6), date(2026, 10, 7)])
-            # 进度存在文件里，重启后还在
-            again = self._collector(d)
-            again._load_coverage(date(2026, 10, 9))
-            self.assertEqual(again._pending_days(date(2026, 10, 9))[0], date(2026, 10, 5))
-
-    def test_configured_start_date_moves_earlier(self):
-        with tempfile.TemporaryDirectory() as d:
-            c = self._collector(d)
-            c._load_coverage(date(2026, 10, 3))
-            later = self._collector(d, start_date="2026-09-29")
-            later._load_coverage(date(2026, 10, 3))
-            self.assertEqual(later._pending_days(date(2026, 10, 3)),
-                             [date(2026, 9, 29), date(2026, 9, 30), date(2026, 10, 1)])
-
-    def test_bad_start_date_rejected(self):
-        with tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(ValueError):
-                self._collector(d, start_date="2026/09/29")._load_coverage(date(2026, 10, 3))
-
-
 class ListRequestTest(unittest.TestCase):
     def _c(self, post):
         return Captured(datetime.now(), "POST", "https://pos.meituan.com/x", json.dumps(post), 200, {})

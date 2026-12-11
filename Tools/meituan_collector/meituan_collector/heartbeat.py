@@ -33,12 +33,22 @@ class RoundState:
     last_round_ok: bool | None = None
     last_problem: str | None = None
     backfill_pending: int = 0
+    # 抓取时段外（如 04:00～15:00）不抓，paused=True；进入抓取时段的那一刻记在 active_since
+    paused: bool = False
+    active_since: float | None = None
 
     def round_done(self, ok: bool, problem: str | None, backfill_pending: int, now: float | None = None) -> None:
         self.last_round_at = time.monotonic() if now is None else now
         self.last_round_ok = ok
         self.last_problem = problem
         self.backfill_pending = backfill_pending
+
+    def set_active(self, active: bool, now: float | None = None) -> None:
+        """常驻循环每次判断是否在抓取时段时调用；从休息切回抓取时记下这一刻。"""
+        now = time.monotonic() if now is None else now
+        if active and (self.paused or self.active_since is None):
+            self.active_since = now
+        self.paused = not active
 
 
 def build_payload(state: RoundState, waiting_login: bool, login_restored_at: float | None,
@@ -52,9 +62,12 @@ def build_payload(state: RoundState, waiting_login: bool, login_restored_at: flo
         status = "running"   # 刚启动，还没完成第一轮
     else:
         status = "ok"
-    # 服务器用它判断「程序在跑但一直完不成一轮」。刚启动、刚重新登录都从那一刻重新算，
-    # 免得停机或等登录很久之后一恢复就被误报成卡住。
-    baseline = max(t for t in (state.started_at, state.last_round_at, login_restored_at) if t is not None)
+    # 服务器用它判断「程序在跑但一直完不成一轮」。刚启动、刚重新登录、刚进入抓取时段都从那一刻重新算，
+    # 免得停机、等登录或白天休息很久之后一恢复就被误报成卡住；休息时段本来就不抓，报 0。
+    baseline = max(t for t in (state.started_at, state.last_round_at, login_restored_at, state.active_since)
+                   if t is not None)
+    if state.paused:
+        baseline = now
     message = sanitize(state.last_problem)[:300] if state.last_problem and status == "error" else None
     return {
         "status": status,
