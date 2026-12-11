@@ -107,6 +107,8 @@ def _round_summary(result: Any, warnings: list[str], ok: bool = True, error: str
             "refunds_seen": result.refunds_seen,
             "backfill_pending": result.backfill_pending,
         })
+        if getattr(result, "order_details", None):
+            data["order_details"] = list(result.order_details)
     if warnings:
         data["warnings"] = list(warnings)
     if error:

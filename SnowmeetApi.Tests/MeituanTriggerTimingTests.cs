@@ -17,8 +17,8 @@ using Xunit;
 namespace SnowmeetApi.Tests;
 
 /// <summary>
-/// 临时计时接口 MeituanCollector/TriggerTimingTest：无需鉴权，GET 即触发采集机立即抓一轮今天订单并返回各段耗时；
-/// 同一时间只允许一个请求、结束后冷却，且不返回订单明细。
+/// 临时计时接口 MeituanCollector/TriggerTimingTest：无需鉴权，GET 即触发采集机立即抓一轮并返回各段耗时，
+/// 以及这一轮抓到的订单明细（采集机已去掉人员信息，用户 2026-12-11 要求）；同一时间只允许一个请求、结束后冷却。
 /// </summary>
 public class MeituanTriggerTimingTests
 {
@@ -58,10 +58,11 @@ public class MeituanTriggerTimingTests
         if (path == "/trigger/today")
         {
             if (triggerDelayMs > 0) await Task.Delay(triggerDelayMs);
-            return Json(HttpStatusCode.OK, "{\"ok\":true,\"at\":\"2026-12-11 15:01:02\",\"days\":[\"2026-12-11\"],\"orders\":12,\"details_fetched\":1,\"details_skipped\":11,\"changed\":1,\"refunds_seen\":0,\"backfill_pending\":0}");
+            return Json(HttpStatusCode.OK, "{\"ok\":true,\"at\":\"2026-12-11 15:01:02\",\"days\":[\"2026-12-11\"],\"orders\":12,\"details_fetched\":1,\"details_skipped\":11,\"changed\":1,\"refunds_seen\":0,\"backfill_pending\":0," +
+                "\"order_details\":[{\"order_no\":\"170549072612110001\",\"table\":\"卡3\",\"status_name\":\"未结账\",\"amount\":181.0,\"items\":[{\"name\":\"玛格丽特\",\"count\":2,\"price\":49.0}]}]}");
         }
         if (path == "/unpaid")
-            return Json(HttpStatusCode.OK, "{\"ok\":true,\"table\":\"卡3\",\"orders\":[{\"order_no\":\"MT-SECRET-001\",\"detail\":{\"itemList\":[{\"name\":\"玛格丽特\"}]}}]}");
+            return Json(HttpStatusCode.OK, "{\"ok\":true,\"table\":\"卡3\",\"orders\":[{\"order_no\":\"MT-UNPAID-001\",\"detail\":{\"itemList\":[{\"name\":\"牛肉面\"}],\"onAccount\":{\"name\":\"挂账人乙\"}}}]}");
         return new HttpResponseMessage(HttpStatusCode.NotFound);
     });
 
@@ -87,7 +88,7 @@ public class MeituanTriggerTimingTests
     }
 
     [Fact]
-    public async Task NoAuth_TriggersAndReportsElapsedAndSummary_WithoutOrderDetails()
+    public async Task NoAuth_TriggersAndReportsElapsedSummaryAndFetchedOrderDetails()
     {
         var handler = CollectorStub(triggerDelayMs: 150);
         var (ctrl, f) = await NewController(handler, new MeituanTriggerTimingGate(TimeSpan.Zero));
@@ -118,9 +119,16 @@ public class MeituanTriggerTimingTests
         Assert.Equal("卡3", unpaid.GetProperty("table").GetString());
         Assert.Equal(1, unpaid.GetProperty("count").GetInt32());
 
-        // 无鉴权接口不能带出订单号、菜品等明细
-        Assert.DoesNotContain("MT-SECRET-001", json);
-        Assert.DoesNotContain("玛格丽特", json);
+        // 这一轮抓到的订单明细原样带回（采集机整理好的，已不含人员信息）
+        Assert.Equal(1, data.GetProperty("orderCount").GetInt32());
+        var order = Assert.Single(data.GetProperty("orders").EnumerateArray());
+        Assert.Equal("170549072612110001", order.GetProperty("order_no").GetString());
+        Assert.Equal("卡3", order.GetProperty("table").GetString());
+        Assert.Equal("玛格丽特", order.GetProperty("items")[0].GetProperty("name").GetString());
+
+        // 按桌查的未结账单仍只给数量，不把那份原始数据（含挂账人等）带出来
+        Assert.DoesNotContain("MT-UNPAID-001", json);
+        Assert.DoesNotContain("挂账人乙", json);
 
         Assert.Equal(new[]
         {

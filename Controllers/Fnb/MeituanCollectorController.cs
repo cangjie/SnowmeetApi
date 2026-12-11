@@ -90,10 +90,11 @@ namespace SnowmeetApi.Controllers.Fnb
         }
 
         /// <summary>
-        /// 临时计时测试（无需鉴权，浏览器直接打开）：触发采集机立即抓一轮今天订单，等它抓完，返回各段耗时。
-        /// table 可选：抓完再查这张桌的美团未结账单数，确认新下的单已抓到。
-        /// timeoutSeconds 默认 55（nginx 默认 60 秒断开），可调 5～240。
-        /// 只返回耗时与计数，不返回订单号、菜品、金额；同一时间只放行一个请求，结束后冷却 10 秒。
+        /// 临时计时测试（无需鉴权，浏览器直接打开）：触发采集机立即抓一轮（最近一个 15:00 起下的店内订单），等它抓完，
+        /// 返回各段耗时和这一轮抓到的订单明细 orders（用户 2026-12-11 要求；明细由采集机整理，只含桌号、时间、状态、
+        /// 金额、菜品、支付方式，不含会员、挂账人、收银员等人员信息）。
+        /// table 可选：抓完再查这张桌的美团未结账单数（只给数量）。timeoutSeconds 默认 55（nginx 默认 60 秒断开），可调 5～240。
+        /// 同一时间只放行一个请求，结束后冷却 10 秒。
         /// </summary>
         [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> TriggerTimingTest(string? table = null, int timeoutSeconds = 55)
@@ -166,7 +167,9 @@ namespace SnowmeetApi.Controllers.Fnb
                         changed = JsonLong(trig.Data, "changed"),
                         refundsSeen = JsonLong(trig.Data, "refunds_seen")
                     },
-                    unpaid
+                    unpaid,
+                    orderCount = JsonArrayCount(trig.Data, "order_details") ?? 0,
+                    orders = JsonProp(trig.Data, "order_details")
                 };
                 string message = trig.Ok ? "" : (timedOut ? $"等了 {timeout} 秒采集机仍未抓完" : trig.Error ?? "触发失败");
                 return Ok(new ApiResult<object?> { code = trig.Ok ? 0 : 1, message = message, data = data });

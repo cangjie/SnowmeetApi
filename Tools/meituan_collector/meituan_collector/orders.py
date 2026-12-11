@@ -76,6 +76,8 @@ class RoundResult:
     backfill_days: list[str] = field(default_factory=list)
     backfill_pending: int = 0
     warnings: list[str] = field(default_factory=list)
+    # 触发那一轮抓到的订单明细（见 order_brief），定时轮次不收集
+    order_details: list[dict] = field(default_factory=list)
 
 
 def _code(body: Any) -> int | None:
@@ -105,6 +107,54 @@ def in_window(item: dict, start_ms: int, end_ms: int | None) -> bool:
     if not isinstance(t, (int, float)):
         return True
     return t >= start_ms and (end_ms is None or t <= end_ms)
+
+
+def _fen_to_yuan(v: Any) -> float | None:
+    return round(v / 100, 2) if isinstance(v, (int, float)) else None
+
+
+def _ms_to_text(v: Any) -> str | None:
+    if not isinstance(v, (int, float)):
+        return None
+    return datetime.fromtimestamp(v / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def order_brief(kind: str, ob: dict, detail: dict | None) -> dict:
+    """触发接口返回用的订单明细：桌号、时间、状态、金额（元）、菜品、支付方式。
+    服务器上的计时接口不鉴权，所以不带会员、挂账人、收银员等人员信息。"""
+    det = detail or {}
+    base = det.get("orderBase") or ob or {}
+    items = [{
+        "name": it.get("name") or it.get("spuName"),
+        "specs": it.get("specs") or None,
+        "count": it.get("count"),
+        "price": _fen_to_yuan(it.get("price")),
+        "total": _fen_to_yuan(it.get("totalPrice")),
+        "present": it.get("present"),
+        "retreat": it.get("retreat"),
+        "comment": it.get("comment") or None,
+    } for it in det.get("itemList") or []]
+    payments = [{"type": p.get("payTypeName"), "amount": _fen_to_yuan(p.get("payed"))}
+                for p in det.get("payList") or []]
+    return {
+        "kind": kind,
+        "order_no": str(base.get("orderNo") or ""),
+        "table": base.get("tableName"),
+        "area": base.get("areaName"),
+        "status": base.get("status"),
+        "status_name": base.get("statusName"),
+        "order_time": _ms_to_text(base.get("orderTime")),
+        "checkout_time": _ms_to_text(base.get("checkoutTime")),
+        "customer_count": base.get("customerCount"),
+        "amount": _fen_to_yuan(base.get("amount")),
+        "receivable": _fen_to_yuan(base.get("receivable")),
+        "payed": _fen_to_yuan(base.get("payed")),
+        "discount": _fen_to_yuan(base.get("discount")),
+        "comment": base.get("comment") or None,
+        "items": items,
+        "payments": payments,
+        "has_detail": bool(det),
+    }
 
 
 def request_start_ms(c: Captured) -> int | None:
@@ -278,7 +328,8 @@ class OrderCollector:
         # 2. 当前窗口：最近一个营业开始时刻到现在下的单
         if force:
             log.info("本轮不看指纹，重抓窗口（%s 起）内所有订单的详情。", start.strftime("%m-%d %H:%M"))
-        await self._check_window(start, None, force, result, instore_only=instore_only, now=now)
+        await self._check_window(start, None, force, result, instore_only=instore_only, now=now,
+                                 collect_details=today_only)
 
         if force and not today_only:
             self.last_full_refresh = time.monotonic()
@@ -286,7 +337,8 @@ class OrderCollector:
         return result
 
     async def _check_window(self, start: datetime, end: datetime | None, force: bool, result: RoundResult,
-                            instore_only: bool = False, now: datetime | None = None) -> None:
+                            instore_only: bool = False, now: datetime | None = None,
+                            collect_details: bool = False) -> None:
         """查一个下单时间窗口 [start, end]（end 为空即到现在）：
         订单列表（按日期范围，一次查完跨的几天）→ 按 orderTime 筛到窗口里 → 需要的详情 → 各天退款单列表 → 汇总表。
         instore_only 时只查店内列表和详情：不查外卖、退款单，也不写汇总表（缺外卖行）。"""
@@ -319,6 +371,8 @@ class OrderCollector:
             business_days.add(business_date)
             saved = await self._process_order(kind, str(order_id), str(order_no), business_date, item, force, result)
             rows.append(summary_row(kind, ob, (saved or {}).get("detail"), (saved or {}).get("refunds") or [], saved))
+            if collect_details:
+                result.order_details.append(order_brief(kind, ob, (saved or {}).get("detail")))
         for d in sorted(business_days):
             if d not in result.days:
                 result.days.append(d)

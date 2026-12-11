@@ -177,7 +177,7 @@ class RunOnceWindowTest(unittest.IsolatedAsyncioTestCase):
     def _record_windows(self, collector: OrderCollector) -> list[tuple[datetime, datetime | None, bool, bool]]:
         calls: list[tuple[datetime, datetime | None, bool, bool]] = []
 
-        async def fake_check_window(start, end, force, result, instore_only=False, now=None):
+        async def fake_check_window(start, end, force, result, instore_only=False, now=None, collect_details=False):
             calls.append((start, end, force, instore_only))
 
         collector._check_window = fake_check_window  # type: ignore[method-assign]

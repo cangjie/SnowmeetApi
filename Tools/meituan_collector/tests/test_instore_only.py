@@ -41,7 +41,7 @@ class RunOnceInstoreOnlyTest(unittest.IsolatedAsyncioTestCase):
             collector, _, _ = _collector(d)
             calls: list[tuple[datetime, bool]] = []
 
-            async def fake_check_window(start, end, force, result, instore_only=False, now=None):
+            async def fake_check_window(start, end, force, result, instore_only=False, now=None, collect_details=False):
                 calls.append((start, instore_only))
 
             collector._check_window = fake_check_window  # type: ignore[method-assign]
