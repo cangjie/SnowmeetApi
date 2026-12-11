@@ -606,11 +606,17 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 var tables = Tables(s); var amounts = body.amounts ?? new();
                 decimal total;
                 string submission;
+                bool amountChanged = false;
                 if (independent)
                 {
                     total = body.totalAmount!.Value;
                     if (total <= 0 || total > 10000000m || decimal.Round(total, 2) != total) return Ok(Error("请输入正确的付款金额"));
-                    if (s.submission_json != null && (!IndependentSubmission(s) || Total(s) != total)) return Ok(Error("订单金额已确认，请联系店员处理"));
+                    if (s.submission_json != null)
+                    {
+                        if (IsFree(s) || !IndependentSubmission(s) || s.order_id == null || s.payment_id == null)
+                            return Ok(Error("订单金额已确认，请联系店员处理"));
+                        amountChanged = Total(s) != total;
+                    }
                     submission = JsonSerializer.Serialize(new { total });
                 }
                 else
@@ -621,6 +627,66 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                     if (s.submission_json != null && s.submission_json != submission) return Ok(Error("订单金额已确认，请联系店员处理"));
                 }
                 if (s.submission_json == null) { s.submission_json = submission; await db.SaveChangesAsync(); }
+                if (independent && amountChanged)
+                {
+                    var orderId = s.order_id!.Value;
+                    var payerOpenId = CustomerIdentity(customer, alipay)!;
+                    await RentAppendOrderLock.Run(db, orderId, async () => {
+                        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+                        var order = await db.order.AsTracking().SingleOrDefaultAsync(o => o.id == orderId && o.valid == 1
+                            && o.closed == 0 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.source_order_no == s.code);
+                        if (order == null || order.dealed == 1)
+                            throw new InvalidOperationException("订单已支付或状态已变化，请联系店员处理");
+                        if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功"))
+                            throw new InvalidOperationException("订单已支付，不能修改金额");
+                        if (await db.discount.AnyAsync(d => d.order_id == orderId && d.valid == 1))
+                            throw new InvalidOperationException("订单已有优惠或核销，请联系店员处理");
+                        bool closedOld = await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮自助收款修改金额");
+                        if (!closedOld)
+                            throw new InvalidOperationException("原支付单关闭失败，请稍后重试或联系店员");
+                        var prevTotal = (decimal)order.total_amount;
+                        order.total_amount = (double)total;
+                        order.paying_amount = (double)total;
+                        order.update_date = DateTime.Now;
+                        db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "total_amount", orderId, "餐饮自助收款修改金额",
+                            s.member_id, null, prevTotal.ToString("0.00"), total.ToString("0.00"), null));
+                        var lines = await db.restaurantOrder.AsTracking().Where(x => x.order_id == orderId && !x.deleted)
+                            .OrderByDescending(x => x.is_original).ThenBy(x => x.id).ToListAsync();
+                        if (lines.Count > 0)
+                        {
+                            lines[0].amount = total;
+                            for (int i = 1; i < lines.Count; i++) lines[i].amount = 0m;
+                        }
+                        if (!DefaultAllocation(s) && IndependentTables(s) && tables.Length > 1)
+                        {
+                            var (normJson, _) = IndependentSelection(tables, "first");
+                            if (normJson != null)
+                            {
+                                if (ChosenTest(s) is bool chosenTest)
+                                {
+                                    var node = JsonNode.Parse(normJson)!.AsObject(); node["isTest"] = chosenTest; normJson = node.ToJsonString();
+                                }
+                                s.tables_json = normJson;
+                            }
+                        }
+                        var newPayment = alipay
+                            ? new OrderPayment { order_id = orderId, amount = (double)total, staff_id = s.staff_id,
+                                pay_method = "支付宝", member_id = s.member_id, open_id = payerOpenId,
+                                open_id_type = "alipay_openid", ali_buyer_id = payerOpenId, create_date = DateTime.Now }
+                            : new OrderPayment { order_id = orderId, amount = (double)total, staff_id = s.staff_id,
+                                pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
+                                member_id = s.member_id, open_id = payerOpenId, create_date = DateTime.Now };
+                        db.orderPayment.Add(newPayment);
+                        await db.SaveChangesAsync();
+                        s.payment_id = newPayment.id;
+                        s.submission_json = submission;
+                        await db.SaveChangesAsync();
+                        await tx.CommitAsync();
+                        return true;
+                    });
+                    try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                    return Ok(OkData(await View(s, true)));
+                }
                 if (independent && s.payment_id != null)
                 {
                     try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }

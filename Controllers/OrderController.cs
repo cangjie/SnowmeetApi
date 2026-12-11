@@ -1933,7 +1933,8 @@ namespace SnowmeetApi.Controllers
                             close.SetBizModel(new Aop.Api.Domain.AlipayTradeCloseModel { OutTradeNo = payment.out_trade_no });
                             var client = string.IsNullOrWhiteSpace(payment.ali_qr_code) ? _getAlipayMiniClientForOrder() : _aliHelper.client;
                             var response = client.CertificateExecute(close);
-                            canceled = !response.IsError && response.Code == "10000";
+                            canceled = (!response.IsError && response.Code == "10000")
+                                || string.Equals(response.SubCode, "ACQ.TRADE_NOT_EXIST", StringComparison.OrdinalIgnoreCase);
                         }
                         catch { canceled = false; }
                     }

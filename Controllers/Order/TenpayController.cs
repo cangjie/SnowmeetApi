@@ -2081,7 +2081,9 @@ namespace SnowmeetApi.Controllers
             req.MerchantId = key.mch_id.Trim();
             WechatTenpayClient client = await GetClient(key.id);
             var res = await client.ExecuteClosePayTransactionAsync(req);
-            if (res.ErrorCode == null && res.ErrorDetail == null)
+            if ((res.ErrorCode == null && res.ErrorDetail == null)
+                || string.Equals(res.ErrorCode, "ORDERNOTEXIST", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(res.ErrorCode, "ORDER_CLOSED", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

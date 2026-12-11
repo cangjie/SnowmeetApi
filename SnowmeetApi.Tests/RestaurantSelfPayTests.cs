@@ -297,9 +297,11 @@ public class RestaurantSelfPayTests
         selection.tables![1].amount = 70m;
         Assert.True(View(R(await C(f).SelectTables(selection, "session-1"))).GetProperty("tablesApplied").GetBoolean());
         Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 100m }, "session-3")).code);
-        Assert.Equal(1, R(await C(f).Submit(new() { code = s.code, totalAmount = 99m }, "session-3")).code);
-        Assert.Single(await f.NewContext().orderPayment.ToListAsync());
-        await MarkPaid(f, state.order_id!.Value, state.payment_id!.Value);
+        var edited = View(R(await C(f).Submit(new() { code = s.code, totalAmount = 99m }, "session-3")));
+        var newPayId = edited.GetProperty("paymentId").GetInt32();
+        Assert.NotEqual(state.payment_id!.Value, newPayId);
+        Assert.Single(await f.NewContext().orderPayment.Where(p => p.valid == 1).ToListAsync());
+        await MarkPaid(f, state.order_id!.Value, newPayId);
         view = View(R(await C(f).StaffStatus(s.id, "session-1")));
         Assert.True(view.GetProperty("paymentSucceeded").GetBoolean());
         Assert.True(view.GetProperty("orderReady").GetBoolean());
@@ -581,6 +583,58 @@ public class RestaurantSelfPayTests
 
         Assert.True((await RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "ali-sess-3")).allowed);
         Assert.False((await RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "session-3")).allowed);
+    }
+
+    [Fact]
+    public async Task CustomerCanEditAmountBeforePayingOnBothWeChatAndAlipayAndRejectedAfterPaid()
+    {
+        await using var f = await CoachFixture.Create();
+
+        // 1) 微信：先提交 25.5，未支付前改为 36.8 → 旧 payment 作废、新建 payment、订单及明细更新
+        var wxCreated = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 50m,
+            tables = new() { new() { tableNo = "厅1" }, new() { tableNo = "厅2", amount = 0m } } }, "session-1")));
+        var wxCode = wxCreated.GetProperty("code").GetString()!;
+        await C(f).Scan(new() { code = wxCode, flowVersion = 2 }, "session-3");
+        var wxFirst = View(R(await C(f).Submit(new() { code = wxCode, totalAmount = 25.5m }, "session-3")));
+        var wxPay1 = wxFirst.GetProperty("paymentId").GetInt32();
+        var wxOrderId = wxFirst.GetProperty("orderId").GetInt32();
+
+        var wxEdited = View(R(await C(f).Submit(new() { code = wxCode, totalAmount = 36.8m }, "session-3")));
+        var wxPay2 = wxEdited.GetProperty("paymentId").GetInt32();
+        Assert.NotEqual(wxPay1, wxPay2);
+        Assert.Equal(36.8m, wxEdited.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal(0, (await f.NewContext().orderPayment.SingleAsync(p => p.id == wxPay1)).valid);
+        var wxNewPay = await f.NewContext().orderPayment.SingleAsync(p => p.id == wxPay2);
+        Assert.Equal(1, wxNewPay.valid);
+        Assert.Equal(36.8, wxNewPay.amount, 2);
+        var wxOrder = await f.NewContext().order.SingleAsync(o => o.id == wxOrderId);
+        Assert.Equal(36.8, wxOrder.total_amount, 2);
+        Assert.Equal(36.8, wxOrder.paying_amount!.Value, 2);
+        var wxLines = await f.NewContext().restaurantOrder.Where(x => x.order_id == wxOrderId).OrderByDescending(x => x.is_original).ToListAsync();
+        Assert.Equal(new decimal?[] { 36.8m, 0m }, wxLines.Select(x => x.amount).ToArray());
+
+        // 支付成功后禁止再修改金额
+        await MarkPaid(f, wxOrderId, wxPay2);
+        var afterPaid = R(await C(f).Submit(new() { code = wxCode, totalAmount = 40m }, "session-3"));
+        Assert.Equal(1, afterPaid.code);
+
+        // 2) 支付宝：散客先提交 12，未支付前改为 18.5 → 旧 payment 作废、新建支付宝 payment、散客 member_id 仍为 null
+        f.Db.miniSession.Add(new MiniSession { session_key = "ali-sess-edit", session_type = "alipay_payerid", member_id = null,
+            alipay_openid = "ali-open-edit", alipay_payerid = "20887777", valid = 1, expire_date = DateTime.Now.AddHours(2) });
+        await f.Db.SaveChangesAsync();
+        var aliCode = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 20m, payChannel = "alipay",
+            tables = new() { new() { tableNo = "散台" } } }, "session-1"))).GetProperty("code").GetString()!;
+        await C(f).Scan(new() { code = aliCode, flowVersion = 2 }, "ali-sess-edit");
+        var aliFirst = View(R(await C(f).Submit(new() { code = aliCode, totalAmount = 12m }, "ali-sess-edit")));
+        var aliPay1 = aliFirst.GetProperty("paymentId").GetInt32();
+        var aliEdited = View(R(await C(f).Submit(new() { code = aliCode, totalAmount = 18.5m }, "ali-sess-edit")));
+        var aliPay2 = aliEdited.GetProperty("paymentId").GetInt32();
+        Assert.NotEqual(aliPay1, aliPay2);
+        Assert.Equal(0, (await f.NewContext().orderPayment.SingleAsync(p => p.id == aliPay1)).valid);
+        var aliNewPay = await f.NewContext().orderPayment.SingleAsync(p => p.id == aliPay2);
+        Assert.Equal("支付宝", aliNewPay.pay_method);
+        Assert.Equal(18.5, aliNewPay.amount, 2);
+        Assert.Null(aliNewPay.member_id);
     }
 
     [Fact]
