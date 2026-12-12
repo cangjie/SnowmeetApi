@@ -52,12 +52,12 @@ NEXT_PAGE = ("li.saas-pagination-next:not(.saas-pagination-disabled), "
              ".ant-pagination-next:not(.ant-pagination-disabled)")
 DATE_PICKER = "input.ant-calendar-picker-input"
 CALENDAR_POPUP = ".ant-calendar-picker-container"
-# 按「下单时间」查时，日期框旁边各有一个时间框（默认 00:00、23:59），点开是「时」「分」两列；
-# 弹层按 Esc 关不掉、还会挡住「查询」，点一下两个日期中间的「至」才收起（2026-12-12 采集机实测）。
+# 按「下单时间」查时，日期框旁边各有一个时间框（默认 00:00、23:59），点开是「时」「分」两列。
+# 选完弹层不会自己收起，开着时点「查询」不发请求；按 Esc、Tab、点「至」、点搜索框都收不起，
+# 点日期框会收起它，而且时间不变。所以先设时间、再选日期（2026-12-12 采集机实测）。
 TIME_PICKER = "input.ant-time-picker-input"
 TIME_PANEL = ".ant-time-picker-panel"
 TIME_COLUMN = ".ant-time-picker-panel-select"
-RANGE_SEPARATOR = ".ant-RangePickerX span.div"
 # 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间从前一天 14:00 起，
 # 不从 0:00 起把前一天上午、中午的单全查回来（用户 2026-12-12 定）。（时, 分）
 PREVIOUS_DAY_FROM = (14, 0)
@@ -724,42 +724,45 @@ class OrderCollector:
         return False
 
     async def _pick_start_time(self, start_time: tuple[int, int]) -> bool:
-        """把开始时间框设成 start_time：点开第一个时间框，在「时」「分」两列里点那个数，
-        再点「至」收起弹层。时间框显示对了返回 True，出任何问题都返回 False。"""
+        """把开始时间框设成 start_time：点开第一个时间框，在「时」「分」两列里点那个数。
+        弹层不在这里收起（见 TIME_PICKER 上的说明），接着选日期时点日期框会把它收起。
+        时间框显示对了返回 True，出任何问题都返回 False。"""
         hour, minute = start_time
         shown = f"{hour:02d}:{minute:02d}"
         try:
             box = await self._visible(TIME_PICKER)
             if box is None:
                 return False
-            if await box.input_value() != shown:
-                await box.click(timeout=10_000)
-                await asyncio.sleep(0.6)  # 弹层有展开动画
-                panel = None
-                for _ in range(20):
-                    panel = await self._visible(TIME_PANEL)
-                    if panel is not None:
-                        break
-                    await asyncio.sleep(0.25)
-                if panel is None:
-                    return False
-                columns = panel.locator(TIME_COLUMN)
-                if await columns.count() < 2:
-                    return False
-                for col, value in ((0, hour), (1, minute)):
-                    await columns.nth(col).locator("li", has_text=re.compile(rf"^{value:02d}$")).first.click(
-                        timeout=5_000)
-                    await asyncio.sleep(0.3)
-            if await self._visible(TIME_PANEL) is not None:
-                separator = await self._visible(RANGE_SEPARATOR)
-                if separator is not None:
-                    await separator.click(timeout=5_000)
-                else:
-                    await self.session.page.keyboard.press("Escape")
-                await asyncio.sleep(0.5)
-            return await box.input_value() == shown and await self._visible(TIME_PANEL) is None
+            if await box.input_value() == shown:
+                return True
+            await box.click(timeout=10_000)
+            await asyncio.sleep(0.6)  # 弹层有展开动画
+            panel = None
+            for _ in range(20):
+                panel = await self._visible(TIME_PANEL)
+                if panel is not None:
+                    break
+                await asyncio.sleep(0.25)
+            if panel is None:
+                return False
+            columns = panel.locator(TIME_COLUMN)
+            if await columns.count() < 2:
+                return False
+            for col, value in ((0, hour), (1, minute)):
+                await columns.nth(col).locator("li", has_text=re.compile(rf"^{value:02d}$")).first.click(timeout=5_000)
+                await asyncio.sleep(0.3)
+            return await box.input_value() == shown
         except (PlaywrightError, TimeoutError) as e:
             log.info("设开始时间 %s 出错：%s", shown, str(e).splitlines()[0] if str(e) else "超时")
+            return False
+
+    async def _start_time_kept(self, start_time: tuple[int, int]) -> bool:
+        """选完日期后：开始时间框还是 start_time，时间弹层也已收起（开着时点「查询」不发请求）。"""
+        try:
+            box = await self._visible(TIME_PICKER)
+            return (box is not None and await box.input_value() == f"{start_time[0]:02d}:{start_time[1]:02d}"
+                    and await self._visible(TIME_PANEL) is None)
+        except PlaywrightError:
             return False
 
     async def _switch_to_day(self, api: str, day: date, label: str, warnings: list[str],
@@ -786,11 +789,15 @@ class OrderCollector:
         if start_time is not None:
             span = f"{start_day.isoformat()} {start_time[0]:02d}:{start_time[1]:02d}～{end_day.isoformat()}"
         for attempt in (1, 2):
+            # 先设时间：时间弹层要靠接下来点日期框才收起
+            if start_time is not None and not await self._pick_start_time(start_time):
+                log.info("%s：第 %d 次没能把开始时间设成 %02d:%02d", label, attempt, *start_time)
+                continue
             if not await self._pick_date(0, start_day) or not await self._pick_date(1, end_day):
                 log.info("%s：第 %d 次没能在日历里选中 %s", label, attempt, span)
                 continue
-            if start_time is not None and not await self._pick_start_time(start_time):
-                log.info("%s：第 %d 次没能把开始时间设成 %02d:%02d", label, attempt, *start_time)
+            if start_time is not None and not await self._start_time_kept(start_time):
+                log.info("%s：第 %d 次选完日期后开始时间不是 %02d:%02d 或时间弹层没收起", label, attempt, *start_time)
                 continue
             await asyncio.sleep(1)  # 日期框显示变了之后，页面内部状态还要一会儿才跟上
             try:
