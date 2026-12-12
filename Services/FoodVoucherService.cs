@@ -14,7 +14,7 @@ using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Services;
 
-/// <summary>餐券按订单发放。处理记录与发券在同一事务内写入，失败可重试。</summary>
+/// <summary>餐券符合订单条件时按会员限赠一次。处理记录与发券在同一事务内写入，失败可重试。</summary>
 public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration config, IHttpContextAccessor http)
 {
     private const string MarkerTable = "food_voucher_event";
@@ -252,6 +252,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             granted.coupons = coupons;
             return granted;
         }
+        // 会员以前已获赠过餐券时，本订单不会再发券，也不应显示等待发券。
+        if (order.member_id != null && await db.ticket.AsNoTracking().AnyAsync(t =>
+            t.template_id == FoodVoucherRules.TemplateId && t.member_id == order.member_id))
+            return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
         if (order.type == "租赁" && order.valid == 1 && order.member_id != null)
         {
             var paidIds = order.availablePayments.Select(p => p.id).ToArray();
@@ -414,7 +418,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             _ => null
         };
         if (orderId == null) return false;
-        var gate = Gates[(int)((uint)orderId.Value % (uint)Gates.Length)];
+        var memberId = await db.order.AsNoTracking().Where(o => o.id == orderId)
+            .Select(o => o.member_id).FirstOrDefaultAsync();
+        // 同会员的不同订单也必须串行；SQL Server 另用事务级应用锁保护跨进程并发。
+        var gate = Gates[(int)((uint)(memberId ?? orderId.Value) % (uint)Gates.Length)];
         await gate.WaitAsync();
         try
         {
@@ -423,6 +430,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             if (await db.coreDataModLog.AnyAsync(m => m.table_name == MarkerTable && m.field_name == kind && m.key_value == eventId))
             { await tx.CommitAsync(); return false; }
             var order = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId);
+            if (order != null && order.member_id != memberId)
+                throw new InvalidOperationException("订单会员已变更，请重试餐券发放");
+            if (memberId != null)
+                await CareCardSaleService.LockAsync(db, "food-voucher:member:" + memberId.Value);
             bool eligible = false;
             if (order != null && kind == "care")
             {
@@ -458,7 +469,8 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             }
             bool granted = false;
             if (eligible && order?.member_id != null && await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)
-                && !await db.ticket.AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId && t.order_id == orderId))
+                && !await db.ticket.AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId
+                    && (t.order_id == orderId || t.member_id == order.member_id)))
             {
                 var template = await db.ticketTemplate.AsNoTracking().SingleOrDefaultAsync(t => t.id == FoodVoucherRules.TemplateId && t.valid == 1);
                 if (template == null || template.name.Trim() != "多呆一会儿吧餐券" || (template.biz_type ?? "").Trim() != "餐饮")

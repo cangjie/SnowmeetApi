@@ -19,13 +19,13 @@ public class FoodVoucherTests
         await f.Db.SaveChangesAsync();
     }
     private static async Task<(int orderId, int eventId)> CareEvent(CoachFixture f, DateTime when, int edge = 1, double repair = 0,
-        string shop = "万龙服务中心", int isTest = 0, bool cancelled = false, int? orderId = null)
+        string shop = "万龙服务中心", int isTest = 0, bool cancelled = false, int? orderId = null, int memberId = CoachFixture.StudentA)
     {
         await using var db = f.NewContext();
         int id;
         if (orderId == null)
         {
-            var o = new Order { type = "养护", shop = shop, member_id = CoachFixture.StudentA, valid = 1, dealed = 1, is_test = isTest };
+            var o = new Order { type = "养护", shop = shop, member_id = memberId, valid = 1, dealed = 1, is_test = isTest };
             db.order.Add(o); await db.SaveChangesAsync(); id = o.id;
         }
         else id = orderId.Value;
@@ -47,7 +47,7 @@ public class FoodVoucherTests
         await CareEvent(f, since.AddSeconds(-1));
         var first = await CareEvent(f, since.AddSeconds(1));
         await CareEvent(f, since.AddSeconds(2), orderId: first.orderId);
-        var testOrder = await CareEvent(f, since.AddSeconds(3), isTest: 1);
+        var testOrder = await CareEvent(f, since.AddSeconds(3), isTest: 1, memberId: CoachFixture.StudentB);
         await CareEvent(f, since.AddSeconds(4), cancelled: true);
         Assert.Equal(2, await Service(f).SweepAsync(since));
         Assert.Equal(0, await Service(f).SweepAsync(since));
@@ -310,11 +310,26 @@ public class FoodVoucherTests
         Assert.True(offlineRes.data!.foodVoucher!.granted);
         Assert.False(offlineRes.data.foodVoucher.pending);
 
+        // 已获赠会员再次退押金时，不应提示还在等待餐券。
+        var repeatIds = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = repeatIds.orderId,
+                payment_id = repeatIds.paymentId, reason = "租赁退押金", amount = 250,
+                state = 0, refund_id = "wx-ref-repeat", create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+        }
+        var repeatOrder = await new OrderController(f.NewContext(), f.Config, http).GetOrder(repeatIds.orderId);
+        Assert.False(repeatOrder.foodVoucher!.granted);
+        Assert.False(repeatOrder.foodVoucher.pending);
+
         // 2. 微信处理中退款（state=0 && refund_id 非空）→ GetOrder 返回 pending=true，回调 Confirm 后立刻发券
         var wxIds = await SeedRental(f, 500, 250);
         int pendingRefundId;
         await using (var db = f.NewContext())
         {
+            var wxOrder = await db.order.AsTracking().SingleAsync(o => o.id == wxIds.orderId);
+            wxOrder.member_id = CoachFixture.StudentB;
             var r = new OrderPaymentRefund
             {
                 order_id = wxIds.orderId, payment_id = wxIds.paymentId, reason = "租赁退押金",
@@ -358,16 +373,63 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public async Task SameMemberGetsOneCouponForEachEligibleOrder()
+    public async Task SameMemberGetsOnlyOneCouponAcrossEligibleOrders()
     {
         await using var f = await CoachFixture.Create(); await Template(f);
         var since = DateTime.Now.AddMinutes(-1);
         var first = await CareEvent(f, DateTime.Now);
         var second = await CareEvent(f, DateTime.Now);
         await CareEvent(f, DateTime.Now, shop: "崇礼旗舰店");
-        Assert.Equal(2, await Service(f).SweepAsync(since));
+        Assert.Equal(1, await Service(f).SweepAsync(since));
         var ids = await f.NewContext().ticket.Where(t => t.template_id == 24).Select(t => t.order_id).ToListAsync();
-        Assert.Contains(first.orderId, ids); Assert.Contains(second.orderId, ids); Assert.Equal(2, ids.Count);
+        Assert.Contains(first.orderId, ids); Assert.DoesNotContain(second.orderId, ids); Assert.Single(ids);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(0, 0)]
+    public async Task HistoricalUsedOrInvalidVoucherPreventsAnotherGrant(int used, int valid)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        f.Db.ticket.Add(new Ticket { code = "OLD-FOOD", template_id = 24, name = "多呆一会儿吧餐券",
+            member_id = CoachFixture.StudentA, valid = valid, used = used, expire_date = DateTime.Today.AddDays(-1) });
+        await f.Db.SaveChangesAsync();
+        var since = DateTime.Now.AddMinutes(-1);
+        var ev = await CareEvent(f, DateTime.Now);
+        Assert.False(await Service(f).ProcessAsync("care", ev.eventId, since));
+        Assert.Equal(1, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+    }
+
+    [Fact]
+    public async Task ConcurrentEligibleOrdersForSameMemberGrantOnlyOneCoupon()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1);
+        var a = await CareEvent(f, DateTime.Now);
+        var b = await CareEvent(f, DateTime.Now);
+        var results = await Task.WhenAll(Service(f).ProcessAsync("care", a.eventId, since),
+            Service(f).ProcessAsync("care", b.eventId, since));
+        Assert.Single(results.Where(x => x));
+        Assert.Equal(1, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+    }
+
+    [Fact]
+    public async Task CareGrantPreventsAnotherGrantForRentalOfSameMember()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1);
+        var care = await CareEvent(f, DateTime.Now);
+        Assert.True(await Service(f).ProcessAsync("care", care.eventId, since));
+        var rental = await SeedRental(f, 500, 250);
+        await using (var db = f.NewContext())
+        {
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = rental.orderId,
+                payment_id = rental.paymentId, reason = "租赁退押金", amount = 250, state = 1 });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        var tickets = await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync();
+        Assert.Equal(care.orderId, Assert.Single(tickets).order_id);
     }
 
     private static Order Rental(string shop, double rent, double discount, double deposit = 500, double confirmedRefund = 0)
@@ -611,7 +673,7 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public async Task RentalCouponsAreGrantedSeparatelyForTwoOrdersOfSameMember()
+    public async Task RentalCouponsAreLimitedToOneAcrossOrdersOfSameMember()
     {
         await using var f = await CoachFixture.Create(); await Template(f);
         var since = DateTime.Now.AddMinutes(-1); var a = await SeedRental(f, 500, 250); var b = await SeedRental(f, 500, 250);
@@ -621,8 +683,8 @@ public class FoodVoucherTests
             db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = b.orderId, payment_id = b.paymentId, reason = "租赁退押金", amount = 250, state = 1 });
             await db.SaveChangesAsync();
         }
-        Assert.Equal(2, await Service(f).SweepAsync(since));
-        Assert.Equal(2, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        Assert.Equal(1, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
     }
 
     [Fact]
