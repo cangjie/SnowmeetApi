@@ -997,14 +997,9 @@ namespace SnowmeetApi.Controllers
                         for (int i = 0; order.cares != null && i < order.cares.Count; i++)
                         {
                             Care care = order.cares[i];
-                            if (care.urgent == 1)
-                            {
-                                care.member_pick_date = DateTime.Now.Date;
-                            }
-                            else
-                            {
-                                care.member_pick_date = DateTime.Now.Date.AddDays(1);
-                            }
+                            care.member_pick_date = care.member_pick_date.HasValue
+                                ? care.member_pick_date.Value.Date
+                                : (care.urgent == 1 ? DateTime.Now.Date : DateTime.Now.Date.AddDays(1));
                         }
                         break;
 
@@ -4172,7 +4167,9 @@ namespace SnowmeetApi.Controllers
                     coachQuotes.Add(new CoachCardOrderQuote { care_id = care.id, card_id = care.coach_card_id.Value,
                         mode = coachQuote.mode, mode_value = coachQuote.value, base_amount = coachQuote.baseAmount,
                         discount_amount = Math.Max(0, Math.Min(coachQuote.discount, care.discount)), create_date = DateTime.Now });
-                care.member_pick_date = care.urgent == 1 ? DateTime.Now.Date : DateTime.Now.Date.AddDays(1);
+                care.member_pick_date = care.member_pick_date.HasValue
+                    ? care.member_pick_date.Value.Date
+                    : (care.urgent == 1 ? DateTime.Now.Date : DateTime.Now.Date.AddDays(1));
                 care.valid = 1;
                 care.update_date = DateTime.Now;
                 _db.care.Entry(care).State = EntityState.Modified;

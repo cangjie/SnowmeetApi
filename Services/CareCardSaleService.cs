@@ -610,7 +610,9 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
         foreach (var care in cares)
         {
             care.valid = 1;
-            care.member_pick_date = care.urgent == 1 ? careOrder.biz_date.Date : careOrder.biz_date.Date.AddDays(1);
+            care.member_pick_date = care.member_pick_date.HasValue
+                ? care.member_pick_date.Value.Date
+                : (care.urgent == 1 ? careOrder.biz_date.Date : careOrder.biz_date.Date.AddDays(1));
             var plan = preview.items.SingleOrDefault(i => i.careIds.Contains(care.id));
             if (plan == null) continue;
             care.use_card = true; care.card_id = null;
@@ -678,7 +680,9 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
             // 兼容本次修复前已提交、尚未付款的购卡单，沿用原下单日计算取板日期。
             var careRows = await db.care.AsTracking().Where(c => c.order_id == careOrder.id).ToListAsync();
             foreach (var care in careRows.Where(c => c.member_pick_date == null))
-                care.member_pick_date = care.urgent == 1 ? careOrder.biz_date.Date : careOrder.biz_date.Date.AddDays(1);
+                care.member_pick_date = care.member_pick_date.HasValue
+                ? care.member_pick_date.Value.Date
+                : (care.urgent == 1 ? careOrder.biz_date.Date : careOrder.biz_date.Date.AddDays(1));
             await db.SaveChangesAsync();
             await new CareController(db, config, http).EffectCareOrder(careOrder.id);
             order.dealed = careOrder.dealed = 1;

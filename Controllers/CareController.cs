@@ -2527,6 +2527,7 @@ namespace SnowmeetApi.Controllers
                     Care care = order.cares[i];
                     care.valid = 0;
                     care.create_date = DateTime.Now;
+                    if (care.member_pick_date.HasValue) care.member_pick_date = care.member_pick_date.Value.Date;
                 }
                 await _db.order.AddAsync(order);
                 await _db.SaveChangesAsync();
@@ -2557,6 +2558,7 @@ namespace SnowmeetApi.Controllers
                 for (int i = 0; order.cares != null && i < order.cares.Count; i++)
                 {
                     Care care = order.cares[i];
+                    if (care.member_pick_date.HasValue) care.member_pick_date = care.member_pick_date.Value.Date;
                     if (care.id == 0)
                     {
                         care.order_id = order.id;
