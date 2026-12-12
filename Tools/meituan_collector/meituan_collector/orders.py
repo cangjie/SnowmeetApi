@@ -43,6 +43,10 @@ REFUND_LIST_PAGE = ORIGIN + "/web/report/refundOrderList#/rms-report/refundOrder
 REFUND_LIST_API = "/reports/refund-order/list"
 # 列表页默认只查「已结账」（店内）或「有效订单」（外卖），切到「全部订单」才包含取消、退单。
 ALL_ORDERS_TAB = "全部订单"
+# 店内列表页的查询时间类型按钮：默认「营业日期」（queryTimeType=4），未结账的单还没有营业日期，按它查不出来；
+# 切到「下单时间」（queryTimeType=1）才查得到。页面不会记住这个选择（2026-12-11 采集机实测）。
+ORDER_TIME_BUTTON = "下单时间"
+ORDER_TIME_TYPE = "1"
 NEXT_PAGE = ("li.saas-pagination-next:not(.saas-pagination-disabled), "
              "li[title='下一页']:not([class*=disabled]), "
              ".ant-pagination-next:not(.ant-pagination-disabled)")
@@ -155,6 +159,18 @@ def order_brief(kind: str, ob: dict, detail: dict | None) -> dict:
         "payments": payments,
         "has_detail": bool(det),
     }
+
+
+def query_time_type(c: Captured) -> str | None:
+    """列表请求按哪种时间查：1 下单时间、4 营业日期……（退款单列表包在 reqJson 里）。"""
+    try:
+        post = json.loads(c.post_data or "{}")
+        if isinstance(post.get("reqJson"), str):
+            post = json.loads(post["reqJson"])
+        v = post.get("queryTimeType")
+        return str(v) if v is not None else None
+    except (ValueError, TypeError):
+        return None
 
 
 def request_start_ms(c: Captured) -> int | None:
@@ -367,7 +383,7 @@ class OrderCollector:
             if not order_id or not order_no:
                 log.info("%s 列表里有一张单缺少 id 或订单号，已跳过", kind)
                 continue
-            business_date = (ob.get("businessTime") or days[0].strftime("%Y/%m/%d")).replace("/", "-")
+            business_date = self._business_date(ob, days[0])
             business_days.add(business_date)
             saved = await self._process_order(kind, str(order_id), str(order_no), business_date, item, force, result)
             rows.append(summary_row(kind, ob, (saved or {}).get("detail"), (saved or {}).get("refunds") or [], saved))
@@ -392,6 +408,18 @@ class OrderCollector:
 
         write_json(self.state_path, self.state)
         write_csv(self.out / f"summary_{start.date().isoformat()}.csv", SUMMARY_HEADER, rows)
+
+    def _business_date(self, ob: dict, default_day: date) -> str:
+        """营业日期：美团给了就用；未结账的单还没有，就按营业时段归日（15:00 起算，过了零点归前一天）。
+        结账后美团给的营业日期如果不同，_process_order 会把文件搬过去。"""
+        bt = ob.get("businessTime")
+        if bt:
+            return str(bt).replace("/", "-")
+        t = ob.get("orderTime")
+        if isinstance(t, (int, float)):
+            placed = datetime.fromtimestamp(t / 1000, BEIJING).replace(tzinfo=None)
+            return self.config.window_start(placed).date().isoformat()
+        return default_day.isoformat()
 
     # ---------- 前一晚复查 ----------
 
@@ -421,10 +449,17 @@ class OrderCollector:
                              item: dict | None, force: bool, result: RoundResult) -> dict | None:
         file = self._order_file(business_date, kind, order_no)
         old = read_json(file)
+        moved_from: Path | None = None
+        if old is None:
+            # 同一单以前按别的营业日存过（未结账时先按营业时段归日，结账后美团给的营业日期不同）：接着它的版本记
+            other = self._find_order_file(order_no)
+            if other is not None and other != file:
+                old, moved_from = read_json(other), other
         ob = (item.get("orderBase") or {}) if item else {}
         fp = fingerprint(ob) if item else None
         is_unpaid = item is not None and ob.get("status") == 200
-        if not force and not is_unpaid and old is not None and fp is not None and self.state.get(order_no) == fp:
+        if (not force and not is_unpaid and moved_from is None and old is not None and fp is not None
+                and self.state.get(order_no) == fp):
             result.details_skipped += 1
             return old
 
@@ -436,6 +471,7 @@ class OrderCollector:
             saved = self._save(file, kind, order_no, business_date, item, None, [refund], old, result)
             if fp is not None:
                 self.state[order_no] = fp
+            self._drop_moved(moved_from, file, order_no)
             return saved
 
         detail = await self._fetch_detail(order_id, result.warnings)
@@ -454,8 +490,19 @@ class OrderCollector:
                            item if item is not None else (old or {}).get("list"), detail, refunds, old, result)
         if fp is not None:
             self.state[order_no] = fp
+        self._drop_moved(moved_from, file, order_no)
         await asyncio.sleep(1.5)  # 低频：逐张打开详情时稍作间隔
         return saved
+
+    def _drop_moved(self, moved_from: Path | None, file: Path, order_no: str) -> None:
+        """订单已按新的营业日存好，删掉旧目录里那份，免得留下一份永远「未结账」的旧档。"""
+        if moved_from is None or moved_from == file:
+            return
+        try:
+            moved_from.unlink()
+            log.info("订单 %s 的营业日从 %s 变成 %s，文件已移到新目录。", order_no, moved_from.parent.name, file.parent.name)
+        except FileNotFoundError:
+            pass
 
     def _save(self, file: Path, kind: str, order_no: str, business_date: str, item: dict | None,
               detail: dict | None, refunds: list[dict], old: dict | None, result: RoundResult) -> dict:
@@ -684,6 +731,23 @@ class OrderCollector:
         warnings.append(f"{label}：没能切到 {span} 的列表")
         return None
 
+    async def _select_order_time(self) -> bool:
+        """把查询时间类型切到「下单时间」，切成功（按钮变成选中）返回 True；页面上没有这组按钮返回 False。"""
+        for frame in self.session.page.frames:
+            loc = frame.locator("button.ant-btn", has_text=ORDER_TIME_BUTTON)
+            for i in range(await loc.count()):
+                button = loc.nth(i)
+                if not await button.is_visible():
+                    continue
+                if "isSelected" not in (await button.get_attribute("class") or ""):
+                    await button.click(timeout=10_000)
+                    for _ in range(12):
+                        if "isSelected" in (await button.get_attribute("class") or ""):
+                            break
+                        await asyncio.sleep(0.25)
+                return "isSelected" in (await button.get_attribute("class") or "")
+        return False
+
     async def _fetch_list(self, kind: str, page_url: str, list_api: str, day: date,
                           warnings: list[str], end_day: date | None = None) -> tuple[list[dict], bool]:
         """查 day～end_day（不给 end_day 就是 day 一天）的列表。页面打开默认是今天，只查今天时不用选日期。"""
@@ -700,24 +764,48 @@ class OrderCollector:
             warnings.append(f"{label}：打开列表页没等到列表数据（{list_api}）：{str(e).splitlines()[0] if str(e) else '超时'}")
             return result, False
 
-        # 切到「全部订单」，这样取消单、退单也会出现在列表里。
+        # 店内列表先切到「下单时间」：默认按营业日期查，未结账的单（还没有营业日期）在「全部订单」里也查不出来。
+        by_order_time = False
+        if kind == INSTORE_KIND:
+            try:
+                by_order_time = await self._select_order_time()
+            except PlaywrightError:
+                by_order_time = False
+            if not by_order_time:
+                warnings.append(f"{label}：没能切到「{ORDER_TIME_BUTTON}」，未结账的单抓不到")
+                ok = False
+
+        def wanted(c: Captured) -> bool:
+            return all_orders_ok(kind, c) and (not by_order_time or query_time_type(c) == ORDER_TIME_TYPE)
+
+        # 切到「全部订单」，这样未结账、取消、退单也会出现在列表里。
         async def click_all():
             if not await click_text(self.session, ALL_ORDERS_TAB):
                 raise TimeoutError()
         try:
             page = await self.session.capture_during(click_all, list_api, 30, lambda c: all_orders_ok(kind, c))
         except (TimeoutError, PlaywrightError):
-            warnings.append(f"{label}：没能切到「{ALL_ORDERS_TAB}」，可能缺取消单、退单")
+            warnings.append(f"{label}：没能切到「{ALL_ORDERS_TAB}」，可能缺未结账、取消、退单的单")
             ok = False
 
         if (day, end_day) != (date.today(), date.today()):
-            switched = await self._switch_to_range(list_api, day, end_day, label, warnings,
-                                                   lambda c: all_orders_ok(kind, c))
+            switched = await self._switch_to_range(list_api, day, end_day, label, warnings, wanted)
             if switched is None:
                 return result, False
             page = switched
-        if not all_orders_ok(kind, page):
-            warnings.append(f"{label}：列表请求不是「全部订单」，可能缺取消单、退单")
+        elif by_order_time and not wanted(page):
+            # 点标签发出的请求可能还带着上一次提交的条件，再点一次「查询」让「下单时间」生效
+            async def query():
+                if not await click_text(self.session, "查询"):
+                    raise TimeoutError()
+            try:
+                page = await self.session.capture_during(query, list_api, 30, wanted)
+            except (TimeoutError, PlaywrightError):
+                warnings.append(f"{label}：按「{ORDER_TIME_BUTTON}」查询没等到结果，未结账的单可能抓不到")
+                ok = False
+        if not wanted(page):
+            warnings.append(f"{label}：列表请求不是「全部订单" + (f"＋{ORDER_TIME_BUTTON}" if by_order_time else "")
+                            + "」，可能缺未结账、取消、退单的单")
             ok = False
 
         page_no = 1
