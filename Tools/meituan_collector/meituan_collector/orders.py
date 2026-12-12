@@ -1,8 +1,8 @@
 """抓一轮订单。
 
-检查范围（用户 2026-12-11 定）：按下单时间，只抓「最近一个营业开始时刻（如 15:00）到现在」下的单——
-没过零点抓今天 15:00 起的，过了零点抓昨天 15:00 起的。列表按日期查（过了零点一次查昨天到今天；
-店内列表这时把开始时间设成昨天 14:00，用户 2026-12-12 定），拿回来再按 orderTime 筛到窗口里。
+检查范围（用户 2026-12-11 定，12-12 改成 14:00 起）：按下单时间，抓「最近一个营业时段（15:00 开始）」的单，
+14:00～15:00 下的也算——没过零点抓今天 14:00 起的，过了零点抓昨天 14:00 起的。列表按日期查（过了零点一次查
+昨天到今天，店内列表这时把开始时间框设成昨天 14:00），拿回来再按 orderTime 筛到 14:00 起。
 每天进入抓取时段的第一轮（定时轮次）先把前一晚（昨天 15:00～今天 04:00）完整复查一遍、详情全部重抓，
 接住夜里和上午才发生的退款、改单；复查过的窗口记在 out/night_recheck.json。不再有近 N 天兜底和停机补抓。
 
@@ -58,9 +58,10 @@ CALENDAR_POPUP = ".ant-calendar-picker-container"
 TIME_PICKER = "input.ant-time-picker-input"
 TIME_PANEL = ".ant-time-picker-panel"
 TIME_COLUMN = ".ant-time-picker-panel-select"
-# 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间从前一天 14:00 起，
-# 不从 0:00 起把前一天上午、中午的单全查回来（用户 2026-12-12 定）。（时, 分）
-PREVIOUS_DAY_FROM = (14, 0)
+# 按下单时间从几点起算（时, 分）：营业时段 15:00 开始，14:00～15:00 下的单也算（用户 2026-12-12 定）。
+# 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间框也设成前一天的这个时刻，
+# 不从 0:00 起把前一天上午、中午的单全查回来。
+ORDERS_FROM = (14, 0)
 
 # 列表页地址与它发出的列表接口（2026-10-03 勘察所得）。
 LIST_PAGES = [
@@ -115,11 +116,18 @@ def window_ms(dt: datetime) -> int:
 
 
 def query_start_time(kind: str, by_order_time: bool, day: date, today: date) -> tuple[int, int] | None:
-    """列表开始时间要设成几点：店内按「下单时间」查、又要从前一天查起时是 PREVIOUS_DAY_FROM；
+    """列表开始时间要设成几点：店内按「下单时间」查、又要从前一天查起时是 ORDERS_FROM；
     其余（只查今天、外卖列表、没切成「下单时间」——这两种页面上没有时间框）不动，返回 None。"""
     if kind == INSTORE_KIND and by_order_time and day < today:
-        return PREVIOUS_DAY_FROM
+        return ORDERS_FROM
     return None
+
+
+def orders_from(window_start: datetime) -> datetime:
+    """以 window_start（营业开始，如 15:00）开始的营业时段，从几点下的单算起：当天 ORDERS_FROM（14:00），
+    营业开始比它还早就从营业开始算。"""
+    lead = window_start.replace(hour=ORDERS_FROM[0], minute=ORDERS_FROM[1], second=0, microsecond=0)
+    return min(lead, window_start)
 
 
 def range_start_ms(day: date, start_time: tuple[int, int] | None) -> int:
@@ -380,13 +388,15 @@ class OrderCollector:
     async def _check_window(self, start: datetime, end: datetime | None, force: bool, result: RoundResult,
                             instore_only: bool = False, now: datetime | None = None,
                             collect_details: bool = False) -> None:
-        """查一个下单时间窗口 [start, end]（end 为空即到现在）：
+        """查 start（营业开始，如 15:00）开始的那个营业时段的单，下单时间从 orders_from(start)（14:00）起，
+        到 end（为空即到现在）：
         订单列表（按日期范围，一次查完跨的几天）→ 按 orderTime 筛到窗口里 → 需要的详情 → 各天退款单列表 → 汇总表。
         instore_only 时只查店内列表和详情：不查外卖、退款单，也不写汇总表（缺外卖行）。"""
         now = now or datetime.now()
         last_day = (end or now).date()
         days = [start.date() + timedelta(days=i) for i in range((last_day - start.date()).days + 1)]
-        start_ms = window_ms(start)
+        placed_from = orders_from(start)
+        start_ms = window_ms(placed_from)
         end_ms = window_ms(end) if end is not None else None
 
         orders: list[tuple[str, dict]] = []
@@ -396,7 +406,7 @@ class OrderCollector:
             kept = [i for i in items if in_window(i, start_ms, end_ms)]
             if len(kept) != len(items):
                 log.info("%s：列表 %d 单，其中 %d 单不在下单时间窗口（%s 起）内，跳过", kind, len(items),
-                         len(items) - len(kept), start.strftime("%m-%d %H:%M"))
+                         len(items) - len(kept), placed_from.strftime("%m-%d %H:%M"))
             orders += [(kind, i) for i in kept]
         result.orders += len(orders)
 
@@ -435,15 +445,18 @@ class OrderCollector:
         write_csv(self.out / f"summary_{start.date().isoformat()}.csv", SUMMARY_HEADER, rows)
 
     def _business_date(self, ob: dict, default_day: date) -> str:
-        """营业日期：美团给了就用；未结账的单还没有，就按营业时段归日（15:00 起算，过了零点归前一天）。
-        结账后美团给的营业日期如果不同，_process_order 会把文件搬过去。"""
+        """营业日期：美团给了就用；未结账的单还没有，就按营业时段归日：14:00 起下的归当天，
+        过了零点（到第二天 14:00 前）归前一天。结账后美团给的营业日期如果不同，_process_order 会把文件搬过去。
+        （按桌查未结账只看今天、昨天两个目录，14:30 开台的单不能归到前一天，否则过了零点就查不到。）"""
         bt = ob.get("businessTime")
         if bt:
             return str(bt).replace("/", "-")
         t = ob.get("orderTime")
         if isinstance(t, (int, float)):
             placed = datetime.fromtimestamp(t / 1000, BEIJING).replace(tzinfo=None)
-            return self.config.window_start(placed).date().isoformat()
+            start = self.config.window_start(placed)
+            upcoming = start + timedelta(days=1)  # 下一个营业时段：它的 14:00～15:00 也算它的
+            return (upcoming if placed >= orders_from(upcoming) else start).date().isoformat()
         return default_day.isoformat()
 
     # ---------- 前一晚复查 ----------

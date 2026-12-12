@@ -10,7 +10,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 
 from meituan_collector.browser import Captured
-from meituan_collector.orders import (INSTORE_KIND, PREVIOUS_DAY_FROM, day_start_ms, query_start_time,
+from meituan_collector.orders import (INSTORE_KIND, ORDERS_FROM, day_start_ms, query_start_time,
                                       range_start_ms, request_start_ms)
 
 BEIJING = timezone(timedelta(hours=8))
@@ -20,7 +20,7 @@ YESTERDAY = TODAY - timedelta(days=1)
 
 class QueryStartTimeTest(unittest.TestCase):
     def test_instore_from_previous_day_starts_at_14(self):
-        self.assertEqual(PREVIOUS_DAY_FROM, (14, 0))
+        self.assertEqual(ORDERS_FROM, (14, 0))
         self.assertEqual(query_start_time(INSTORE_KIND, True, YESTERDAY, TODAY), (14, 0))
 
     def test_today_only_keeps_page_default(self):
@@ -47,7 +47,7 @@ class RangeStartMsTest(unittest.TestCase):
         sent = int(datetime(2026, 12, 11, 14, 0, tzinfo=BEIJING).timestamp() * 1000)
         c = Captured(at=datetime.now(), method="POST", url="https://pos.meituan.com/x", status=200, body={},
                      post_data=json.dumps({"queryTimeType": "1", "startDate": sent, "beginTime": sent}))
-        self.assertEqual(request_start_ms(c), range_start_ms(YESTERDAY, PREVIOUS_DAY_FROM))
+        self.assertEqual(request_start_ms(c), range_start_ms(YESTERDAY, ORDERS_FROM))
 
 
 if __name__ == "__main__":

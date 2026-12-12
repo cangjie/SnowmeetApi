@@ -1,5 +1,5 @@
 """常驻：浏览器一直开着并保持登录。只在抓取时段（active_hours，如 15:00-04:00）内每 interval_minutes 分钟
-自动抓一轮「最近一个 15:00 起下的单」，其余时间不抓、每小时只看一眼登录还在不在；服务器触发随时立即抓。
+自动抓一轮「最近一个营业时段（15:00 开始）的单，14:00～15:00 下的也算」，其余时间不抓、每小时只看一眼登录还在不在；服务器触发随时立即抓。
 菜品档案每天抓一次。
 
 部署时只需要让 `python -m meituan_collector serve` 随电脑登录自动启动（见 README）。
@@ -18,7 +18,7 @@ from .config import Config
 from .dishes import DishCatalogCollector
 from .heartbeat import HeartbeatClient, RoundState, build_payload
 from .log import log
-from .orders import OrderCollector, RoundResult
+from .orders import ORDERS_FROM, OrderCollector, RoundResult
 from .recorder import Recorder
 from .sanitizer import Sanitizer
 from .trigger import TriggerServer, _round_summary
@@ -106,9 +106,11 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
             trigger.waiting_login = False
         main = session.page
         orders = OrderCollector(session)
-        log.info("常驻浏览器已就绪（调试端口 127.0.0.1:%d）。只在 %s 内每 %d 分钟抓一轮最近一个 %s 起下的单，"
+        log.info("常驻浏览器已就绪（调试端口 127.0.0.1:%d）。只在 %s 内每 %d 分钟抓一轮最近一个 %s 开始的营业时段的单"
+                 "（%02d:%02d 起下的都算），"
                  "其余时间不抓；服务器触发随时立即抓。",
-                 config.debug_port, config.active_hours, config.interval_minutes, config.active_hours.split("-")[0])
+                 config.debug_port, config.active_hours, config.interval_minutes, config.active_hours.split("-")[0],
+                 *ORDERS_FROM)
 
         loop = asyncio.get_running_loop()
         next_run = loop.time()
@@ -118,8 +120,8 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
             if trigger is not None:
                 has_trig, trig_force, trig_waiters = trigger.pop_pending()
                 if has_trig:
-                    log.info("收到立即抓取的触发请求（force=%s），抓最近一个 %s 起下的店内订单。",
-                             trig_force, config.active_hours.split("-")[0])
+                    log.info("收到立即抓取的触发请求（force=%s），抓最近一个 %s 开始的营业时段（%02d:%02d 起下的）店内订单。",
+                             trig_force, config.active_hours.split("-")[0], *ORDERS_FROM)
                     trigger.round_running = True
                     try:
                         async with locks.holding_round(config.out):
