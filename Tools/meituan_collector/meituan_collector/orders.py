@@ -1,8 +1,8 @@
 """抓一轮订单。
 
 检查范围（用户 2026-12-11 定）：按下单时间，只抓「最近一个营业开始时刻（如 15:00）到现在」下的单——
-没过零点抓今天 15:00 起的，过了零点抓昨天 15:00 起的。列表按日期查（过了零点一次查昨天到今天），
-拿回来再按 orderTime 筛到窗口里。
+没过零点抓今天 15:00 起的，过了零点抓昨天 15:00 起的。列表按日期查（过了零点一次查昨天到今天；
+店内列表这时把开始时间设成昨天 14:00，用户 2026-12-12 定），拿回来再按 orderTime 筛到窗口里。
 每天进入抓取时段的第一轮（定时轮次）先把前一晚（昨天 15:00～今天 04:00）完整复查一遍、详情全部重抓，
 接住夜里和上午才发生的退款、改单；复查过的窗口记在 out/night_recheck.json。不再有近 N 天兜底和停机补抓。
 
@@ -52,6 +52,15 @@ NEXT_PAGE = ("li.saas-pagination-next:not(.saas-pagination-disabled), "
              ".ant-pagination-next:not(.ant-pagination-disabled)")
 DATE_PICKER = "input.ant-calendar-picker-input"
 CALENDAR_POPUP = ".ant-calendar-picker-container"
+# 按「下单时间」查时，日期框旁边各有一个时间框（默认 00:00、23:59），点开是「时」「分」两列；
+# 弹层按 Esc 关不掉、还会挡住「查询」，点一下两个日期中间的「至」才收起（2026-12-12 采集机实测）。
+TIME_PICKER = "input.ant-time-picker-input"
+TIME_PANEL = ".ant-time-picker-panel"
+TIME_COLUMN = ".ant-time-picker-panel-select"
+RANGE_SEPARATOR = ".ant-RangePickerX span.div"
+# 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间从前一天 14:00 起，
+# 不从 0:00 起把前一天上午、中午的单全查回来（用户 2026-12-12 定）。（时, 分）
+PREVIOUS_DAY_FROM = (14, 0)
 
 # 列表页地址与它发出的列表接口（2026-10-03 勘察所得）。
 LIST_PAGES = [
@@ -103,6 +112,22 @@ def day_start_ms(day: date) -> int:
 def window_ms(dt: datetime) -> int:
     """窗口端点（北京时间的本地时刻）→ 毫秒时间戳，和列表里的 orderTime 比。"""
     return int(dt.replace(tzinfo=BEIJING).timestamp() * 1000)
+
+
+def query_start_time(kind: str, by_order_time: bool, day: date, today: date) -> tuple[int, int] | None:
+    """列表开始时间要设成几点：店内按「下单时间」查、又要从前一天查起时是 PREVIOUS_DAY_FROM；
+    其余（只查今天、外卖列表、没切成「下单时间」——这两种页面上没有时间框）不动，返回 None。"""
+    if kind == INSTORE_KIND and by_order_time and day < today:
+        return PREVIOUS_DAY_FROM
+    return None
+
+
+def range_start_ms(day: date, start_time: tuple[int, int] | None) -> int:
+    """列表请求里应有的开始时刻：day 的 0:00，给了开始时间就加上。"""
+    if start_time is None:
+        return day_start_ms(day)
+    hour, minute = start_time
+    return day_start_ms(day) + (hour * 60 + minute) * 60_000
 
 
 def in_window(item: dict, start_ms: int, end_ms: int | None) -> bool:
@@ -698,16 +723,55 @@ class OrderCollector:
             await asyncio.sleep(0.25)
         return False
 
+    async def _pick_start_time(self, start_time: tuple[int, int]) -> bool:
+        """把开始时间框设成 start_time：点开第一个时间框，在「时」「分」两列里点那个数，
+        再点「至」收起弹层。时间框显示对了返回 True，出任何问题都返回 False。"""
+        hour, minute = start_time
+        shown = f"{hour:02d}:{minute:02d}"
+        try:
+            box = await self._visible(TIME_PICKER)
+            if box is None:
+                return False
+            if await box.input_value() != shown:
+                await box.click(timeout=10_000)
+                await asyncio.sleep(0.6)  # 弹层有展开动画
+                panel = None
+                for _ in range(20):
+                    panel = await self._visible(TIME_PANEL)
+                    if panel is not None:
+                        break
+                    await asyncio.sleep(0.25)
+                if panel is None:
+                    return False
+                columns = panel.locator(TIME_COLUMN)
+                if await columns.count() < 2:
+                    return False
+                for col, value in ((0, hour), (1, minute)):
+                    await columns.nth(col).locator("li", has_text=re.compile(rf"^{value:02d}$")).first.click(
+                        timeout=5_000)
+                    await asyncio.sleep(0.3)
+            if await self._visible(TIME_PANEL) is not None:
+                separator = await self._visible(RANGE_SEPARATOR)
+                if separator is not None:
+                    await separator.click(timeout=5_000)
+                else:
+                    await self.session.page.keyboard.press("Escape")
+                await asyncio.sleep(0.5)
+            return await box.input_value() == shown and await self._visible(TIME_PANEL) is None
+        except (PlaywrightError, TimeoutError) as e:
+            log.info("设开始时间 %s 出错：%s", shown, str(e).splitlines()[0] if str(e) else "超时")
+            return False
+
     async def _switch_to_day(self, api: str, day: date, label: str, warnings: list[str],
                              extra_match=None) -> Captured | None:
         """把开始、结束日期都设成 day。"""
         return await self._switch_to_range(api, day, day, label, warnings, extra_match)
 
     async def _switch_to_range(self, api: str, start_day: date, end_day: date, label: str, warnings: list[str],
-                               extra_match=None) -> Captured | None:
-        """开始日期设成 start_day、结束日期设成 end_day，等日期框真的变了再点查询，
-        等待开始、结束日期都对的那次列表请求。"""
-        want_start = day_start_ms(start_day)
+                               extra_match=None, start_time: tuple[int, int] | None = None) -> Captured | None:
+        """开始日期设成 start_day、结束日期设成 end_day（给了 start_time 再把开始时间框设成那个时刻），
+        等日期框真的变了再点查询，等待开始、结束时刻都对的那次列表请求。"""
+        want_start = range_start_ms(start_day, start_time)
         want_end = day_start_ms(end_day) + 86_400_000 - 1
 
         async def query():
@@ -719,9 +783,14 @@ class OrderCollector:
                     and (extra_match is None or extra_match(c)))
 
         span = start_day.isoformat() if start_day == end_day else f"{start_day.isoformat()}～{end_day.isoformat()}"
+        if start_time is not None:
+            span = f"{start_day.isoformat()} {start_time[0]:02d}:{start_time[1]:02d}～{end_day.isoformat()}"
         for attempt in (1, 2):
             if not await self._pick_date(0, start_day) or not await self._pick_date(1, end_day):
                 log.info("%s：第 %d 次没能在日历里选中 %s", label, attempt, span)
+                continue
+            if start_time is not None and not await self._pick_start_time(start_time):
+                log.info("%s：第 %d 次没能把开始时间设成 %02d:%02d", label, attempt, *start_time)
                 continue
             await asyncio.sleep(1)  # 日期框显示变了之后，页面内部状态还要一会儿才跟上
             try:
@@ -789,7 +858,8 @@ class OrderCollector:
             ok = False
 
         if (day, end_day) != (date.today(), date.today()):
-            switched = await self._switch_to_range(list_api, day, end_day, label, warnings, wanted)
+            start_time = query_start_time(kind, by_order_time, day, date.today())
+            switched = await self._switch_to_range(list_api, day, end_day, label, warnings, wanted, start_time)
             if switched is None:
                 return result, False
             page = switched
