@@ -9,7 +9,7 @@ using SnowmeetApi.Data;
 
 namespace SnowmeetApi.Services;
 
-/// <summary>定期补试发板及租赁结算事件，重启后仍从首次启用时间处理。</summary>
+/// <summary>定期补试养护支付及租赁结算事件，重启后仍从首次启用时间处理。</summary>
 public sealed class FoodVoucherJob(IServiceScopeFactory scopes, IConfiguration config, IHttpContextAccessor http) : BackgroundService
 {
     private readonly DateTime _startedAt = DateTime.Now;

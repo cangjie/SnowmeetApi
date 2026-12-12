@@ -21,12 +21,6 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     private const string ActivationField = "activation";
     private static readonly SemaphoreSlim[] Gates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
-    public async Task<bool> TryGrantForCareEventAsync(int logId, DateTime eventTime)
-    {
-        var since = await ActivateAsync(eventTime);
-        return await ProcessAsync("care", logId, since);
-    }
-
     public async Task<bool> TryGrantForRefundAsync(int refundId, DateTime eventTime)
     {
         var since = await ActivateAsync(eventTime);
@@ -331,15 +325,12 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     public async Task<int> SweepAsync(DateTime since)
     {
         // 每种来源独立记录处理结果；下一轮只重试失败的事件。
-        var care = await (from log in db.coreDataModLog.AsNoTracking()
-            join task in db.careTask.AsNoTracking() on log.key_value equals task.id
-            join c in db.care.AsNoTracking() on task.care_id equals c.id
-            join o in db.order.AsNoTracking() on c.order_id equals o.id
-            where log.table_name == "care_task" && log.field_name == "status" && log.current_value == "已完成"
-                && log.prev_value != "已完成" && log.create_date >= since && task.task_name == "发板"
-                && o.type == "养护" && o.shop == "万龙服务中心" && o.valid == 1
-                && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "care" && m.key_value == log.id)
-            orderby log.id select log.id).Take(100).ToListAsync();
+        // 只处理新版养护生效事务写入的事件，不回溯旧订单或发板记录。
+        var care = await db.coreDataModLog.AsNoTracking()
+            .Where(log => log.table_name == "food_voucher_care_payment" && log.field_name == "ready"
+                && log.create_date >= since
+                && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "care_paid" && m.key_value == log.id))
+            .OrderBy(log => log.id).Select(log => log.id).Take(100).ToListAsync();
         var refunds = await (from r in db.orderPaymentRefund.AsNoTracking() join o in db.order.AsNoTracking() on r.order_id equals o.id
             where (r.reason == "租赁退押金" || r.reason == "购买次卡多退") && r.state == 1 && o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
@@ -382,7 +373,7 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "card_sale" && m.key_value == r.id)
             orderby r.id select r.id).Take(100).ToListAsync();
         int granted = 0;
-        foreach (var (kind, id) in care.Select(id => ("care", id)).Concat(refunds.Select(id => ("refund", id)))
+        foreach (var (kind, id) in care.Select(id => ("care_paid", id)).Concat(refunds.Select(id => ("refund", id)))
             .Concat(returns.Select(id => ("return", id)))
             .Concat(payments.Select(id => ("payment", id))).Concat(benefits.Select(id => ("benefit", id)))
             .Concat(punches.Select(id => ("punch", id))).Concat(seasons.Select(id => ("season", id))).Concat(cardSales.Select(id => ("card_sale", id))))
@@ -396,8 +387,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     public async Task<bool> ProcessAsync(string kind, int eventId, DateTime since)
     {
         int? orderId = kind switch {
-            "care" => await (from log in db.coreDataModLog.AsNoTracking() join t in db.careTask.AsNoTracking() on log.key_value equals t.id
-                join c in db.care.AsNoTracking() on t.care_id equals c.id where log.id == eventId select c.order_id).FirstOrDefaultAsync(),
+            "care_paid" => await db.coreDataModLog.AsNoTracking()
+                .Where(log => log.id == eventId && log.table_name == "food_voucher_care_payment"
+                    && log.field_name == "ready" && log.create_date >= since)
+                .Select(log => (int?)log.key_value).FirstOrDefaultAsync(),
             "refund" => await db.orderPaymentRefund.AsNoTracking().Where(r => r.id == eventId
                 && (r.reason == "租赁退押金" || r.reason == "购买次卡多退") && r.state == 1
                 && (r.create_date >= since || (r.update_date != null && r.update_date >= since))).Select(r => (int?)r.order_id).FirstOrDefaultAsync(),
@@ -435,18 +428,27 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             if (memberId != null)
                 await CareCardSaleService.LockAsync(db, "food-voucher:member:" + memberId.Value);
             bool eligible = false;
-            if (order != null && kind == "care")
+            if (order != null && kind == "care_paid")
             {
-                var current = await (from log in db.coreDataModLog.AsNoTracking() join t in db.careTask.AsNoTracking() on log.key_value equals t.id
-                    join c in db.care.AsNoTracking() on t.care_id equals c.id
-                    where log.id == eventId && log.create_date >= since && log.table_name == "care_task" && log.field_name == "status"
-                        && log.current_value == "已完成" && log.prev_value != "已完成" && t.valid == 1 && t.task_name == "发板" && t.status == "已完成"
-                    select c).FirstOrDefaultAsync();
-                if (current != null)
+                // 关联购卡老订单的收款在零售单；普通养护、合并单和储值扣款都在养护单。
+                var retail = await CareCardSaleService.GetLinkedRetailAsync(db, order.id);
+                int paymentOrderId = retail?.id ?? order.id;
+                bool paid = await db.orderPayment.AsNoTracking().AnyAsync(p => p.order_id == paymentOrderId
+                    && p.valid == 1 && p.status == "支付成功" && p.is_debt == 0 && p.amount > 0);
+                // 购卡款不能当成养护实付：卡已覆盖全部养护费用时不赠券。
+                if (paid && retail != null)
                 {
-                    var completed = await db.care.AsNoTracking().Where(c => c.order_id == orderId && c.valid == 1 && !c.is_cancel
-                        && c.tasks.Any(t => t.valid == 1 && t.task_name == "发板" && t.status == "已完成")).ToArrayAsync();
-                    eligible = FoodVoucherRules.IsEligibleCare(order, current, completed);
+                    var charges = await db.retail.AsNoTracking().Where(r => r.order_id == retail.id && r.valid == 1)
+                        .Select(r => new { r.retail_type, r.deal_price }).ToListAsync();
+                    decimal careAmount = CareCardSaleService.IsSingleOrder(retail)
+                        ? Math.Round((decimal)retail.total_amount, 2) - charges.Where(r => r.retail_type != CareCardSaleService.CareChargeRetailType).Sum(r => Math.Round((decimal)r.deal_price, 2))
+                        : charges.Where(r => r.retail_type == CareCardSaleService.CareChargeRetailType).Sum(r => Math.Round((decimal)r.deal_price, 2));
+                    paid = careAmount > 0m;
+                }
+                if (paid)
+                {
+                    var cares = await db.care.AsNoTracking().Where(c => c.order_id == orderId && c.valid == 1 && !c.is_cancel).ToArrayAsync();
+                    eligible = cares.Any(c => FoodVoucherRules.IsEligibleCare(order, c, cares));
                 }
             }
             else if (order != null && order.type == "租赁")

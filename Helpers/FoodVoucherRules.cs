@@ -8,14 +8,14 @@ public static class FoodVoucherRules
 {
     public const int TemplateId = 24;
 
-    public static bool IsEligibleCare(Order order, Care current, Care[] completed)
+    public static bool IsEligibleCare(Order order, Care current, Care[] cares)
     {
         if (order.valid != 1 || order.type != "养护" || order.shop?.Trim() != "万龙服务中心"
             || order.member_id == null || current.valid != 1 || current.is_cancel)
             return false;
         string product = CarePricingRules.ResolveProductName(current);
         if (product.StartsWith("单项", StringComparison.Ordinal) || product.StartsWith("双项", StringComparison.Ordinal)) return true;
-        return completed.Where(c => c.valid == 1 && !c.is_cancel && c.need_repair == 1)
+        return cares.Where(c => c.valid == 1 && !c.is_cancel && c.need_repair == 1)
             .Sum(c => (decimal)c.repair_charge) > 200m;
     }
 

@@ -1006,13 +1006,13 @@ namespace SnowmeetApi.Controllers
             }
             var finishTask = care.tasks?.FirstOrDefault(t => t.valid == 1 && t.task_name == "发板");
             bool careFinished = care.is_cancel || finishTask?.status == "已完成";
+            // 餐券在支付后处理，取板本身不会发券；只在支付事件尚未处理完时显示等待。
             bool pending = !(voucher?.granted ?? false)
-                && !careFinished
-                && care.valid == 1
-                && care.order != null
-                && care.order.valid == 1
-                && care.order.type == "养护"
-                && care.order.shop?.Trim() == "万龙服务中心";
+                && !care.is_cancel && care.valid == 1 && care.order_id != null
+                && await _db.coreDataModLog.AsNoTracking().AnyAsync(log =>
+                    log.table_name == "food_voucher_care_payment" && log.field_name == "ready" && log.key_value == care.order_id
+                    && !_db.coreDataModLog.Any(done => done.table_name == "food_voucher_event"
+                        && done.field_name == "care_paid" && done.key_value == log.id));
             return (voucher, pending, careFinished, care.is_cancel);
         }
 

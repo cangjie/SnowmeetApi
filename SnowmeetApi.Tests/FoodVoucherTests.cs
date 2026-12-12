@@ -19,7 +19,7 @@ public class FoodVoucherTests
         await f.Db.SaveChangesAsync();
     }
     private static async Task<(int orderId, int eventId)> CareEvent(CoachFixture f, DateTime when, int edge = 1, double repair = 0,
-        string shop = "万龙服务中心", int isTest = 0, bool cancelled = false, int? orderId = null, int memberId = CoachFixture.StudentA)
+        string shop = "万龙服务中心", int isTest = 0, bool cancelled = false, int? orderId = null, int memberId = CoachFixture.StudentA, bool legacy = false)
     {
         await using var db = f.NewContext();
         int id;
@@ -27,6 +27,8 @@ public class FoodVoucherTests
         {
             var o = new Order { type = "养护", shop = shop, member_id = memberId, valid = 1, dealed = 1, is_test = isTest };
             db.order.Add(o); await db.SaveChangesAsync(); id = o.id;
+            db.orderPayment.Add(new OrderPayment { order_id = id, status = "支付成功", amount = 100, valid = 1 });
+            await db.SaveChangesAsync();
         }
         else id = orderId.Value;
         var c = new Care { order_id = id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = edge,
@@ -34,9 +36,123 @@ public class FoodVoucherTests
         db.care.Add(c); await db.SaveChangesAsync();
         var t = new CareTask { care_id = c.id, task_name = "发板", status = "已完成", end_time = when, valid = 1 };
         db.careTask.Add(t); await db.SaveChangesAsync();
-        var log = CoreDataModLog.CreateManualLog("care_task", "status", t.id, "发板", null, 9, "未开始", "已完成", null);
+        var log = legacy
+            ? CoreDataModLog.CreateManualLog("care_task", "status", t.id, "发板", null, 9, "未开始", "已完成", null)
+            : CoreDataModLog.CreateManualLog("food_voucher_care_payment", "ready", id, "养护支付", null, 9, null, null, null);
         log.create_date = when; db.coreDataModLog.Add(log); await db.SaveChangesAsync();
         return (id, log.id);
+    }
+
+    [Theory]
+    [InlineData(100, 0, 1)]
+    [InlineData(0, 0, 0)]
+    [InlineData(100, 1, 0)]
+    public async Task PaidCareEventRequiresRealNonDebtPayment(double amount, int isDebt, int expected)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
+            db.order.Add(order); await db.SaveChangesAsync();
+            db.care.Add(new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 });
+            db.orderPayment.Add(new OrderPayment { order_id = order.id, status = "支付成功", amount = amount, valid = 1, is_debt = isDebt });
+            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("food_voucher_care_payment", "ready", order.id, "养护支付", null, null, null, null, null));
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(expected, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Equal(expected, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+    }
+
+    [Theory]
+    [InlineData(false, 0, 0)]
+    [InlineData(false, 120, 1)]
+    [InlineData(true, 0, 0)]
+    [InlineData(true, 120, 1)]
+    public async Task CareCardSaleRequiresActualCareCharge(bool singleOrder, double careAmount, int expected)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA,
+                valid = 1, dealed = 1, total_amount = singleOrder ? 500 + careAmount : 0,
+                order_source = singleOrder ? CareCardSaleService.SingleOrderSource : null };
+            db.order.Add(order); await db.SaveChangesAsync();
+            var retail = order;
+            if (!singleOrder)
+            {
+                retail = new Order { type = "零售", shop = order.shop, member_id = order.member_id, valid = 1, dealed = 1,
+                    order_source = CareCardSaleService.OrderSource, source_order_no = order.id.ToString(), total_amount = 500 + careAmount };
+                db.order.Add(retail); await db.SaveChangesAsync();
+            }
+            db.care.Add(new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 });
+            db.orderPayment.Add(new OrderPayment { order_id = retail.id, status = "支付成功", amount = 500 + careAmount, valid = 1 });
+            db.retail.Add(new Retail { order_id = retail.id, retail_type = "养护卡", deal_price = 500, valid = 1 });
+            if (!singleOrder && careAmount > 0)
+                db.retail.Add(new Retail { order_id = retail.id, retail_type = CareCardSaleService.CareChargeRetailType, deal_price = careAmount, valid = 1 });
+            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("food_voucher_care_payment", "ready", order.id, "养护支付", null, null, null, null, null));
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(expected, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Equal(expected, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
+    }
+
+    [Fact]
+    public async Task PickupOfOldOrderDoesNotIssueFoodVoucher()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        await CareEvent(f, DateTime.Now, legacy: true);
+        Assert.Equal(0, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(120, 1)]
+    [InlineData(0, 0)]
+    public async Task RealCareActivationProducesPaymentEventBeforePickup(double amount, int expected)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int orderId;
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { code = "WL_YH_261212_00001", type = "养护", shop = "万龙服务中心",
+                member_id = CoachFixture.StudentA, valid = 1, dealed = 1, biz_date = DateTime.Today };
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            db.care.Add(new Care { order_id = order.id, equipment = "单板", biz_type = "雪季养护", valid = 1, need_edge = 1 });
+            if (amount > 0) db.orderPayment.Add(new OrderPayment { order_id = order.id, status = "支付成功", amount = amount, valid = 1 });
+            await db.SaveChangesAsync();
+        }
+        var ctl = new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
+        await ctl.EffectCareOrder(orderId);
+        await ctl.EffectCareOrder(orderId); // 支付回调重试不能重复发券。
+        Assert.Equal(1, await f.NewContext().coreDataModLog.CountAsync(l => l.table_name == "food_voucher_care_payment" && l.key_value == orderId));
+        Assert.Equal(expected, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Equal(0, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Equal(expected, await f.NewContext().ticket.CountAsync(t => t.order_id == orderId && t.template_id == 24));
+        Assert.DoesNotContain(await f.NewContext().careTask.Where(t => t.care.order_id == orderId).ToListAsync(), t => t.task_name == "发板" && t.status == "已完成");
+    }
+
+    [Fact]
+    public async Task RolledBackCareActivationDoesNotLeaveVoucherEvent()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        int orderId;
+        await using (var db = f.NewContext())
+        {
+            var order = new Order { code = "WL_YH_261212_00002", type = "养护", shop = "万龙服务中心",
+                member_id = CoachFixture.StudentA, valid = 1, dealed = 1, biz_date = DateTime.Today };
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            db.care.Add(new Care { order_id = order.id, equipment = "单板", biz_type = "雪季养护", valid = 1, need_edge = 1 });
+            db.orderPayment.Add(new OrderPayment { order_id = order.id, status = "支付成功", amount = 120, valid = 1 });
+            await db.SaveChangesAsync();
+        }
+        await using (var db = f.NewContext())
+        {
+            await using var tx = await db.Database.BeginTransactionAsync();
+            await new CareController(db, f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).EffectCareOrder(orderId);
+            await tx.RollbackAsync();
+        }
+        Assert.Empty(await f.NewContext().coreDataModLog.Where(l => l.table_name == "food_voucher_care_payment" && l.key_value == orderId).ToListAsync());
+        Assert.Equal(0, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
     }
 
     [Fact]
@@ -62,7 +178,7 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public async Task RealCareFinishProducesAnEventForCouponJob()
+    public async Task RealCareFinishDoesNotGrantFoodVoucher()
     {
         await using var f = await CoachFixture.Create(); await Template(f);
         int orderId, taskId;
@@ -80,11 +196,9 @@ public class FoodVoucherTests
             .SetTaskStatus(taskId, "已完成", "发板测试", "session-1");
         var ok = Assert.IsType<OkObjectResult>(res.Result);
         var apiRes = Assert.IsType<ApiResult<Care>>(ok.Value);
-        Assert.NotNull(apiRes.data?.foodVoucher);
-        Assert.True(apiRes.data!.foodVoucher!.granted);
-        Assert.False(string.IsNullOrEmpty(apiRes.data.foodVoucher.code));
+        Assert.Null(apiRes.data?.foodVoucher);
         Assert.Equal(0, await Service(f).SweepAsync(since));
-        Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.order_id == orderId && t.template_id == 24).ToListAsync());
     }
 
     [Fact]
@@ -106,6 +220,7 @@ public class FoodVoucherTests
             });
             var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
             db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
+            db.ticket.Add(new Ticket { code = "FOOD-PAID", template_id = 24, name = "多呆一会儿吧餐券", biz_type = "餐饮", member_id = CoachFixture.StudentA, order_id = order.id, valid = 1, is_active = 1 });
             var care = new Care
             {
                 order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1,
@@ -243,15 +358,15 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public async Task VerifyCarePickAndPollReportPendingThenGrantedFoodVoucher()
+    public async Task VerifyCarePickAndPollShowVoucherAlreadyGrantedAfterPayment()
     {
         await using var f = await CoachFixture.Create(); await Template(f);
-        int careId, taskId;
+        int orderId, careId, taskId;
         string code;
         await using (var db = f.NewContext())
         {
             var order = new Order { type = "养护", shop = "万龙服务中心", member_id = CoachFixture.StudentA, valid = 1, dealed = 1 };
-            db.order.Add(order); await db.SaveChangesAsync();
+            db.order.Add(order); await db.SaveChangesAsync(); orderId = order.id;
             var care = new Care { order_id = order.id, equipment = "单板", biz_type = "养护", valid = 1, need_edge = 1 };
             db.care.Add(care); await db.SaveChangesAsync(); careId = care.id;
             var task = new CareTask { care_id = care.id, task_name = "发板", status = "未开始", valid = 1 };
@@ -268,9 +383,21 @@ public class FoodVoucherTests
         var verifyOk = Assert.IsType<OkObjectResult>((await qrController.VerifyCarePick(code, "session-" + CoachFixture.StudentA)).Result);
         var verifyView = Assert.IsType<ApiResult<QrCodeController.CarePickView>>(verifyOk.Value).data!;
         Assert.Equal(CarePickRules.MATCHED, verifyView.stage);
-        Assert.True(verifyView.foodVoucherCheckPending);
+        Assert.False(verifyView.foodVoucherCheckPending);
         Assert.False(verifyView.careFinished);
         Assert.Null(verifyView.foodVoucher);
+        await using (var db = f.NewContext())
+        {
+            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("food_voucher_care_payment", "ready", orderId, "养护支付", null, null, null, null, null));
+            await db.SaveChangesAsync();
+        }
+        var waitingOk = Assert.IsType<OkObjectResult>((await qrController.GetCarePickFoodVoucher(code, "session-" + CoachFixture.StudentA)).Result);
+        Assert.True(Assert.IsType<ApiResult<QrCodeController.CarePickView>>(waitingOk.Value).data!.foodVoucherCheckPending);
+        await using (var db = f.NewContext())
+        {
+            db.ticket.Add(new Ticket { code = "FOOD-BEFORE-PICK", template_id = 24, name = "多呆一会儿吧餐券", biz_type = "餐饮", member_id = CoachFixture.StudentA, order_id = orderId, valid = 1, is_active = 1 });
+            await db.SaveChangesAsync();
+        }
 
         await new CareController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
             .SetTaskStatus(taskId, "已完成", "扫码取板", "session-1");
@@ -396,7 +523,7 @@ public class FoodVoucherTests
         await f.Db.SaveChangesAsync();
         var since = DateTime.Now.AddMinutes(-1);
         var ev = await CareEvent(f, DateTime.Now);
-        Assert.False(await Service(f).ProcessAsync("care", ev.eventId, since));
+        Assert.False(await Service(f).ProcessAsync("care_paid", ev.eventId, since));
         Assert.Equal(1, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
     }
 
@@ -407,8 +534,8 @@ public class FoodVoucherTests
         var since = DateTime.Now.AddMinutes(-1);
         var a = await CareEvent(f, DateTime.Now);
         var b = await CareEvent(f, DateTime.Now);
-        var results = await Task.WhenAll(Service(f).ProcessAsync("care", a.eventId, since),
-            Service(f).ProcessAsync("care", b.eventId, since));
+        var results = await Task.WhenAll(Service(f).ProcessAsync("care_paid", a.eventId, since),
+            Service(f).ProcessAsync("care_paid", b.eventId, since));
         Assert.Single(results.Where(x => x));
         Assert.Equal(1, await f.NewContext().ticket.CountAsync(t => t.template_id == 24));
     }
@@ -419,7 +546,7 @@ public class FoodVoucherTests
         await using var f = await CoachFixture.Create(); await Template(f);
         var since = DateTime.Now.AddMinutes(-1);
         var care = await CareEvent(f, DateTime.Now);
-        Assert.True(await Service(f).ProcessAsync("care", care.eventId, since));
+        Assert.True(await Service(f).ProcessAsync("care_paid", care.eventId, since));
         var rental = await SeedRental(f, 500, 250);
         await using (var db = f.NewContext())
         {
@@ -504,7 +631,7 @@ public class FoodVoucherTests
     }
 
     [Fact]
-    public void CompletedComplimentaryCareStillQualifies()
+    public void ComplimentaryCareRetainsItsProductCategoryForEligibility()
     {
         var order = new Order { type = "养护", shop = "万龙服务中心", valid = 1, member_id = CoachFixture.StudentA };
         var care = new Care { equipment = "单板", valid = 1, need_edge = 1, entertain = true };
@@ -516,10 +643,10 @@ public class FoodVoucherTests
     {
         await using var f = await CoachFixture.Create();
         var since = DateTime.Now.AddMinutes(-1); var e = await CareEvent(f, since.AddSeconds(1));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Service(f).ProcessAsync("care", e.eventId, since));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Service(f).ProcessAsync("care_paid", e.eventId, since));
         Assert.Empty(await f.NewContext().coreDataModLog.Where(l => l.table_name == "food_voucher_event").ToListAsync());
         await Template(f);
-        Assert.True(await Service(f).ProcessAsync("care", e.eventId, since));
+        Assert.True(await Service(f).ProcessAsync("care_paid", e.eventId, since));
     }
 
     private static async Task<(int orderId, int paymentId, int rentalId)> SeedRental(CoachFixture f, double deposit, double rent)
@@ -702,8 +829,8 @@ public class FoodVoucherTests
         await using var f = await CoachFixture.Create(); await Template(f);
         var since = DateTime.Now.AddMinutes(-1); var first = await CareEvent(f, DateTime.Now);
         var second = await CareEvent(f, DateTime.Now, orderId: first.orderId);
-        var results = await Task.WhenAll(Service(f).ProcessAsync("care", first.eventId, since),
-            Service(f).ProcessAsync("care", second.eventId, since));
+        var results = await Task.WhenAll(Service(f).ProcessAsync("care_paid", first.eventId, since),
+            Service(f).ProcessAsync("care_paid", second.eventId, since));
         Assert.Single(results.Where(x => x));
         Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == first.orderId).ToListAsync());
     }

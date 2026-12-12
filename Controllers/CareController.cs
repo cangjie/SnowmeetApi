@@ -1019,6 +1019,9 @@ namespace SnowmeetApi.Controllers
             {
                 return;
             }
+            // 与养护生效同一事务写入事件，提交后后台发券；历史发板事件不会触发补发。
+            bool newlyActivated = order.type == "养护" && order.shop?.Trim() == "万龙服务中心"
+                && (order.cares ?? new List<Care>()).Any(c => c.valid == 1 && !c.is_cancel && c.task_flow_code == null);
             await ValidateCardBalances(order.cares ?? new List<Care>(), lockCards: true);
             // 散客单开始无 member_id、后续扫码支付绑定会员后生效时，幂等补入会员装备列表。
             // 只同步第一次生效（还没有任务编号）且还没有装备号的装备：每次支付成功都会再走到这里，
@@ -1442,6 +1445,9 @@ namespace SnowmeetApi.Controllers
                     }
                 }
             }
+            if (newlyActivated)
+                await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("food_voucher_care_payment", "ready",
+                    order.id, "养护支付后餐券检查", order.member_id, order.staff_id, null, null, null));
             await _db.SaveChangesAsync();
         }
         [HttpGet("{careId}")]
@@ -1772,18 +1778,6 @@ namespace SnowmeetApi.Controllers
                 await _db.SaveChangesAsync();
 
                 if (cancelTransaction != null) await cancelTransaction.CommitAsync();
-                if (status == "已完成" && careTask.task_name == "发板" && !isCancel)
-                {
-                    try
-                    {
-                        await new FoodVoucherService(_db, _config, _http).TryGrantForCareEventAsync(log.id, log.create_date);
-                    }
-                    catch (Exception ex)
-                    {
-                        _db.ChangeTracker.Clear();
-                        Console.Error.WriteLine($"养护发板即时发放餐券失败 task={careTask.id}：{ex.Message}");
-                    }
-                }
             }
             catch
             {
