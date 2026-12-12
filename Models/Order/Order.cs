@@ -15,6 +15,13 @@ namespace SnowmeetApi.Models
     [Table("order")]
     public class Order
     {
+        public sealed class RemovedCareCoupon
+        {
+            public int careId { get; set; }
+            public string? ticketCode { get; set; }
+        }
+        [NotMapped]
+        public List<RemovedCareCoupon>? removedCareCoupons { get; set; }
         [NotMapped]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public DateTime? reportSettlementAt { get; set; }

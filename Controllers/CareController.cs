@@ -2412,6 +2412,65 @@ namespace SnowmeetApi.Controllers
             });
         }
 
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<Ticket?>>> SupplementOldCustomerCoupon(
+            int orderId, int careId, string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, Util.UrlDecode(sessionKey), sessionType);
+            if (staff == null || staff.title_level < 100)
+                return Ok(new ApiResult<Ticket?> { code = 1, message = "没有权限" });
+            await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            await CareCardSaleService.LockAsync(_db, "care-card-order:" + orderId);
+            var order = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId);
+            if (order == null || order.type != "养护" || order.valid != 0 || order.recepting != 1 || order.member_id == null)
+                return Ok(new ApiResult<Ticket?> { code = 1, message = "养护草稿不可修改" });
+            await CareCardSaleService.LockAsync(_db, "recept-old-coupon:" + order.member_id.Value);
+            var care = await _db.care.AsTracking().FirstOrDefaultAsync(c => c.id == careId && c.order_id == orderId);
+            if (care == null || care.warranty || care.entertain || care.is_cancel || care.use_card || care.coach_card_id != null
+                || care.free_wax == 1 || CarePricingRules.AppliesScrapeOnlyPrice(order.shop, care)
+                || (CarePricingRules.CountChargeableItems(care) == 0 && !CarePricingRules.AppliesMaintainBoardPrice(care))
+                || await _db.care.AsNoTracking().CountAsync(c => c.order_id == orderId) < 2)
+                return Ok(new ApiResult<Ticket?> { code = 0, data = null });
+            var now = DateTime.Now;
+            var tomorrow = now.Date.AddDays(1);
+            var available = await _db.ticket.AsNoTracking().Where(t => t.member_id == order.member_id
+                && t.template_id == 16 && t.valid == 1 && t.used == 0 && t.shared == 0 && t.is_active == 1
+                && (t.start_date == null || t.start_date < tomorrow) && (t.expire_date == null || t.expire_date >= now.Date))
+                .OrderBy(t => t.expire_date).ToListAsync();
+            if (!string.IsNullOrEmpty(care.ticket_code))
+                return Ok(new ApiResult<Ticket?> { code = 0, data = available.FirstOrDefault(t => t.code == care.ticket_code) });
+            if (available.Count == 0) return Ok(new ApiResult<Ticket?> { code = 0, data = null });
+            var occupied = await _db.care.AsNoTracking().Where(c => c.order_id == orderId && c.id != careId && c.ticket_code != null)
+                .Select(c => c.ticket_code).ToListAsync();
+            var ticket = available.FirstOrDefault(t => !occupied.Contains(t.code));
+            if (ticket == null)
+            {
+                var template = await _db.ticketTemplate.AsNoTracking().FirstOrDefaultAsync(t => t.id == 16 && t.valid == 1);
+                if (template == null || string.IsNullOrWhiteSpace(template.name) || (template.biz_type ?? "").Trim() != "养护")
+                    return Ok(new ApiResult<Ticket?> { code = 1, message = "老顾客券模板不可用" });
+                var expiry = TicketTemplateRules.ResolveTicketExpireDate(template, now);
+                if (expiry < now.Date) return Ok(new ApiResult<Ticket?> { code = 1, message = "老顾客券模板已过期" });
+                string? code = null;
+                for (int i = 0; i < 100; i++)
+                {
+                    var candidate = Util.GetRandomCode(9);
+                    if (!await _db.ticket.AnyAsync(t => t.code == candidate) && !await _db.card.AnyAsync(c => c.card_no == candidate))
+                    { code = candidate; break; }
+                }
+                if (code == null) return Ok(new ApiResult<Ticket?> { code = 1, message = "优惠券编号生成失败" });
+                ticket = new Ticket { code = code, template_id = 16, name = template.name.Trim(), memo = (template.memo ?? "").Trim(),
+                    member_id = order.member_id, staff_id = staff.id, open_id = available[0].open_id,
+                    biz_type = "养护", biz_id = order.id, channel = "养护开单", create_memo = "养护开单补发老顾客券:" + care.id,
+                    miniapp_recept_path = (template.miniapp_recept_path ?? "").Trim(), create_date = now, accepted_time = now,
+                    start_date = now, expire_date = expiry, valid = 1, is_active = 1, used = 0, shared = 0 };
+                _db.ticket.Add(ticket);
+            }
+            care.ticket_code = ticket.code;
+            await _db.SaveChangesAsync();
+            await tx.CommitAsync();
+            return Ok(new ApiResult<Ticket?> { code = 0, data = ticket });
+        }
+
         // isTest：店员在顾客信息页勾了「这是测试订单」，订单记为测试单（is_test=1）
         [HttpPost]
         public async Task<ActionResult<ApiResult<Models.Order?>>> SaveCareRecept([FromBody] Models.Order order,
@@ -2586,6 +2645,7 @@ namespace SnowmeetApi.Controllers
                 catch (Exception ex)
                 {
                     Console.WriteLine(ex.Message);
+                    throw;
                 }
                 // 购物车里被删掉的 care 物理删除（连带 care_image 行）。
                 // EffectCareOrder 加载 order.cares 不过滤 valid，软删会让已删除的板照样生成任务。
@@ -2599,6 +2659,20 @@ namespace SnowmeetApi.Controllers
                     Care ori = oriCares[i];
                     if (order.cares == null || order.cares.Where(c => c.id == ori.id).ToList().Count == 0)
                     {
+                        // 以删除瞬间的选券为准：草稿中的旧券可能已经被店员改选。
+                        var removed = order.removedCareCoupons?.FirstOrDefault(x => x.careId == ori.id);
+                        var code = removed?.ticketCode?.Trim();
+                        if (!string.IsNullOrEmpty(code) && originalDraft?.member_id > 0
+                            && !(order.cares ?? new List<Care>()).Any(c => c.ticket_code == code))
+                        {
+                            var ticket = await _db.ticket.AsTracking().FirstOrDefaultAsync(t => t.code == code
+                                && t.template_id == 16 && t.biz_type == "养护" && t.biz_id == order.id
+                                && t.create_memo != null && t.create_memo.StartsWith("养护开单补发老顾客券:") && t.member_id == originalDraft.member_id
+                                && t.valid == 1 && t.is_active == 1 && t.used == 0 && t.shared == 0);
+                            if (ticket != null && !await _db.care.AsNoTracking().AnyAsync(c => c.id != ori.id && c.ticket_code == code)
+                                && !await _db.discount.AsNoTracking().AnyAsync(d => d.ticket_code == code))
+                                _db.ticket.Remove(ticket);
+                        }
                         for (int j = 0; ori.careImages != null && j < ori.careImages.Count; j++)
                         {
                             _db.Entry(ori.careImages[j]).State = EntityState.Deleted;
@@ -2627,6 +2701,7 @@ namespace SnowmeetApi.Controllers
                 catch (Exception ex)
                 {
                     Console.WriteLine(ex.Message);
+                    throw;
                 }
             }
             if (draftTransaction != null) await draftTransaction.CommitAsync();
