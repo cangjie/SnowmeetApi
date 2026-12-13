@@ -718,6 +718,7 @@ namespace SnowmeetApi.Controllers
                 default:
                     break;
             }
+            await KeepStoredTestFlagAsync(order);
             order = await UpdateOrder(order, null, staff.id, scene);
             return Ok(new ApiResult<SnowmeetApi.Models.Order>()
             {
@@ -3547,6 +3548,7 @@ namespace SnowmeetApi.Controllers
                 });
             }
             order.member = null;
+            await KeepStoredTestFlagAsync(order);
             order = await UpdateOrderWithDetail(order, staff.id, null, scene);
             return Ok(new ApiResult<Models.Order?>()
             {
@@ -4729,6 +4731,31 @@ namespace SnowmeetApi.Controllers
             order.update_date = now;
             return order;
         }
+        // 测试标记只能走 SetOrderTestByStaff。整单回传的接口一律沿用库里的值，免得旧页面把它写回去。
+        private async Task KeepStoredTestFlagAsync(Models.Order order)
+        {
+            int? stored = await _db.order.AsNoTracking().Where(o => o.id == order.id)
+                .Select(o => (int?)o.is_test).FirstOrDefaultAsync();
+            if (stored != null)
+            {
+                order.is_test = stored.Value;
+            }
+        }
+
+        // 订单详情页「设为测试 / 设为营业」：只给系统管理员（职级 ≥300）。测试单不计入营业数据。
+        [HttpPost("{orderId}")]
+        public async Task<ActionResult<ApiResult<object>>> SetOrderTestByStaff(int orderId, bool isTest,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 300)
+            {
+                return Ok(new ApiResult<object>() { code = 1, message = "没有权限", data = null });
+            }
+            string? error = await new OrderTestFlagService(_db).SetAsync(orderId, isTest, staff.id);
+            return Ok(new ApiResult<object>() { code = error == null ? 0 : 1, message = error ?? "", data = null });
+        }
+
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> SetOrderCloseStatus(int orderId, bool closed,
             string sessionKey, string sessionType = "wechat_mini_openid")
