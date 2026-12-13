@@ -317,6 +317,8 @@ namespace SnowmeetApi.Controllers
             public string maskedCell { get; set; } = "";
             public int? paymentId { get; set; }
             public string couponWarning { get; set; } = "";
+            // 只在顾客侧、且没有待支付的单时填：店员已经开好的单。stage 保持原值，旧版小程序忽略本字段
+            public ReceptCheckinOrder? order { get; set; }
         }
 
         public class ReceptCheckinPhoneBody
@@ -728,6 +730,29 @@ namespace SnowmeetApi.Controllers
             return view;
         }
 
+        // 店员开好、不用顾客在手机上付款的单（招待等）。判定规则见 ReceptCheckinRules.PickDoneOrder
+        private async Task<ReceptCheckinOrder?> _doneCheckinOrder(ScanQrCode sq)
+        {
+            if (!ReceptCheckinRules.IsVerified(sq) || sq.scan_time == null)
+            {
+                return null;
+            }
+            DateTime since = sq.scan_time.Value;
+            int? memberId = sq.scaner_member_id;
+            List<SnowmeetApi.Models.Order> candidates = await _db.order
+                .Where(o => o.member_id == memberId && o.valid == 1 && o.dealed == 1 && o.biz_date >= since)
+                .AsNoTracking().ToListAsync();
+            SnowmeetApi.Models.Order? done = ReceptCheckinRules.PickDoneOrder(sq, candidates);
+            if (done == null)
+            {
+                return null;
+            }
+            SnowmeetApi.Models.Order detail = await _db.order.Where(o => o.id == done.id)
+                .Include(o => o.cares).Include(o => o.rentals).Include(o => o.retails).ThenInclude(r => r.product)
+                .AsNoTracking().FirstAsync();
+            return ReceptCheckinRules.BuildOrderView(detail);
+        }
+
         private async Task<ReceptCheckinView> _customerCheckinView(ScanQrCode sq)
         {
             List<OrderPayment> payments = new List<OrderPayment>();
@@ -746,7 +771,8 @@ namespace SnowmeetApi.Controllers
                 code = sq.code,
                 stage = stage,
                 maskedCell = ReceptCheckinRules.MaskCell(sq.cell),
-                paymentId = paymentId
+                paymentId = paymentId,
+                order = paymentId == null ? await _doneCheckinOrder(sq) : null
             };
         }
 

@@ -6,6 +6,47 @@ using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Helpers
 {
+    // 店员开好、不需要顾客在手机上付款的单，给顾客页显示的内容。只放顾客能看的字段，店员备注不带。
+    public class ReceptCheckinOrder
+    {
+        public int id { get; set; }
+        public string code { get; set; } = "";
+        public string type { get; set; } = "";
+        public string shop { get; set; } = "";
+        public DateTime bizDate { get; set; }
+        public string payOption { get; set; } = "";
+        public double totalAmount { get; set; }
+        // 养护订单的装备；租赁、零售订单只列名称
+        public List<ReceptCheckinCare> cares { get; set; } = new();
+        public List<string> itemNames { get; set; } = new();
+    }
+
+    // 字段名和 care 表一致，小程序直接用店员列表那套名称函数
+    public class ReceptCheckinCare
+    {
+        public int id { get; set; }
+        public string? biz_type { get; set; }
+        public string? summer { get; set; }
+        public string? equipment { get; set; }
+        public string? brand { get; set; }
+        public string? scale { get; set; }
+        public int need_edge { get; set; }
+        public string? edge_degree { get; set; }
+        public int need_wax { get; set; }
+        public int free_wax { get; set; }
+        public int need_unwax { get; set; }
+        public int maintain_board { get; set; }
+        public int seal_board { get; set; }
+        public int urgent { get; set; }
+        public string? repair_memo { get; set; }
+        public bool? with_bag { get; set; }
+        public bool? with_pole { get; set; }
+        public DateTime? member_pick_date { get; set; }
+        public string? task_flow_code { get; set; }
+        public bool entertain { get; set; }
+        public bool warranty { get; set; }
+    }
+
     // 店铺接待扫码：店员手机出一次性码（scan_qrcode 一行），顾客用微信扫码直接进小程序报到、验证手机号，
     // 店员开单后顾客手机等到「待支付」的支付单就跳去付款。这里只放不碰数据库的判定，便于单测。
     public static class ReceptCheckinRules
@@ -15,6 +56,10 @@ namespace SnowmeetApi.Helpers
         public const int QR_EXPIRE_SECONDS = 120;
         public const int CUSTOMER_WAIT_MINUTES = 60;
         public const int TOKEN_LENGTH = 10;
+        // 扫码后多久以内开好的单还认：顾客超过 60 分钟才点刷新也要看得到，但不能把改天的单翻出来
+        public const int DONE_ORDER_WINDOW_HOURS = 12;
+        // 只认店员开的这几类单；顾客扫码后自己买的雪票等不算
+        static readonly string[] DONE_ORDER_TYPES = { "养护", "租赁", "零售" };
         const string TOKEN_CHARS = "abcdefghijkmnpqrstuvwxyz23456789";
 
         // 店员侧阶段
@@ -161,6 +206,59 @@ namespace SnowmeetApi.Helpers
                 return (CUSTOMER_EXPIRED, null);
             }
             return (CUSTOMER_WAITING, null);
+        }
+
+        // 是否生效只看 dealed：租赁下单和「确认生效」不会把 recepting 归 0，不能拿它过滤。
+        // 这次扫码之后店员开好、已经生效的订单里最新的一张。招待、质保、0 元、线下收款的单没有待支付记录，
+        // 顾客页靠它知道单已经开好了。
+        public static Order? PickDoneOrder(ScanQrCode sq, IEnumerable<Order> orders)
+        {
+            if (!IsVerified(sq) || sq.scan_time == null)
+            {
+                return null;
+            }
+            DateTime since = sq.scan_time.Value;
+            DateTime until = since.AddHours(DONE_ORDER_WINDOW_HOURS);
+            return orders
+                .Where(o => o.valid == 1 && o.dealed == 1 && o.staff_id != null
+                    && o.member_id == sq.scaner_member_id && DONE_ORDER_TYPES.Contains(o.type)
+                    && o.biz_date >= since && o.biz_date < until)
+                .OrderByDescending(o => o.biz_date).ThenByDescending(o => o.id)
+                .FirstOrDefault();
+        }
+
+        public static ReceptCheckinOrder BuildOrderView(Order order)
+        {
+            ReceptCheckinOrder view = new()
+            {
+                id = order.id,
+                code = (order.code ?? "").Trim(),
+                type = order.type,
+                shop = order.shop,
+                bizDate = order.biz_date,
+                payOption = (order.pay_option ?? "").Trim(),
+                totalAmount = Math.Round(order.total_amount, 2)
+            };
+            if (order.type == "养护")
+            {
+                view.cares = order.cares.Where(c => c.valid == 1 && !c.is_cancel).OrderBy(c => c.id)
+                    .Select(c => new ReceptCheckinCare
+                    {
+                        id = c.id, biz_type = c.biz_type, summer = c.summer, equipment = c.equipment,
+                        brand = c.brand, scale = c.scale, need_edge = c.need_edge, edge_degree = c.edge_degree,
+                        need_wax = c.need_wax, free_wax = c.free_wax, need_unwax = c.need_unwax,
+                        maintain_board = c.maintain_board, seal_board = c.seal_board, urgent = c.urgent,
+                        repair_memo = c.repair_memo, with_bag = c.with_bag, with_pole = c.with_pole,
+                        member_pick_date = c.member_pick_date, task_flow_code = c.task_flow_code,
+                        entertain = c.entertain, warranty = c.warranty
+                    }).ToList();
+                return view;
+            }
+            IEnumerable<string?> names = order.type == "租赁"
+                ? order.rentals.Where(r => r.valid == 1).OrderBy(r => r.id).Select(r => r.name)
+                : order.retails.Where(r => r.valid == 1).OrderBy(r => r.id).Select(r => r.product?.name ?? r.retail_type);
+            view.itemNames = names.Select(n => (n ?? "").Trim()).Where(n => n.Length > 0).ToList();
+            return view;
         }
 
         public static string MaskCell(string? cell)
