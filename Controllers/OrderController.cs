@@ -2063,10 +2063,35 @@ namespace SnowmeetApi.Controllers
             return restaurant ? await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, orderId, action) : await action();
         }
 
+        private async Task<T> WithCarePaymentLock<T>(int orderId, Func<Task<T>> action)
+        {
+            var identity = await _db.order.AsNoTracking().Where(o => o.id == orderId)
+                .Select(o => new { o.type, o.order_source, o.source_order_no }).FirstOrDefaultAsync();
+            int careId = identity?.type == "养护" ? orderId
+                : identity?.type == "零售" && identity.order_source == CareCardSaleService.OrderSource
+                    && int.TryParse(identity.source_order_no, out int linkedId) ? linkedId : 0;
+            if (careId == 0) return await action();
+            await using var tx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            try
+            {
+                await CareCardSaleService.LockAsync(_db, "care-card-order:" + careId);
+                var result = await action();
+                if (tx != null) await tx.CommitAsync();
+                return result;
+            }
+            catch
+            {
+                if (tx != null) { await tx.RollbackAsync(); _db.ChangeTracker.Clear(); }
+                throw;
+            }
+        }
+
         private async Task<T> WithRestaurantPaymentIdLock<T>(int paymentId, Func<Task<T>> action)
         {
             int? orderId = await _db.orderPayment.AsNoTracking().Where(p => p.id == paymentId).Select(p => (int?)p.order_id).FirstOrDefaultAsync();
-            return orderId.HasValue ? await WithRestaurantPaymentLock(orderId.Value, action) : await action();
+            return orderId.HasValue ? await WithRestaurantPaymentLock(orderId.Value,
+                () => WithCarePaymentLock(orderId.Value, action)) : await action();
         }
 
         private static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
@@ -2081,6 +2106,8 @@ namespace SnowmeetApi.Controllers
 
         private static string? CareOrderPaymentStateError(Models.Order? order)
         {
+            if (order != null && order.type?.Trim() == "养护" && order.closed == 1)
+                return "订单已关闭";
             if (order != null && order.type?.Trim() == "养护" && (order.valid != 1 || order.recepting != 0))
                 return "订单正在修改中，请先点击去结算";
             return null;
@@ -2089,7 +2116,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ActionResult<OrderPayment?>>> GetWepayPayment(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentLock(orderId, () => GetWepayPaymentCore(orderId, amount, sessionKey, sessionType));
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => GetWepayPaymentCore(orderId, amount, sessionKey, sessionType)));
 
         private async Task<ActionResult<ActionResult<OrderPayment?>>> GetWepayPaymentCore(int orderId, double? amount,
             string sessionKey, string sessionType)
@@ -2175,7 +2202,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<OrderPayment>>> GetAlipayPaymentQrCode(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentLock(orderId, () => GetAlipayPaymentQrCodeCore(orderId, amount, sessionKey, sessionType));
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => GetAlipayPaymentQrCodeCore(orderId, amount, sessionKey, sessionType)));
 
         private async Task<ActionResult<ApiResult<OrderPayment>>> GetAlipayPaymentQrCodeCore(int orderId, double? amount,
             string sessionKey, string sessionType)
@@ -2434,7 +2461,7 @@ namespace SnowmeetApi.Controllers
         // 返回 paymentId，店员小程序拿它编进支付宝小程序唤起 URL 做成二维码给顾客扫
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<OrderPayment?>>> GetAlipayMiniPayment(int orderId, double? amount, string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentLock(orderId, () => GetAlipayMiniPaymentCore(orderId, amount, sessionKey, sessionType));
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => GetAlipayMiniPaymentCore(orderId, amount, sessionKey, sessionType)));
 
         private async Task<ActionResult<ApiResult<OrderPayment?>>> GetAlipayMiniPaymentCore(int orderId, double? amount, string sessionKey, string sessionType)
         {
@@ -2546,6 +2573,8 @@ namespace SnowmeetApi.Controllers
             Models.Order order = await GetOrder(payment.order_id);
             var restaurantError = RestaurantOnlinePaymentError(order, payment.amount);
             if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
+            var careStateError = CareOrderPaymentStateError(order);
+            if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError });
 
             // 计算新 out_trade_no：用订单下所有 payment 的最大序号+1（与 wechat 版同算法）
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "支付宝", sessionMemberId, true);
@@ -2685,6 +2714,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<OrderPayment>>> WechatPay(int orderId, double? amount,
             string sessionKey, string sessionType = "wechat_mini_openid", bool needShare = false)
+            => await WithCarePaymentLock(orderId, () => WechatPayCore(orderId, amount, sessionKey, sessionType, needShare));
+
+        private async Task<ActionResult<ApiResult<OrderPayment>>> WechatPayCore(int orderId, double? amount,
+            string sessionKey, string sessionType, bool needShare)
         {
             string payMethod = "微信支付";
             Models.Order? order = await GetOrder(orderId);
@@ -2728,7 +2761,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrder(int orderId,
             string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType));
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType)));
 
         private async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrderCore(int orderId,
             string? payMethod, bool payLater, string sessionKey, string sessionType)
@@ -4333,6 +4366,10 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> PayWithDeposit(int orderId,
             string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithCarePaymentLock(orderId, () => PayWithDepositCore(orderId, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<Models.Order?>>> PayWithDepositCore(int orderId,
+            string sessionKey, string sessionType)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff == null || staff.title_level < 100)
@@ -4350,6 +4387,8 @@ namespace SnowmeetApi.Controllers
             Models.Order order = await _orderHelper.GetOrder(orderId);
             if (order != null)
             {
+                var careStateError = CareOrderPaymentStateError(order);
+                if (careStateError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = careStateError, data = null });
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, order.paying_amount, "储值支付");
                 if (cardError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = cardError, data = null });
             }
@@ -4484,6 +4523,8 @@ namespace SnowmeetApi.Controllers
                 {
                     return Ok(new ApiResult<Models.Order?>() { code = 1, message = "未找到养护订单", data = null });
                 }
+                if (order.closed == 1)
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = "订单已关闭", data = null });
                 // 幂等：已生效（EffectCareOrder 生成过 task_flow_code）直接返回，避免重复扣款/重复建任务
                 if (order.cares.Any(c => c.task_flow_code != null))
                 {
@@ -4657,6 +4698,93 @@ namespace SnowmeetApi.Controllers
                 data = balances
             });
         }
+        // 未付款养护单的关闭与支付、回退修改使用同一把订单锁。线上支付单必须先在渠道关闭，
+        // 支付宝使用 trade.close（不是可能退款的 trade.cancel），渠道不能确认时不关闭订单。
+        [HttpPost("{orderId}")]
+        public async Task<ActionResult<ApiResult<Models.Order?>>> CloseUnpaidCareOrder(int orderId,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+        {
+            ActionResult<ApiResult<Models.Order?>> Fail(string message) => Ok(new ApiResult<Models.Order?> { code = 1, message = message });
+            var staff = await Util.GetStaffBySessionKey(_db, Util.UrlDecode(sessionKey), sessionType);
+            if (staff == null || staff.title_level < 100) return Fail("没有权限");
+            await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            await CareCardSaleService.LockAsync(_db, "care-card-order:" + orderId);
+            var order = await _db.order.AsTracking().FirstOrDefaultAsync(o => o.id == orderId);
+            if (order == null || order.type != "养护") return Fail("没有找到养护订单");
+            if (order.closed == 1) return Ok(new ApiResult<Models.Order?> { code = 0, data = order });
+            if (order.valid != 1 || order.recepting != 0) return Fail("订单尚未提交或已失效，不能关闭");
+            var (allowed, error) = await CareCardSaleService.CheckCareOrderReopenableAsync(_db, order, allowSubmittedLegacyRetail: true);
+            if (!allowed) return Fail(error ?? "订单已支付或已生效，不能关闭");
+            var related = await _db.order.AsTracking().Where(o => o.type == "零售" && o.order_source == CareCardSaleService.OrderSource
+                && o.source_order_no == orderId.ToString() && o.valid == 1 && o.recepting == 0 && o.closed == 0).ToListAsync();
+            var orderIds = related.Select(o => o.id).Append(orderId).ToList();
+            if (related.Any(o => o.dealed != 0)
+                || await _db.orderPayment.AsNoTracking().AnyAsync(p => orderIds.Contains(p.order_id)
+                    && ((p.status == "支付成功" && (p.valid == 1 || p.pay_method == "微信支付" || p.pay_method == "支付宝"))
+                        || (p.valid == 1 && p.is_debt == 1)))
+                || await _db.retail.AsNoTracking().AnyAsync(r => r.order_id != null && orderIds.Contains(r.order_id.Value) && r.punch_card_id != null)
+                || await _db.punchCardUsed.AsNoTracking().AnyAsync(u => orderIds.Contains(u.order_id) && u.valid)
+                || await _db.cardOrderRefundBatch.AsNoTracking().AnyAsync(b => orderIds.Contains(b.order_id)))
+                return Fail("订单或关联购卡单已有收款、挂账或生效记录，不能关闭");
+
+            var pending = await _db.orderPayment.AsTracking().Where(p => orderIds.Contains(p.order_id) && p.valid == 1 && p.status == "待支付").ToListAsync();
+            foreach (var payment in pending)
+            {
+                string method = (payment.pay_method ?? "").Trim();
+                bool closed = true;
+                if (method == "微信支付" || method == "支付宝")
+                {
+                    if (string.IsNullOrWhiteSpace(payment.out_trade_no))
+                        closed = payment.submit_time == null && payment.prepay_id == null && payment.ali_qr_code == null;
+                    else
+                    {
+                        try
+                        {
+                            if (method == "微信支付") closed = payment.mch_id != null
+                                && await new TenpayController(_db, _config, _http).ClosePayment(payment);
+                            else
+                            {
+                                var request = new Aop.Api.Request.AlipayTradeCloseRequest();
+                                request.SetBizModel(new Aop.Api.Domain.AlipayTradeCloseModel { OutTradeNo = payment.out_trade_no });
+                                var client = string.IsNullOrWhiteSpace(payment.ali_qr_code)
+                                    ? _getAlipayMiniClientForOrder() : new AliController(_db, _config, _http).client;
+                                var response = client.CertificateExecute(request);
+                                closed = (!response.IsError && response.Code == "10000")
+                                    || string.Equals(response.SubCode, "ACQ.TRADE_NOT_EXIST", StringComparison.OrdinalIgnoreCase);
+                            }
+                        }
+                        catch { closed = false; }
+                    }
+                }
+                if (!closed)
+                {
+                    await tx.RollbackAsync();
+                    _db.ChangeTracker.Clear();
+                    return Fail("支付单未能确认关闭，请核对收款状态后重试");
+                }
+                payment.valid = 0;
+                payment.update_date = DateTime.Now;
+                _db.coreDataModLog.Add(new CoreDataModLog { table_name = "order_payment", field_name = "valid", key_value = payment.id,
+                    prev_value = "1", current_value = "0", staff_id = staff.id, is_manual = 1, scene = "关闭未支付养护订单", create_date = DateTime.Now });
+            }
+            var now = DateTime.Now;
+            foreach (var item in related.Append(order))
+            {
+                item.closed = 1;
+                // 未支付作废单沿用 close_date 为空的约定，不能从通用重开接口绕过检查。
+                item.close_date = null;
+                item.current_pay_method = null;
+                item.pay_flow_status = Models.Order.PayFlowStatus.已关闭.ToString();
+                item.update_date = now;
+                _db.coreDataModLog.Add(new CoreDataModLog { table_name = OrderCloseHistoryRules.TABLE, field_name = OrderCloseHistoryRules.FIELD,
+                    key_value = item.id, prev_value = "0", current_value = "1", staff_id = staff.id, is_manual = 1,
+                    manual_memo = "关闭未支付养护订单", scene = OrderCloseHistoryRules.SCENE_CLOSE, create_date = now });
+            }
+            await _db.SaveChangesAsync();
+            await tx.CommitAsync();
+            return Ok(new ApiResult<Models.Order?> { code = 0, data = order });
+        }
+
         // 订单关闭 / 重开（2026-11-22 用户要求租赁订单能重开，沿用这个老接口）。
         // 返回 null = 没有改动（订单已经是要的状态，或者没有关闭时间——未付款作废的订单 closed = 1、close_date 为空，不在此列）。
         // 关闭：closed = 1、close_date = 现在；重开：closed = 0，close_date 保留上一次的关闭时间（夜间关单只选 close_date 为空的订单，

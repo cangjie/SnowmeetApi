@@ -147,6 +147,9 @@ public class CareCardSaleService
         var info = new CareCardSaleInfo { careOrderId = careId, retailOrderId = retail.id, completed = retail.dealed == 1,
             cardAmount = cardAmount, careAmount = IsSingleOrder(retail) ? Money(retail.total_amount) - cardAmount
                 : charges.Where(r => r.retail_type == CareChargeRetailType).Sum(r => Money(r.deal_price)) };
+        info.hasPaymentOrDebt = await db.orderPayment.AsNoTracking().AnyAsync(p => p.order_id == retail.id
+            && ((p.status == "支付成功" && (p.valid == 1 || p.pay_method == "微信支付" || p.pay_method == "支付宝"))
+                || (p.valid == 1 && p.is_debt == 1)));
         if (!IsSingleOrder(retail))
         {
             info.refundMessage = "历史关联订单请联系管理员核对后退款";
@@ -184,14 +187,15 @@ EXEC @result = sys.sp_getapplock @Resource={resource}, @LockMode='Exclusive', @L
 IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
     }
 
-    public static async Task<(bool Allowed, string? Error)> CheckCareOrderReopenableAsync(ApplicationDBContext db, Models.Order? order)
+    public static async Task<(bool Allowed, string? Error)> CheckCareOrderReopenableAsync(ApplicationDBContext db, Models.Order? order,
+        bool allowSubmittedLegacyRetail = false)
     {
         if (order == null || order.type != "养护") return (false, "无订单数据");
         if (order.closed != 0) return (false, "订单已关闭，不能再修改");
         bool hasSubmittedLegacyRetail = await db.order.AsNoTracking().AnyAsync(o =>
             o.type == "零售" && o.order_source == OrderSource && o.source_order_no == order.id.ToString()
             && o.closed == 0 && o.valid == 1 && o.recepting == 0);
-        if (hasSubmittedLegacyRetail) return (false, "历史关联购卡订单已提交，不能覆盖原养护草稿");
+        if (hasSubmittedLegacyRetail && !allowSubmittedLegacyRetail) return (false, "历史关联购卡订单已提交，不能覆盖原养护草稿");
         bool hasPaidOrDebt = await db.orderPayment.AsNoTracking().AnyAsync(p =>
             p.order_id == order.id && p.valid == 1 && (p.status == "支付成功" || p.is_debt == 1));
         bool hasGrantedCard = await db.retail.AsNoTracking().AnyAsync(r => r.order_id == order.id && r.punch_card_id != null);

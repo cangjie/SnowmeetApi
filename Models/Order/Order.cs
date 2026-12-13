@@ -786,7 +786,11 @@ namespace SnowmeetApi.Models
             get
             {
                 string status = "未定义";
-                if (totalCharge == 0 && type != "租赁")
+                if (type == "养护" && closed == 1 && paidAmount == 0)
+                {
+                    status = OrderStatus.订单关闭.ToString();
+                }
+                else if (totalCharge == 0 && type != "租赁")
                 {
                     status = OrderStatus.已下单.ToString();
                 }

@@ -1019,6 +1019,7 @@ namespace SnowmeetApi.Controllers
             {
                 return;
             }
+            if (order.closed == 1) throw new InvalidOperationException("订单已关闭，不能核销养护");
             // 与养护生效同一事务写入事件，提交后后台发券；历史发板事件不会触发补发。
             bool newlyActivated = order.type == "养护" && order.shop?.Trim() == "万龙服务中心"
                 && (order.cares ?? new List<Care>()).Any(c => c.valid == 1 && !c.is_cancel && c.task_flow_code == null);
