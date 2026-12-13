@@ -6067,6 +6067,16 @@ namespace SnowmeetApi.Controllers
                 }
             }
 
+            // 归还前的重算（旗舰店当天归还的核对）用跟踪方式读过租金明细、减免和学员卡记录，到这里都已保存。
+            // 解除跟踪，否则下面把 rental 标记为已修改时，EF 会把它们再挂进返回结果，页面上的租金就成了两倍。
+            foreach (var entry in _db.ChangeTracker.Entries()
+                .Where(e => e.State == EntityState.Unchanged
+                    && (e.Entity is Models.RentalDetail || e.Entity is Discount || e.Entity is CoachCardUse))
+                .ToList())
+            {
+                entry.State = EntityState.Detached;
+            }
+
             Rental rental = await GetRental((int)rentItem.rental_id);
             bool allReturned = true;
             for (int i = 0; rental.rentItems != null && i < rental.rentItems.Count; i++)
