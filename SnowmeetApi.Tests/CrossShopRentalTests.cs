@@ -255,9 +255,80 @@ public class CrossShopRentalTests
 
             Assert.Equal(1, CodeOf(await new RentController(f.NewContext(), f.Config, Http())
                 .AssignCrossShopItem(itemId, new RentController.AssignCrossShopItemRequest(), "session-1")));
-            // 带码的租赁物只能按编码选，只给名称不行
             Assert.Equal(1, CodeOf(await new RentController(f.NewContext(), f.Config, Http())
-                .AssignCrossShopItem(itemId, new RentController.AssignCrossShopItemRequest { name = noCode ? "" : "随便填" }, "session-1")));
+                .AssignCrossShopItem(itemId, new RentController.AssignCrossShopItemRequest { name = "   " }, "session-1")));
         }
+    }
+
+    [Fact]
+    public async Task A_coded_cross_shop_item_can_be_assigned_as_no_code_by_name_and_issued()
+    {
+        var (f, itemId) = await SeedItemAsync(noCode: false, "万龙体验中心", "异店租赁");
+        await using var _ = f;
+
+        Assert.Equal(0, CodeOf(await new RentController(f.NewContext(), f.Config, Http())
+            .AssignCrossShopItem(itemId, new RentController.AssignCrossShopItemRequest { name = "无码双板 165" }, "session-1")));
+        var saved = await f.Db.rentItem.AsNoTracking().SingleAsync(i => i.id == itemId);
+        Assert.True(saved.noCode);
+        Assert.Equal("无码双板 165", saved.name);
+        Assert.Null(saved.code);
+        Assert.Null(saved.rent_product_id);
+        Assert.Equal(0, CodeOf(await new RentController(f.NewContext(), f.Config, Http()).SetRentItemStatus(itemId, "已发放", "session-1")));
+    }
+
+    [Fact]
+    public async Task CrossShopAssignmentAcceptsSiblingSubcategoryInSameTopCategoryAndRejectsDifferentTopCategory()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var db = f.NewContext();
+        db.rentCategory.AddRange(
+            new RentCategory { id = 11, code = "0101", name = "初级双板" },
+            new RentCategory { id = 12, code = "0102", name = "高级双板" },
+            new RentCategory { id = 21, code = "0201", name = "普通单板" });
+        var order = new Order { type = "租赁", shop = "崇礼旗舰店", valid = 1 };
+        db.order.Add(order); await db.SaveChangesAsync();
+        var rental = new Rental { order_id = order.id, valid = 1 };
+        db.rental.Add(rental); await db.SaveChangesAsync();
+        var item = new RentItem { rental_id = rental.id, valid = 1, class_name = "高级双板", category_id = 12, pickup_shop = "万龙体验中心" };
+        db.rentItem.Add(item);
+        db.rentProduct.AddRange(
+            new RentProduct { id = 110, category_id = 11, name = "初级双板 A", barcode = "S110", valid = 1, status = "正常" },
+            new RentProduct { id = 210, category_id = 21, name = "普通单板 B", barcode = "B210", valid = 1, status = "正常" });
+        await db.SaveChangesAsync();
+
+        var rent = new RentController(f.NewContext(), f.Config, Http());
+        Assert.Equal(1, CodeOf(await rent.AssignCrossShopItem(item.id, new RentController.AssignCrossShopItemRequest { productId = 210 }, "session-1")));
+        Assert.Equal(0, CodeOf(await rent.AssignCrossShopItem(item.id, new RentController.AssignCrossShopItemRequest { productId = 110 }, "session-1")));
+        var saved = await f.Db.rentItem.AsNoTracking().SingleAsync(i => i.id == item.id);
+        Assert.Equal(11, saved.category_id);
+        Assert.Equal("初级双板", saved.class_name);
+        Assert.Equal(0, CodeOf(await new RentController(f.NewContext(), f.Config, Http()).SetRentItemStatus(item.id, "已发放", "session-1")));
+    }
+
+    [Fact]
+    public async Task GetRentProductFuzzy_TopCategoryFlag_ExpandsToAllSubcategoriesInSameTopCategory()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var db = f.NewContext();
+        db.rentCategory.AddRange(
+            new RentCategory { id = 11, code = "0101", name = "初级双板" },
+            new RentCategory { id = 12, code = "0102", name = "高级双板" },
+            new RentCategory { id = 21, code = "0201", name = "普通单板" });
+        db.rentProduct.AddRange(
+            new RentProduct { id = 110, category_id = 11, name = "TEST 初级双板", barcode = "TEST11", valid = 1, status = "正常" },
+            new RentProduct { id = 120, category_id = 12, name = "TEST 高级双板", barcode = "TEST12", valid = 1, status = "正常" },
+            new RentProduct { id = 210, category_id = 21, name = "TEST 普通单板", barcode = "TEST21", valid = 1, status = "正常" });
+        await db.SaveChangesAsync();
+
+        var rent = new RentController(f.NewContext(), f.Config, Http());
+        var narrow = ((ApiResult<List<RentProduct>>)((OkObjectResult)(await rent.GetRentProductFuzzy("TEST", 12, topCategory: false)).Result!).Value!).data!;
+        Assert.Single(narrow);
+        Assert.Equal(120, narrow[0].id);
+
+        var broad = ((ApiResult<List<RentProduct>>)((OkObjectResult)(await rent.GetRentProductFuzzy("TEST", 12, topCategory: true)).Result!).Value!).data!;
+        Assert.Equal(2, broad.Count);
+        Assert.Contains(broad, p => p.id == 110);
+        Assert.Contains(broad, p => p.id == 120);
+        Assert.DoesNotContain(broad, p => p.id == 210);
     }
 }

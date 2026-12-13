@@ -4119,38 +4119,36 @@ namespace SnowmeetApi.Controllers
             }
         }
         [HttpGet]
-        public async Task<ActionResult<ApiResult<List<RentProduct>>>> GetRentProductFuzzy(string key, int? categoryId)
+        public async Task<ActionResult<ApiResult<List<RentProduct>>>> GetRentProductFuzzy(string key, int? categoryId, bool topCategory = false)
         {
-            key = Util.UrlDecode(key);
+            key = Util.UrlDecode(key ?? "");
+            string keyLower = key.ToLower();
             List<RentProduct> products = await _db.rentProduct
-                .Where(p => p.valid == 1 && (p.barcode.Contains(key) || p.name.ToLower().Contains(key.ToLower())))
+                .Where(p => p.valid == 1
+                    && ((p.barcode != null && p.barcode.Contains(key))
+                        || (p.name != null && p.name.ToLower().Contains(keyLower))))
                 .Include(p => p.category).AsNoTracking().ToListAsync();
-            await new RentProductAvailability(_db).ApplyAsync(products, DateTime.Now);
             if (categoryId != null)
             {
-                RentCategory category = await _db.rentCategory.Where(c => c.id == categoryId).AsNoTracking().FirstOrDefaultAsync();
-                List<RentCategory> categories = await _db.rentCategory.Where(c => c.code.StartsWith(category.code)).AsNoTracking().ToListAsync();
-                List<RentProduct> results = new List<RentProduct>();
-                for (int i = 0; i < products.Count; i++)
+                RentCategory? category = await _db.rentCategory.Where(c => c.id == categoryId).AsNoTracking().FirstOrDefaultAsync();
+                if (category == null)
                 {
-
-                    RentProduct product = products[i];
-                    if (product.category_id == categoryId)
+                    return Ok(new ApiResult<List<RentProduct>>()
                     {
-                        results.Add(product);
-                    }
-                    else if (categories.Where(c => c.id == product.category_id).ToList().Count > 0)
-                    {
-                        results.Add(product);
-                    }
+                        code = 0,
+                        message = "",
+                        data = new List<RentProduct>()
+                    });
                 }
-                return Ok(new ApiResult<List<RentProduct>>()
-                {
-                    code = 0,
-                    message = "",
-                    data = results
-                });
+                string catCode = (category.code ?? "").Trim();
+                string prefix = topCategory ? TopRentCategoryCode(catCode) : catCode;
+                HashSet<int> allowedCategoryIds = string.IsNullOrEmpty(prefix)
+                    ? new HashSet<int> { categoryId.Value }
+                    : (await _db.rentCategory.Where(c => c.code.StartsWith(prefix)).Select(c => c.id).ToListAsync()).ToHashSet();
+                allowedCategoryIds.Add(categoryId.Value);
+                products = products.Where(p => allowedCategoryIds.Contains(p.category_id)).ToList();
             }
+            await new RentProductAvailability(_db).ApplyAsync(products, DateTime.Now);
             return Ok(new ApiResult<List<RentProduct>>()
             {
                 code = 0,
@@ -5610,15 +5608,21 @@ namespace SnowmeetApi.Controllers
             public string? name { get; set; }
         }
 
+        private static string TopRentCategoryCode(string? code)
+        {
+            string trimmed = (code ?? "").Trim();
+            return trimmed.Length >= 2 ? trimmed.Substring(0, 2) : trimmed;
+        }
+
         private async Task<bool> IsCompatibleRentCategory(int? selectedCategoryId, int productCategoryId)
         {
             if (selectedCategoryId == productCategoryId) return true;
             if (selectedCategoryId == null) return false;
             var categories = await _db.rentCategory.AsNoTracking()
                 .Where(c => c.id == selectedCategoryId || c.id == productCategoryId).ToListAsync();
-            var parentCode = categories.FirstOrDefault(c => c.id == selectedCategoryId)?.code?.Trim();
-            var childCode = categories.FirstOrDefault(c => c.id == productCategoryId)?.code?.Trim();
-            return !string.IsNullOrEmpty(parentCode) && childCode != null && childCode.StartsWith(parentCode, StringComparison.Ordinal);
+            var selectedTop = TopRentCategoryCode(categories.FirstOrDefault(c => c.id == selectedCategoryId)?.code);
+            var productTop = TopRentCategoryCode(categories.FirstOrDefault(c => c.id == productCategoryId)?.code);
+            return !string.IsNullOrEmpty(selectedTop) && string.Equals(selectedTop, productTop, StringComparison.Ordinal);
         }
 
         /// <summary>异店租赁的租赁物：有领取门店，或租赁模式是「异店租赁」。</summary>
@@ -5646,14 +5650,20 @@ namespace SnowmeetApi.Controllers
             if (request == null || item == null || item.valid != 1 || item.noNeed || string.IsNullOrWhiteSpace(item.pickup_shop) || item.status != "未发放")
                 return Ok(new ApiResult<Models.Rental?> { code = 1, message = "只能录入未发放的异店租赁物" });
             string? previousValue = item.noCode ? item.name : item.code;
-            // 无码的异店租赁物原来只能录入名称；现在也可以按编码选择具体的租赁物（2026-11-19 用户要求），选了就改成带码的：
-            // 传了 productId 走带码的流程（无码的会被改成带码），没传 productId 的无码物品还是录入名称。
+            // 异店租赁物（无论原本是否无码）都允许按编码选择具体租赁物，也允许录入无码装备名称；
+            // 传了 productId 走带码流程（noCode=false），未传 productId 且填了 name 则走无码流程（noCode=true）。
             bool byProduct = request.productId != null && request.productId > 0;
-            if (item.noCode && !byProduct)
+            bool byName = !byProduct && !string.IsNullOrWhiteSpace(request.name);
+            if (byName)
             {
-                if (string.IsNullOrWhiteSpace(request.name))
-                    return Ok(new ApiResult<Models.Rental?> { code = 1, message = "请输入租赁物名称" });
-                item.name = request.name.Trim();
+                item.noCode = true;
+                item.name = request.name!.Trim();
+                item.rent_product_id = null;
+                item.code = null;
+            }
+            else if (!byProduct)
+            {
+                return Ok(new ApiResult<Models.Rental?> { code = 1, message = item.noCode ? "请输入租赁物名称" : "请选择租赁物或输入名称" });
             }
             else
             {
