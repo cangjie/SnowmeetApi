@@ -2440,11 +2440,13 @@ namespace SnowmeetApi.Controllers
             if (!string.IsNullOrEmpty(care.ticket_code))
                 return Ok(new ApiResult<Ticket?> { code = 0, data = available.FirstOrDefault(t => t.code == care.ticket_code) });
             if (available.Count == 0) return Ok(new ApiResult<Ticket?> { code = 0, data = null });
-            var occupied = await _db.care.AsNoTracking().Where(c => c.order_id == orderId && c.id != careId && c.ticket_code != null)
-                .Select(c => c.ticket_code).ToListAsync();
+            var otherCares = await _db.care.AsNoTracking().Where(c => c.order_id == orderId && c.id != careId && !c.is_cancel).ToListAsync();
+            var occupied = otherCares.Where(c => !string.IsNullOrWhiteSpace(c.ticket_code)).Select(c => c.ticket_code).ToList();
             var ticket = available.FirstOrDefault(t => !occupied.Contains(t.code));
             if (ticket == null)
             {
+                if (await HasOtherAvailableCareBenefit(order, care, otherCares, now))
+                    return Ok(new ApiResult<Ticket?> { code = 0, data = null });
                 var template = await _db.ticketTemplate.AsNoTracking().FirstOrDefaultAsync(t => t.id == 16 && t.valid == 1);
                 if (template == null || string.IsNullOrWhiteSpace(template.name) || (template.biz_type ?? "").Trim() != "养护")
                     return Ok(new ApiResult<Ticket?> { code = 1, message = "老顾客券模板不可用" });
@@ -2469,6 +2471,50 @@ namespace SnowmeetApi.Controllers
             await _db.SaveChangesAsync();
             await tx.CommitAsync();
             return Ok(new ApiResult<Ticket?> { code = 0, data = ticket });
+        }
+
+        // 发新券前在订单锁内复核，避免旧客户端或过期的页面缓存绕过“已有权益不补发”。
+        private async Task<bool> HasOtherAvailableCareBenefit(Models.Order order, Care care, List<Care> otherCares, DateTime now)
+        {
+            var occupiedTickets = otherCares.Where(c => !string.IsNullOrWhiteSpace(c.ticket_code)).Select(c => c.ticket_code).ToList();
+            var tomorrow = now.Date.AddDays(1);
+            if (!CarePricingRules.AppliesMaintainBoardPrice(care))
+            {
+                bool otherTicket = await _db.ticket.AsNoTracking().AnyAsync(t => t.member_id == order.member_id
+                    && t.valid == 1 && t.is_active == 1 && t.used == 0 && t.shared == 0
+                    && (t.start_date == null || t.start_date < tomorrow) && (t.expire_date == null || t.expire_date >= now.Date)
+                    && t.template != null && t.template.biz_type == "养护" && !occupiedTickets.Contains(t.code));
+                if (otherTicket) return true;
+            }
+            // 养板和非雪季不适用会员卡或学员卡。
+            if (CarePricingRules.AppliesMaintainBoardPrice(care) || !string.IsNullOrWhiteSpace(care.summer)) return false;
+            var cards = await _db.punchCard.AsNoTracking().Where(c => c.member_id == order.member_id && c.biz_type == "养护"
+                && !c.is_refund && !c.refund_pending).ToListAsync();
+            BrandCatalog? brands = null;
+            foreach (var card in cards)
+            {
+                bool season = card.total == null || (card.card_name ?? "").Contains("季卡");
+                int occupied = otherCares.Count(c => c.use_card && c.card_id == card.id);
+                if (season)
+                {
+                    if (occupied > 0 || await _db.punchCardUsed.AsNoTracking().AnyAsync(u => u.card_id == card.id && u.valid
+                        && u.create_date >= now.Date && u.create_date < tomorrow)) continue;
+                    brands ??= await BrandCatalog.LoadAsync(_db);
+                    string[] binding = { (card.equip_type ?? "").Trim(), (brands.Display(card.equip_brand_id, card.equip_brand) ?? "").Trim(), (card.equip_scale ?? "").Trim() };
+                    if (binding.Any(x => x.Length > 0))
+                    {
+                        string[] equipment = { (care.equipment ?? "").Trim(), (care.brand ?? "").Trim(), (care.scale ?? "").Trim() };
+                        if (binding.Any(x => x.Length == 0) || !binding.SequenceEqual(equipment)) continue;
+                    }
+                }
+                else if ((card.total ?? 0) - (card.punches ?? 0) <= occupied) continue;
+                var benefit = new CareCardPreviewItem { name = card.card_name ?? "", total = card.total,
+                    projectCount = card.care_project_count, requiresBinding = CareCardRules.RequiresEquipmentBinding(card.total, card.card_name) };
+                if (CareCardRules.HasCoveredService(benefit, care)) return true;
+            }
+            var coachCards = await new CoachPricingService(_db).ListUsableAsync(order.member_id!.Value, "养护", order.shop,
+                care, 0, 0, 0, now);
+            return coachCards.Any(c => c.applicable);
         }
 
         // isTest：店员在顾客信息页勾了「这是测试订单」，订单记为测试单（is_test=1）
