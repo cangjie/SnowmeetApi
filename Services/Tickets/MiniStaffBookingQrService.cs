@@ -63,6 +63,15 @@ public sealed class MiniStaffBookingQrService(IMiniTicketTokenProvider tokens, H
         return await RenderAsync(CouponClaimPage, "c=" + t, envVersion);
     }
 
+    // 分销商单张优惠券分享码：顾客扫码落到领取页，scene = s=<单张分享 token>（每次发一张一个码，一次有效）。
+    public async Task<byte[]> GetForCouponShareAsync(string token, string envVersion = "release")
+    {
+        string t = (token ?? "").Trim();
+        if (t.Length < 8 || t.Length > 30 || !System.Text.RegularExpressions.Regex.IsMatch(t, "^[0-9a-zA-Z]+$"))
+            throw new ArgumentException("优惠券分享码无效");
+        return await RenderAsync(CouponClaimPage, "s=" + t, envVersion);
+    }
+
     private Task<byte[]> RenderAsync(string scene, string envVersion) => RenderAsync(BookingPage, scene, envVersion);
 
     private async Task<byte[]> RenderAsync(string page, string scene, string envVersion)

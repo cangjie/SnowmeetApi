@@ -300,6 +300,8 @@ namespace SnowmeetApi.Data
         public DbSet<CoachCouponGrant> coachCouponGrant { get; set; }
         public DbSet<CoachCouponBatch> coachCouponBatch { get; set; }
         public DbSet<CoachCouponClaim> coachCouponClaim { get; set; }
+        public DbSet<CoachCouponQuotaBatch> coachCouponQuotaBatch { get; set; }
+        public DbSet<CoachCouponShare> coachCouponShare { get; set; }
         public DbSet<Introducer> introducer { get; set; }
         public DbSet<IntroducerRelationHistory> introducerRelationHistory { get; set; }
         public DbSet<DistributorCustomer> distributorCustomer { get; set; }

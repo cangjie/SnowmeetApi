@@ -85,5 +85,24 @@ internal static class CoachSchemaConfiguration
         claim.HasIndex(x => new { x.member_id, x.claim_date }).IsUnique().HasDatabaseName("UX_coach_coupon_claim_member_day");
         claim.HasIndex(x => x.ticket_code).IsUnique().HasDatabaseName("UX_coach_coupon_claim_ticket");
         claim.HasIndex(x => x.batch_id).HasDatabaseName("IX_coach_coupon_claim_batch");
+
+        var quotaBatch = m.Entity<CoachCouponQuotaBatch>();
+        quotaBatch.Property(x => x.request_id).HasMaxLength(60);
+        quotaBatch.Property(x => x.memo).HasMaxLength(200);
+        quotaBatch.Property(x => x.status).HasMaxLength(12);
+        quotaBatch.HasIndex(x => new { x.coach_id, x.request_id }).IsUnique().HasDatabaseName("UX_coach_coupon_quota_batch_request");
+        quotaBatch.HasIndex(x => new { x.coach_id, x.status, x.create_date }).HasDatabaseName("IX_coach_coupon_quota_batch_coach");
+        quotaBatch.HasIndex(x => x.template_id).HasDatabaseName("IX_coach_coupon_quota_batch_template");
+
+        var share = m.Entity<CoachCouponShare>();
+        share.Property(x => x.token).HasMaxLength(32);
+        share.Property(x => x.channel).HasMaxLength(12);
+        share.Property(x => x.status).HasMaxLength(12);
+        share.Property(x => x.open_id).HasMaxLength(64);
+        share.Property(x => x.ticket_code).HasMaxLength(50);
+        share.HasIndex(x => x.token).IsUnique().HasDatabaseName("UX_coach_coupon_share_token");
+        share.HasIndex(x => x.ticket_code).IsUnique().HasFilter("[ticket_code] IS NOT NULL").HasDatabaseName("UX_coach_coupon_share_ticket");
+        share.HasIndex(x => new { x.quota_batch_id, x.status, x.create_date }).HasDatabaseName("IX_coach_coupon_share_batch");
+        share.HasIndex(x => new { x.coach_id, x.status, x.create_date }).HasDatabaseName("IX_coach_coupon_share_coach");
     }
 }

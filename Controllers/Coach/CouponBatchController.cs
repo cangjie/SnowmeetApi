@@ -15,6 +15,28 @@ namespace SnowmeetApi.Controllers.CoachPlatform;
 public sealed class CouponBatchController(ApplicationDBContext db, IConfiguration config) : CoachApiBase(db)
 {
     private readonly CoachCouponBatchService _batches = new(db, config);
+    private readonly CoachCouponQuotaService _quota = new(db, config);
+
+    /// <summary>单张分享领取页打开时的状态（s=单张分享 token）：不改数据，无每日/每批次领取限制。</summary>
+    [HttpGet]
+    public async Task<ApiResult<object>> GetSingleShare(string s, string? sessionKey = null)
+    {
+        MiniSession? session = await SessionAsync(sessionKey);
+        if (session == null) return Result(2, "登录已失效，请重新进入小程序");
+        Member? member = await MemberOfAsync(session);
+        return await Run(async () => new { view = await _quota.GetSingleShareAsync(s, member?.id, DateTime.Now), needMember = member == null });
+    }
+
+    /// <summary>单张分享领取：领取时才生成券，取消每日/每批次限制。</summary>
+    [HttpPost]
+    public async Task<ApiResult<object>> ClaimSingleShare(string s, string sessionKey)
+    {
+        MiniSession? session = await SessionAsync(sessionKey);
+        if (session == null) return Result(2, "登录已失效，请重新进入小程序");
+        Member? member = await MemberOfAsync(session);
+        if (member == null) return Result(5, "请先授权手机号");
+        return await Run(async () => new { view = await _quota.ClaimSingleShareAsync(s, member, session.wechat_openid ?? "", DateTime.Now), needMember = false });
+    }
 
     /// <summary>领取页打开时的状态：可领取 / 已领过（带券码）/ 今天领过 / 领完 / 过期 / 失效 / 分销商本人。不改数据。</summary>
     [HttpGet]

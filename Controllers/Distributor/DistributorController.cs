@@ -28,6 +28,8 @@ public sealed class DistributorController(ApplicationDBContext db, IConfiguratio
     public sealed record DeleteCardTemplateInput(int id);
     public sealed record CreateCouponBatchInput(string? name, List<CoachCouponMakerService.CouponItemInput>? items, int count, string? requestId);
     public sealed record DeleteCouponBatchInput(int id);
+    public sealed record CreateCouponShareInput(int quotaBatchId, string? channel = null);
+    public sealed record RevokeCouponShareInput(int shareId);
 
     /// <summary>当前登录会员的启用中分销商（只看有菜单的类型）；没有返回 null。</summary>
     private async Task<(Introducer? introducer, ApiResult<object>? error)> CurrentAsync(string? sessionKey)
@@ -194,7 +196,7 @@ public sealed class DistributorController(ApplicationDBContext db, IConfiguratio
         return await Run(async () => await new CoachCouponMakerService(Db, config).GetMakerViewAsync(own.Value.coach, own.Value.introducer));
     }
 
-    /// <summary>机构按底价生成一批自己的优惠券，放进自己的券包（再到「我的优惠券」转发给顾客）。</summary>
+    /// <summary>分销商自主制作优惠券功能已停用（2026-12-13）。</summary>
     [HttpPost]
     public async Task<ApiResult<object>> MakeMyCoupons(string sessionKey, [FromBody] MakeCouponsInput input)
     {
@@ -202,20 +204,10 @@ public sealed class DistributorController(ApplicationDBContext db, IConfiguratio
         if (error != null) return error;
         var own = await OwnCoachAsync(introducer!);
         if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
-        if (input == null) return Result(1, "请填写优惠券信息");
-        return await Run(async () =>
-        {
-            var svc = new CoachCouponMakerService(Db, config);
-            var made = await svc.MakeAsync(own.Value.coach, own.Value.introducer,
-                new MakeCouponInput(input.shop, input.tier, input.mode, input.value, input.count, input.requestId), DateTime.Now);
-            return new { made = new { made.templateId, made.name, made.memo, made.created, made.repeated }, maker = await svc.GetMakerViewAsync(own.Value.coach, own.Value.introducer) };
-        });
+        return Result(1, "分销商自主制作优惠券功能已停用，请更新小程序使用管理员分配的优惠券批次发放");
     }
 
-    /// <summary>
-    /// 创建优惠券分享批次（2026-11-18）：规定张数，创建时不生成券，顾客扫码 / 点开领取时才生成。
-    /// 价格受管理员设的优惠券底价约束；同一请求编号只建一次。
-    /// </summary>
+    /// <summary>分销商自主创建优惠券批次功能已停用（2026-12-13）。</summary>
     [HttpPost]
     public async Task<ApiResult<object>> CreateMyCouponBatch(string sessionKey, [FromBody] CreateCouponBatchInput input)
     {
@@ -223,18 +215,10 @@ public sealed class DistributorController(ApplicationDBContext db, IConfiguratio
         if (error != null) return error;
         var own = await OwnCoachAsync(introducer!);
         if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
-        if (input == null) return Result(1, "请填写优惠券信息");
-        return await Run(async () =>
-        {
-            var batches = new CoachCouponBatchService(Db, config, SnowmeetApi.Services.Storage.FileStorageOptions.From(config).PublicBaseUrl);
-            var made = await batches.CreateAsync(own.Value.coach, own.Value.introducer,
-                new CoachCouponBatchService.CreateInput(input.name, input.items, input.count, input.requestId), DateTime.Now);
-            return new { made = new { id = made.batch.id, total = made.batch.total_count, repeated = made.repeated, sharePath = CoachCouponBatchService.SharePath(made.batch.token) },
-                maker = await new CoachCouponMakerService(Db, config).GetMakerViewAsync(own.Value.coach, own.Value.introducer) };
-        });
+        return Result(1, "分销商自主制作优惠券功能已停用，请更新小程序使用管理员分配的优惠券批次发放");
     }
 
-    /// <summary>删除批次：只有没人领取过的能删，二维码和小程序卡片立即失效。</summary>
+    /// <summary>分销商自主删除优惠券批次功能已停用（2026-12-13）。</summary>
     [HttpPost]
     public async Task<ApiResult<object>> DeleteMyCouponBatch(string sessionKey, [FromBody] DeleteCouponBatchInput input)
     {
@@ -242,21 +226,67 @@ public sealed class DistributorController(ApplicationDBContext db, IConfiguratio
         if (error != null) return error;
         var own = await OwnCoachAsync(introducer!);
         if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
-        if (input == null || input.id <= 0) return Result(1, "没有找到这个批次");
-        return await Run(async () => await new CoachCouponBatchService(Db, config).DeleteAsync(own.Value.coach, own.Value.introducer, input.id, DateTime.Now));
+        return Result(1, "分销商自主制作优惠券功能已停用，请更新小程序使用管理员分配的优惠券批次发放");
     }
 
-    /// <summary>批次的分享二维码（PNG）：scene = c=批次 token，落到优惠券领取页；只给批次所属的分销商取，已删除的批次不出码。</summary>
+    /// <summary>分销商自主批次二维码功能已停用（2026-12-13）。</summary>
     [HttpGet]
     public async Task<IActionResult> GetCouponBatchQr(string sessionKey, int batchId, [FromServices] MiniStaffBookingQrService qr, string envVersion = "release")
     {
         var (introducer, error) = await CurrentAsync(sessionKey);
         if (error != null) return BadRequest(new { code = error.code, message = error.message });
+        return BadRequest(new { code = 1, message = "分销商自主制作优惠券功能已停用" });
+    }
+
+    /// <summary>分销商「发放优惠券」页：管理员释放的优惠券批次及单张发放记录。</summary>
+    [HttpGet]
+    public async Task<ApiResult<object>> ListMyCouponQuota(string sessionKey)
+    {
+        var (introducer, error) = await CurrentAsync(sessionKey);
+        if (error != null) return error;
+        var own = await OwnCoachAsync(introducer!);
+        if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
+        return await Run(async () => await new CoachCouponQuotaService(Db, config, SnowmeetApi.Services.Storage.FileStorageOptions.From(config).PublicBaseUrl)
+            .ListDistributorViewAsync(own.Value.coach, own.Value.introducer, DateTime.Now));
+    }
+
+    /// <summary>分销商从指定批次发出一张优惠券（占 1 个名额，不提前生成 ticket，顾客领取时才生成）。</summary>
+    [HttpPost]
+    public async Task<ApiResult<object>> CreateMyCouponShare(string sessionKey, [FromBody] CreateCouponShareInput input)
+    {
+        var (introducer, error) = await CurrentAsync(sessionKey);
+        if (error != null) return error;
+        var own = await OwnCoachAsync(introducer!);
+        if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
+        if (input == null || input.quotaBatchId <= 0) return Result(1, "请选择优惠券批次");
+        return await Run(async () => await new CoachCouponQuotaService(Db, config)
+            .CreateShareAsync(own.Value.coach, own.Value.introducer, input.quotaBatchId, input.channel, DateTime.Now));
+    }
+
+    /// <summary>分销商撤回一条尚未领取的单张分享，名额退回对应批次。</summary>
+    [HttpPost]
+    public async Task<ApiResult<object>> RevokeMyCouponShare(string sessionKey, [FromBody] RevokeCouponShareInput input)
+    {
+        var (introducer, error) = await CurrentAsync(sessionKey);
+        if (error != null) return error;
+        var own = await OwnCoachAsync(introducer!);
+        if (own == null) return Result(1, "你的分销商资料还没有关联优惠券能力，请联系管理员");
+        if (input == null || input.shareId <= 0) return Result(1, "没有找到这条分享记录");
+        return await Run(async () => await new CoachCouponQuotaService(Db, config)
+            .RevokeShareAsync(own.Value.coach, input.shareId, DateTime.Now));
+    }
+
+    /// <summary>单张优惠券分享二维码（PNG）：scene = s=分享 token。</summary>
+    [HttpGet]
+    public async Task<IActionResult> GetCouponShareQr(string sessionKey, int shareId, [FromServices] MiniStaffBookingQrService qr, string envVersion = "release")
+    {
+        var (introducer, error) = await CurrentAsync(sessionKey);
+        if (error != null) return BadRequest(new { code = error.code, message = error.message });
         var own = await OwnCoachAsync(introducer!);
         if (own == null) return BadRequest(new { code = 1, message = "你的分销商资料还没有关联优惠券能力，请联系管理员" });
-        CoachCouponBatch? batch = await new CoachCouponBatchService(Db, config).OwnBatchAsync(own.Value.coach.id, batchId);
-        if (batch == null) return BadRequest(new { code = 1, message = "没有找到这个批次，可能已经删除" });
-        try { return File(await qr.GetForCouponBatchAsync(batch.token, envVersion), "image/png"); }
+        CoachCouponShare? share = await new CoachCouponQuotaService(Db, config).OwnShareAsync(own.Value.coach.id, shareId, DateTime.Now);
+        if (share == null) return BadRequest(new { code = 1, message = "这张优惠券已被领取、已撤回或批次已停用" });
+        try { return File(await qr.GetForCouponShareAsync(share.token, envVersion), "image/png"); }
         catch (Exception e) when (e is ArgumentException || e is InvalidOperationException)
         { return BadRequest(new { code = 1, message = e.Message }); }
         catch (Exception e) when (e is HttpRequestException || e is JsonException)

@@ -39,6 +39,7 @@ public sealed class CoachDistributionReportService(ApplicationDBContext db)
 
         var (couponIds, facts) = await CouponFactsAsync(coach, null);
         var ownKinds = await db.coachCouponBatch.AsNoTracking().Where(b => b.coach_id == coachId && b.valid == 1).Select(b => b.template_id).Distinct().ToListAsync();
+        var quotaKinds = await db.coachCouponQuotaBatch.AsNoTracking().Where(b => b.coach_id == coachId).Select(b => b.template_id).Distinct().ToListAsync();
         var grantSources = await db.coachCouponGrant.AsNoTracking().Where(g => g.coach_id == coachId)
             .Select(g => new { g.template_id, g.staff_id }).Distinct().ToListAsync();
         var couponTemplates = await db.ticketTemplate.AsNoTracking().Where(t => couponIds.Contains(t.id)).ToListAsync();
@@ -46,8 +47,9 @@ public sealed class CoachDistributionReportService(ApplicationDBContext db)
             var tpl = couponTemplates.FirstOrDefault(t => t.id == id);
             var rows = facts.Where(f => f.templateId == id).ToList();
             bool own = ownKinds.Contains(id) || grantSources.Any(g => g.template_id == id && g.staff_id == 0);
-            bool admin = grantSources.Any(g => g.template_id == id && g.staff_id != 0);
-            string source = own && admin ? "分销商制作、管理员发放" : own ? "分销商制作" : admin ? "管理员发放" : "历史记录";
+            bool quota = quotaKinds.Contains(id);
+            bool admin = !quota && grantSources.Any(g => g.template_id == id && g.staff_id != 0);
+            string source = quota ? "管理员释放批次" : (own && admin ? "分销商制作、管理员发放" : own ? "分销商制作" : admin ? "管理员发放" : "历史记录");
             return new Kind(id, tpl?.name?.Trim() ?? "历史优惠券", tpl?.memo?.Trim() ?? "", source, rows.Count,
                 rows.Count(f => f.ticket?.used == 1), rows.Count(f => f.ticket != null && f.ticket.used != 1),
                 rows.Count(f => f.ticket != null && f.ticket.used != 1 && IsExpired(f.ticket, now)),
@@ -96,9 +98,15 @@ public sealed class CoachDistributionReportService(ApplicationDBContext db)
         var batchIds = batches.Select(b => b.id).ToList();
         var claims = await db.coachCouponClaim.AsNoTracking().Where(c => c.coach_id == coach.id && batchIds.Contains(c.batch_id)).ToListAsync();
         var grants = await db.coachCouponGrant.AsNoTracking().Where(g => g.coach_id == coach.id && (templateId == null || g.template_id == templateId)).ToListAsync();
+        var quotaShares = await db.coachCouponShare.AsNoTracking()
+            .Where(s => s.coach_id == coach.id && s.status == CoachCouponShare.StatusClaimed && s.ticket_code != null && (templateId == null || s.template_id == templateId))
+            .ToListAsync();
         var ids = batches.Where(b => b.valid == 1 || claims.Any(c => c.batch_id == b.id)).Select(b => b.template_id)
+            .Concat(quotaShares.Select(s => s.template_id))
             .Concat(grants.Select(g => g.template_id)).Distinct().ToList();
-        var codes = claims.Select(c => c.ticket_code).Concat(grants.Select(g => g.ticket_code)).Distinct().ToList();
+        var codes = claims.Select(c => c.ticket_code)
+            .Concat(quotaShares.Select(s => s.ticket_code!))
+            .Concat(grants.Select(g => g.ticket_code)).Distinct().ToList();
         var tickets = codes.Count == 0 ? new Dictionary<string, Ticket>() :
             await db.ticket.AsNoTracking().Where(t => codes.Contains(t.code)).ToDictionaryAsync(t => t.code);
         var facts = new Dictionary<string, CouponFact>();
@@ -108,6 +116,11 @@ public sealed class CoachDistributionReportService(ApplicationDBContext db)
             if (!batchMap.TryGetValue(c.batch_id, out int id)) continue;
             tickets.TryGetValue(c.ticket_code, out var ticket);
             facts.TryAdd(c.ticket_code, new CouponFact(id, c.ticket_code, c.member_id, c.create_date, ticket));
+        }
+        foreach (var s in quotaShares)
+        {
+            tickets.TryGetValue(s.ticket_code!, out var ticket);
+            facts.TryAdd(s.ticket_code!, new CouponFact(s.template_id, s.ticket_code!, s.member_id, s.claimed_at ?? s.create_date, ticket));
         }
 
         // 旧版先发券到分销商，再由他转赠；按首次从该分销商转出的记录识别原始领取人。

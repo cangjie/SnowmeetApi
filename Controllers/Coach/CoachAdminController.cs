@@ -29,6 +29,8 @@ public sealed class CoachAdminController(ApplicationDBContext db, IConfiguration
     public sealed record SetCouponFloorsInput(int coachId, List<CouponFloorInput>? care);
     public sealed record CardIdInput(int cardId);
     public sealed record GrantInput(List<int>? coachIds, int templateId, int countEach, string? requestId);
+    public sealed record ReleaseQuotaInput(List<int>? coachIds, int templateId, int countEach, string? memo, string? requestId);
+    public sealed record RevokeQuotaBatchInput(int batchId);
 
     private async Task<ApiResult<object>> AsAdmin(string? sessionKey, Func<Staff, Task<object?>> action)
     {
@@ -113,12 +115,8 @@ public sealed class CoachAdminController(ApplicationDBContext db, IConfiguration
         AsAdmin(sessionKey, async _ => await new CoachFloorService(Db, config).GetCouponFloorViewAsync(coachId));
 
     [HttpPost]
-    public Task<ApiResult<object>> SetCouponFloors(string sessionKey, [FromBody] SetCouponFloorsInput input) => AsAdmin(sessionKey, async op =>
-    {
-        var svc = new CoachFloorService(Db, config);
-        await svc.SetCouponFloorsAsync(input.coachId, input.care, op);
-        return await svc.GetCouponFloorViewAsync(input.coachId);
-    });
+    public Task<ApiResult<object>> SetCouponFloors(string sessionKey, [FromBody] SetCouponFloorsInput input) =>
+        AsAdmin(sessionKey, _ => throw new CoachException("优惠券底价功能已停用，请改用管理员按模板释放优惠券批次"));
 
     /// <summary>机构自己制作会员卡时的底价（下限）：养护每店×单项/双项 + 租赁。没设的格子机构不能设优惠。</summary>
     [HttpGet]
@@ -150,13 +148,82 @@ public sealed class CoachAdminController(ApplicationDBContext db, IConfiguration
         AsAdmin(sessionKey, async _ => { await _cards.RevokeAsync(input.cardId, null, DateTime.Now); return new { cardId = input.cardId }; });
 
     [HttpGet]
-    public Task<ApiResult<object>> ListCouponTemplates(string sessionKey) => AsAdmin(sessionKey, async _ => new
+    public Task<ApiResult<object>> ListCouponTemplates(string sessionKey) => AsAdmin(sessionKey, async _ =>
     {
-        templates = await Db.ticketTemplate.AsNoTracking().Where(t => t.valid == 1 && t.hide == 0)
-            .OrderBy(t => t.id).Select(t => new { t.id, t.name, t.memo }).ToListAsync(),
+        List<TicketTemplate> templates = await Db.ticketTemplate.AsNoTracking()
+            .Where(t => t.valid == 1 && t.hide == 0)
+            .OrderBy(t => t.id)
+            .ToListAsync();
+        List<int> templateIds = templates.Select(t => t.id).ToList();
+        List<ProductTicketTemplate> allRules = templateIds.Count == 0 ? new()
+            : await Db.productTicketTemplate.AsNoTracking()
+                .Where(p => templateIds.Contains(p.ticket_template_id) && p.valid)
+                .OrderBy(p => p.product_id).ToListAsync();
+        List<int> productIds = allRules.Where(r => r.product_id > 0).Select(r => r.product_id).Distinct().ToList();
+        Dictionary<int, Product> productById = productIds.Count == 0 ? new()
+            : await Db.product.AsNoTracking().Where(p => productIds.Contains(p.id)).ToDictionaryAsync(p => p.id);
+        List<int> shopIds = productById.Values.Where(p => p.shop_id != null).Select(p => p.shop_id!.Value).Distinct().ToList();
+        Dictionary<int, string> shopById = shopIds.Count == 0 ? new()
+            : await Db.shop.AsNoTracking().Where(s => shopIds.Contains(s.id)).ToDictionaryAsync(s => s.id, s => (s.name ?? "").Trim());
+
+        static string FormatDiscount(ProductTicketTemplate r)
+        {
+            if (r.fixed_price != null)
+                return r.fixed_price.Value == 0 ? "免费（一口价 ¥0）" : "一口价 ¥" + Math.Round(r.fixed_price.Value, 2).ToString("0.##");
+            if (r.discount_rate != null)
+                return Math.Round(r.discount_rate.Value * 10, 2).ToString("0.##") + " 折";
+            if (r.discount_amount != null)
+                return "立减 ¥" + Math.Round(r.discount_amount.Value, 2).ToString("0.##");
+            return "未设优惠";
+        }
+
+        return new
+        {
+            templates = templates.Select(t =>
+            {
+                var rules = allRules.Where(r => r.ticket_template_id == t.id).Select(r =>
+                {
+                    string discountText = FormatDiscount(r);
+                    if (r.product_id == 0)
+                    {
+                        return new { productId = 0, shop = "", productName = "全部商品", discountText, summary = "全部商品：" + discountText };
+                    }
+                    productById.TryGetValue(r.product_id, out Product? pr);
+                    string shopName = pr != null && pr.shop_id != null && shopById.TryGetValue(pr.shop_id.Value, out string? sn) ? sn : "";
+                    string productName = pr != null ? (pr.name ?? "").Trim() : "商品 #" + r.product_id;
+                    string summary = (shopName != "" ? shopName + " · " : "") + productName + "：" + discountText;
+                    return new { productId = r.product_id, shop = shopName, productName, discountText, summary };
+                }).ToList();
+
+                return new
+                {
+                    t.id,
+                    t.name,
+                    t.memo,
+                    t.biz_type,
+                    bizTypeText = string.IsNullOrWhiteSpace(t.biz_type) ? "未设业务类型" : t.biz_type.Trim(),
+                    t.expire_date,
+                    t.available_days,
+                    validityText = TicketTemplateRules.DescribeValidity(t),
+                    rules,
+                };
+            }).ToList(),
+        };
     });
 
     [HttpPost]
     public Task<ApiResult<object>> GrantCoupons(string sessionKey, [FromBody] GrantInput input) =>
-        AsAdmin(sessionKey, async op => await _admin.GrantCouponsAsync(op, input.coachIds, input.templateId, input.countEach, input.requestId));
+        AsAdmin(sessionKey, _ => throw new CoachException("直接向分销商发券功能已停用，请改用「释放优惠券额度」按批次分配"));
+
+    [HttpPost]
+    public Task<ApiResult<object>> ReleaseCouponQuota(string sessionKey, [FromBody] ReleaseQuotaInput input) =>
+        AsAdmin(sessionKey, async op => await new CoachCouponQuotaService(Db, config).ReleaseAsync(op, input.coachIds, input.templateId, input.countEach, input.memo, input.requestId, DateTime.Now));
+
+    [HttpGet]
+    public Task<ApiResult<object>> ListCouponQuotaBatches(string sessionKey, int coachId) =>
+        AsAdmin(sessionKey, async _ => await new CoachCouponQuotaService(Db, config).ListAdminBatchesAsync(coachId, DateTime.Now));
+
+    [HttpPost]
+    public Task<ApiResult<object>> RevokeCouponQuotaBatch(string sessionKey, [FromBody] RevokeQuotaBatchInput input) =>
+        AsAdmin(sessionKey, async op => await new CoachCouponQuotaService(Db, config).RevokeBatchAsync(op, input.batchId, DateTime.Now));
 }

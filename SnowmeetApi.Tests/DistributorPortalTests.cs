@@ -39,8 +39,8 @@ public class DistributorPortalTests
         Assert.Equal(intro.id, data.GetProperty("distributor").GetProperty("id").GetInt32());
         // 机构多一个「制作会员卡」；教练的会员卡价格由管理员设置
         string[] expected = type == "机构"
-            ? new[] { "qrcode", "customers", "makeCard", "makeCoupon", "cards", "coupons", "payee" }
-            : new[] { "qrcode", "customers", "makeCoupon", "coupons", "payee" };   // 教练和 KOL 没有会籍卡
+            ? new[] { "qrcode", "customers", "makeCard", "issueCoupon", "cards", "coupons", "payee" }
+            : new[] { "qrcode", "customers", "issueCoupon", "coupons", "payee" };   // 教练和 KOL 没有会籍卡
         Assert.Equal(expected, data.GetProperty("entries").EnumerateArray().Select(e => e.GetString()).ToArray());
     }
 
