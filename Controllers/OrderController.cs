@@ -198,7 +198,7 @@ namespace SnowmeetApi.Controllers
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? cell = null, string? rentStatus = null,
             bool? hasRetail = null, bool crossShopOnly = false, bool includeCareTaskStaff = false,
-            List<int>? reportOrderIds = null, int? brandId = null)
+            List<int>? reportOrderIds = null, int? brandId = null, bool? hasDeposit = null)
         {
             DateTime? rawStartDate = startDate;
             DateTime? rawEndDate = endDate;
@@ -215,31 +215,52 @@ namespace SnowmeetApi.Controllers
                     {
                         father = await _db.rentCategory.Where(r => r.id == rentCategoryId).AsNoTracking().FirstOrDefaultAsync();
                     }
-                    orderList = await _db.order.WhereCustomerCellMayEndWith(cell).Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
-                        && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
-                        && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
-                        && ((!crossShopOnly && (allShops || shopList.Contains(o.shop.Trim())))
-                            || (crossShopOnly && o.rentals.Any(r => r.valid == 1
-                                && (r.appending == null || (r.appending == false && r.append_commit_time != null))
-                                && r.rentItems.Any(i => i.valid == 1 && !i.noNeed
+                    IQueryable<SnowmeetApi.Models.Order> rentOrders = _db.order
+                        .WhereCustomerCellMayEndWith(cell)
+                        .Where(o => o.valid == 1 && o.type == "租赁")
+                        .WhereBizDateInRange(rawStartDate, rawEndDate)
+                        .WhereCloseDateInRange(closeStartDate, closeEndDate);
+                    if (memberId != null) rentOrders = rentOrders.Where(o => o.member_id == memberId);
+                    if (staffId != null) rentOrders = rentOrders.Where(o => o.staff_id == staffId);
+                    if (orderId != null) rentOrders = rentOrders.Where(o => o.id == orderId);
+                    if (payOption != null)
+                    {
+                        string payOpt = payOption.Trim();
+                        rentOrders = rentOrders.Where(o => o.pay_option == payOpt);
+                    }
+                    if (crossShopOnly)
+                    {
+                        rentOrders = rentOrders.Where(o => o.rentals.Any(r => r.valid == 1
+                            && (r.appending == null || (r.appending == false && r.append_commit_time != null))
+                            && r.rentItems.Any(i => i.valid == 1 && !i.noNeed
                                 && i.pickup_shop != null && i.pickup_shop != ""
-                                && (allShops || shopList.Contains(o.shop.Trim()) || shopList.Contains(i.pickup_shop.Trim()))))))
-                        && (type == null || o.type.Trim().Equals(type.Trim()))
-                        && o.valid == 1 && (orderId == null || o.id == orderId)
-                        && (reportOrderIds == null || reportOrderIds.Contains(o.id))
-                        && (closeStartDate == null || (o.close_date != null && ((DateTime)o.close_date).Date >= ((DateTime)closeStartDate).Date))
-                        && (closeEndDate == null || (o.close_date != null && ((DateTime)o.close_date).Date <= ((DateTime)closeEndDate).Date))
-                        && (rentCategoryId == null || rentItemName == null || (
-                            o.rentals.Any(r => r.order_id == o.id && r.valid == 1 && r.rentItems.Any(i => i.valid == 1 && i.rental_id == r.id
-                            && father != null && i.category.code.IndexOf(father.code) == 0 && (i.name.IndexOf(rentItemName) >= 0 || i.code.IndexOf(rentItemName) >= 0)))
-
-                             )
-                        )
-                        && (useCard == null || useCard == (o.rentals.Any(r => r.valid == 1 && r.use_card==true)
-                            || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid)))
-                        && (hasRetail == null || hasRetail == (o.is_package == 1))
-
-                    )
+                                && (allShops || shopList.Contains(o.shop) || shopList.Contains(i.pickup_shop.Trim())))));
+                    }
+                    else if (!allShops)
+                    {
+                        rentOrders = rentOrders.Where(o => shopList.Contains(o.shop));
+                    }
+                    if (reportOrderIds != null) rentOrders = rentOrders.Where(o => reportOrderIds.Contains(o.id));
+                    if (rentCategoryId != null && rentItemName != null)
+                    {
+                        rentOrders = rentOrders.Where(o => o.rentals.Any(r => r.order_id == o.id && r.valid == 1
+                            && r.rentItems.Any(i => i.valid == 1 && i.rental_id == r.id
+                                && father != null && i.category.code.IndexOf(father.code) == 0
+                                && (i.name.IndexOf(rentItemName) >= 0 || i.code.IndexOf(rentItemName) >= 0))));
+                    }
+                    if (useCard != null)
+                    {
+                        bool wantCard = useCard.Value;
+                        rentOrders = rentOrders.Where(o => (o.rentals.Any(r => r.valid == 1 && r.use_card == true)
+                            || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid)) == wantCard);
+                    }
+                    if (hasRetail != null)
+                    {
+                        int retailFlag = hasRetail.Value ? 1 : 0;
+                        rentOrders = rentOrders.Where(o => o.is_package == retailFlag);
+                    }
+                    rentOrders = rentOrders.WhereCommonOrderFilters("租赁", isTest, isPackage, isEntertain, haveDiscount, haveWarranty, hasDeposit, keyword);
+                    orderList = await rentOrders
                     .Include(o => o.rentals.Where(r => r.valid == 1 && (r.appending == null || (r.appending == false && r.append_commit_time != null)))).ThenInclude(r => r.details.Where(d => d.valid == 1)).ThenInclude(d => d.discounts.Where(d => d.valid == 1 && d.sub_biz_type == "日租金"))
                     .Include(o => o.rentals.Where(r => r.valid == 1 && (r.appending == null || (r.appending == false && r.append_commit_time != null)))).ThenInclude(r => r.discounts.Where(d => d.valid == 1 && d.biz_type == "租赁"))
                     .Include(o => o.rentals.Where(r => r.valid == 1 && (r.appending == null || (r.appending == false && r.append_commit_time != null)))).ThenInclude(r => r.rentItems.Where(r => r.valid == 1))
@@ -279,18 +300,38 @@ namespace SnowmeetApi.Controllers
                     //orderList = orderList.Where(o =>  ((o.retails.Any(r => r.retail_type == retailType) || retailType == null) )).ToList();
                     break;
                 case "养护":
-                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order.WhereCustomerCellMayEndWith(cell).Where(o => (rawStartDate == null || o.biz_date.Date >= ((DateTime)rawStartDate).Date)
-                            && (rawEndDate == null || o.biz_date.Date <= ((DateTime)rawEndDate).Date)
-                            && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
-                            && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
-                            && (allShops || shopList.Contains(o.shop.Trim()))
-                            && (type == null || o.type.Trim().Equals(type.Trim()) || (brandId != null && o.type == InternalCareRules.OrderType))
-                            && o.valid == 1 && (orderId == null || o.id == orderId)
-                            && (brandId == null || o.cares.Any(c => c.valid == 1 && !c.is_cancel && c.brand_id == brandId))
-                            && (isSummerCare == null || (o.cares.Any(c => (c.biz_type == "非雪季养护")) == isSummerCare))
-                            && (useCard == null || (useCard == (o.cares.Any(c => (c.valid == 1 && c.use_card == true))
-                                || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid))))
-                            )
+                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order
+                        .WhereCustomerCellMayEndWith(cell)
+                        .Where(o => o.valid == 1)
+                        .Where(o => brandId != null ? (o.type == "养护" || o.type == InternalCareRules.OrderType) : o.type == "养护")
+                        .WhereBizDateInRange(rawStartDate, rawEndDate);
+                    if (memberId != null) careOrders = careOrders.Where(o => o.member_id == memberId);
+                    if (staffId != null) careOrders = careOrders.Where(o => o.staff_id == staffId);
+                    if (orderId != null) careOrders = careOrders.Where(o => o.id == orderId);
+                    if (payOption != null)
+                    {
+                        string payOpt = payOption.Trim();
+                        careOrders = careOrders.Where(o => o.pay_option == payOpt);
+                    }
+                    if (!allShops) careOrders = careOrders.Where(o => shopList.Contains(o.shop));
+                    if (brandId != null)
+                    {
+                        int bid = brandId.Value;
+                        careOrders = careOrders.Where(o => o.cares.Any(c => c.valid == 1 && !c.is_cancel && c.brand_id == bid));
+                    }
+                    if (isSummerCare != null)
+                    {
+                        bool summer = isSummerCare.Value;
+                        careOrders = careOrders.Where(o => o.cares.Any(c => c.biz_type == "非雪季养护") == summer);
+                    }
+                    if (useCard != null)
+                    {
+                        bool wantCard = useCard.Value;
+                        careOrders = careOrders.Where(o => (o.cares.Any(c => c.valid == 1 && c.use_card == true)
+                            || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid)) == wantCard);
+                    }
+                    careOrders = careOrders
+                        .WhereCommonOrderFilters("养护", isTest, isPackage, isEntertain, haveDiscount, haveWarranty, hasDeposit, keyword)
                         .Include(o => o.cares.Where(c => c.valid == 1)).ThenInclude(c => c.tasks.Where(t => t.valid == 1).OrderBy(t => t.sort))
                         .Include(o => o.cares.Where(c => c.valid == 1)).ThenInclude(c => c.careImages).ThenInclude(i => i.image)
                         .Include(o => o.payments).ThenInclude(p => p.staff)
@@ -1348,7 +1389,7 @@ namespace SnowmeetApi.Controllers
             }
             List<SnowmeetApi.Models.Order> orders = await GetCommonOrders(orderId, shop, null, null, type, startDate, endDate, payOption,
                 isTest, isEntertain, isPackage, isOnCredit, haveDiscount, status, null, null, haveWarranty, retailType, keyword, isSummerCare,
-                rentCategoryId, rentItemName, useCard, cell, rentStatus, hasRetailFilter, crossShopOnly, brandId: brandId);
+                rentCategoryId, rentItemName, useCard, cell, rentStatus, hasRetailFilter, crossShopOnly, brandId: brandId, hasDeposit: hasDeposit);
             List<SnowmeetApi.Models.Order> filtered = OrderQueryRules.FilterByCustomerCellSuffix(orders, cell);
             // 与订单列表的「储值」标签保持同一口径，并在分页及全结果汇总之前筛选。
             if (hasDeposit != null)

@@ -112,6 +112,11 @@ namespace SnowmeetApi.Data
             modelBuilder.Entity<MemberEquipment>().HasIndex(x => new { x.member_id, x.valid, x.id }).HasDatabaseName("IX_member_equipment_member_valid");
             modelBuilder.Entity<Order>().Property(x => x.order_source).HasColumnType("varchar(32)");
             modelBuilder.Entity<Order>().Property(x => x.source_order_no).HasColumnType("varchar(128)");
+            modelBuilder.Entity<Order>().Property(x => x.type).IsUnicode(false);
+            modelBuilder.Entity<Order>().Property(x => x.shop).IsUnicode(false);
+            modelBuilder.Entity<Order>().Property(x => x.pay_option).IsUnicode(false);
+            modelBuilder.Entity<OrderPayment>().Property(x => x.pay_method).IsUnicode(false);
+            modelBuilder.Entity<OrderPayment>().Property(x => x.status).IsUnicode(false);
             modelBuilder.Entity<MaintainLive>().HasKey(c => c.id);
             //modelBuilder.Entity<Brand>().HasNoKey();
             modelBuilder.Entity<Models.Users.UnionId>().HasKey(u => new { u.union_id, u.open_id });
