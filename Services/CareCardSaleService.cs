@@ -730,7 +730,7 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
     }
 
     // 调用方须把取消标记、任务状态与本方法置于同一事务，避免“返了次数但取消失败”。
-    public static async Task ReverseCareUseAsync(ApplicationDBContext db, Care care, int staffId, string reason)
+    public static async Task ReverseCareUseAsync(ApplicationDBContext db, Care care, int? staffId, string reason)
     {
         await LockAsync(db, "care-card-order:" + care.order_id);
         var usages = await db.punchCardUsed.AsTracking().Where(u => u.biz_type == "养护" && u.biz_id == care.id && u.valid).ToListAsync();

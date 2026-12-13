@@ -68,6 +68,18 @@ public class CardOrderRefundTests
     }
 
     [Fact]
+    public async Task 本单卡已用于本单但养护工序开始后仍不能整单退款()
+    {
+        await using var f = await Fixture.Create();
+        f.Db.care.Add(new Care { id = 51, order_id = 10, valid = 1, equipment = "双板", use_card = true, card_id = 31 });
+        f.Db.careTask.Add(new CareTask { care_id = 51, task_name = "修刃", status = "已开始" });
+        f.Db.punchCardUsed.Add(new PunchCardUsed { card_id = 31, order_id = 10, biz_type = "养护", biz_id = 51, punch_count = 1, valid = true });
+        await f.Db.punchCard.Where(c => c.id == 31).ExecuteUpdateAsync(s => s.SetProperty(c => c.punches, 1));
+        await f.Db.SaveChangesAsync();
+        Assert.False((await CardOrderRefundEligibility.EvaluateAsync(f.Db, 10)).CanRefund);
+    }
+
+    [Fact]
     public async Task 必须按全部支付金额退款_部分金额不冻结卡()
     {
         await using var f = await Fixture.Create();

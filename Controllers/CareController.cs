@@ -146,7 +146,7 @@ namespace SnowmeetApi.Controllers
             c.tasks = await _db.careTask
                 .Include(t => t.staff)
                 .Include(t => t.terminateStaff)
-                .Where(t => t.care_id == c.id).OrderBy(t => t.id).AsNoTracking().ToListAsync();
+                .Where(t => t.care_id == c.id && t.valid == 1).OrderBy(t => t.id).AsNoTracking().ToListAsync();
             if (c.order.member != null)
             {
                 await _db.member.Entry(c.order.member).Collection(m => m.memberSocialAccounts).LoadAsync();
@@ -1670,12 +1670,12 @@ namespace SnowmeetApi.Controllers
                 where t.id == taskId && t.valid == 1 select c.order_id).FirstOrDefaultAsync();
             var internalCareId = await (from t in _db.careTask join c in _db.care on t.care_id equals c.id
                 where t.id == taskId && t.valid == 1 && c.biz_type == InternalCareRules.OrderType select (int?)c.id).FirstOrDefaultAsync();
-            await using var cancelTransaction = (isCancel || internalCareId != null) && _db.Database.CurrentTransaction == null
+            await using var cancelTransaction = (isCancel || internalCareId != null || taskOrderId != null) && _db.Database.CurrentTransaction == null
                 ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
             CareTask? careTask = null;
             try
             {
-                if (isCancel) await CareCardSaleService.LockAsync(_db, "care-card-order:" + taskOrderId);
+                if (taskOrderId != null) await CareCardSaleService.LockAsync(_db, "care-card-order:" + taskOrderId);
                 if (internalCareId != null)
                 {
                     await CareCardSaleService.LockAsync(_db, "internal-care-task:" + internalCareId);
@@ -1684,6 +1684,14 @@ namespace SnowmeetApi.Controllers
                 }
                 careTask = await _db.careTask.Where(t => t.id == taskId && t.valid == 1).AsTracking().FirstOrDefaultAsync();
                 if (careTask == null) return Ok(new ApiResult<Care?> { code = 1, message = "未找到养护任务", data = null });
+                if (taskOrderId != null && (careTask.task_name ?? "").Trim() != "安全检查"
+                    && await _db.cardOrderRefundBatch.AsNoTracking().AnyAsync(b => b.order_id == taskOrderId && b.status == "processing"))
+                {
+                    var history = await (from t in _db.careTask.AsNoTracking() join c in _db.care.AsNoTracking() on t.care_id equals c.id
+                        where c.order_id == taskOrderId && c.valid == 1 select t).ToListAsync();
+                    if (CareRefundClosureService.HasOnlySafetyWork(history))
+                        return Ok(new ApiResult<Care?> { code = 1, message = "退款处理中，请等待退款结果后再操作", data = null });
+                }
 
                 // 改过修刃角度、标签还没重新打印：不能开始修刃（标签上印的角度是错的）。只拦「开始」，已开始的照常结束。
                 if (status == "已开始" && careTask.task_name == CareEdgeLabelRules.EdgeTaskName)
@@ -1728,7 +1736,7 @@ namespace SnowmeetApi.Controllers
                                 {
                                     await CareCardSaleService.ReverseCareUseAsync(_db, careCancel, staff.id,
                                         cancelReason == null ? "" : Util.UrlDecode(cancelReason));
-                                    await ReverseCareTicketsAsync(careCancel, staff.id, scene,
+                                    await ReverseCareTicketsAsync(_db, careCancel, staff.id, scene,
                                         cancelReason == null ? "" : Util.UrlDecode(cancelReason));
                                     // 学员卡：卡可重复使用，取消只是把这一件的使用记录置为已反向，不影响卡本身
                                     await new CoachPricingService(_db).ReverseUseAsync("养护", careCancel.id, 0,
@@ -1745,19 +1753,22 @@ namespace SnowmeetApi.Controllers
                             }
                             else
                             {
-                                try
+                                bool refundReturn = taskOrderId != null && await CareRefundClosureService.IsRefundClosedAsync(_db, taskOrderId.Value);
+                                if (!refundReturn)
                                 {
-                                    TicketController _tHelper = new TicketController(_db, _config);
-                                    Care careFinish = await _db.care.Where(c => c.id == careTask.care_id).AsNoTracking().FirstOrDefaultAsync();
-                                    Models.Order order = await _db.order.Where(o => o.id == careFinish.order_id).AsNoTracking().FirstOrDefaultAsync();
-                                    await _tHelper.CreateTicket(16, order.member_id, staff.id, "养护完成赠送", "养护", careFinish.id, true, DateTime.Now, null);
+                                    try
+                                    {
+                                        TicketController _tHelper = new TicketController(_db, _config);
+                                        Care careFinish = await _db.care.Where(c => c.id == careTask.care_id).AsNoTracking().FirstOrDefaultAsync();
+                                        Models.Order order = await _db.order.Where(o => o.id == careFinish.order_id).AsNoTracking().FirstOrDefaultAsync();
+                                        await _tHelper.CreateTicket(16, order.member_id, staff.id, "养护完成赠送", "养护", careFinish.id, true, DateTime.Now, null);
+                                    }
+                                    catch
+                                    {
+                                    }
+                                    // 封板的装备：取板后再给顾客发一张开板刮蜡券。
+                                    await GrantSealBoardTicketAsync(careTask.care_id, staff.id);
                                 }
-                                catch
-                                {
-
-                                }
-                                // 封板的装备：取板后再给顾客发一张开板刮蜡券（与上面的完成赠券互不影响，各发各的）
-                                await GrantSealBoardTicketAsync(careTask.care_id, staff.id);
                             }
                         }
                         break;
@@ -1851,13 +1862,13 @@ namespace SnowmeetApi.Controllers
                 Console.WriteLine("封板取板发开板刮蜡券失败 care=" + careId + "：" + ex);
             }
         }
-        private async Task ReverseCareTicketsAsync(Care care, int staffId, string scene, string reason)
+        internal static async Task ReverseCareTicketsAsync(ApplicationDBContext db, Care care, int? staffId, string scene, string reason)
         {
             int? generatedTemplate = care.biz_type == "非雪季养护" && care.order_id != null
                 ? care.summer switch { "now" => 17, "later" => 18, _ => (int?)null }
                 : null;
             string? selectedCode = string.IsNullOrWhiteSpace(care.ticket_code) ? null : care.ticket_code;
-            var tickets = await _db.ticket.AsTracking().Where(t => t.used == 1 && t.biz_type == "养护" && t.biz_id == care.id
+            var tickets = await db.ticket.AsTracking().Where(t => t.used == 1 && t.biz_type == "养护" && t.biz_id == care.id
                 && ((selectedCode != null && t.code == selectedCode)
                     || (generatedTemplate != null && t.template_id == generatedTemplate && t.order_id == care.order_id)))
                 .ToListAsync();
@@ -1866,7 +1877,7 @@ namespace SnowmeetApi.Controllers
                 string previousUse = ticket.used_time?.ToString("yyyy-MM-dd HH:mm:ss") ?? "未记录";
                 ticket.used = 0;
                 ticket.used_time = null;
-                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("ticket", "used", 0, scene, ticket.member_id, staffId,
+                db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("ticket", "used", 0, scene, ticket.member_id, staffId,
                     "1", "0", $"取消养护退券；code={ticket.code}；order={care.order_id}；care={care.id}；原使用时间={previousUse}；原因={reason}"));
             }
         }
@@ -1938,9 +1949,11 @@ namespace SnowmeetApi.Controllers
                 });
             }
             CareTask finishTask = care.tasks.Where(t => t.task_name == "发板" && t.valid == 1).FirstOrDefault();
-            await SetTaskStatus(finishTask.id, "已完成", "验证码", sessionKey, sessionType,
+            var finishResult = await SetTaskStatus(finishTask.id, "已完成", "验证码", sessionKey, sessionType,
                 null, null, null, isCancel, cancelReason);
-            care = await _db.care.Where(c => c.id == careId).Include(c => c.tasks).AsNoTracking().FirstOrDefaultAsync();
+            if (finishResult.Result is OkObjectResult { Value: ApiResult<Care?> result } && result.code != 0)
+                return finishResult;
+            care = await _db.care.Where(c => c.id == careId).Include(c => c.tasks.Where(t => t.valid == 1)).AsNoTracking().FirstOrDefaultAsync();
             if (care != null && care.order_id != null && !isCancel)
             {
                 var voucherService = new FoodVoucherService(_db, _config, _http);

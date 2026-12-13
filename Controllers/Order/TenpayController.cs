@@ -594,6 +594,29 @@ namespace SnowmeetApi.Controllers
                         await _orderPaymentHelper.SetPaymentRefundSuccess(payment.id, refund.id);
                     return;
                 }
+                // 养护退款成功状态与自动关单、退券返次同一事务；失败时状态回滚，微信回调或主动查询可重试。
+                if (sideEffects && await _db.order.AsNoTracking().AnyAsync(o => o.id == payment.order_id && o.type == "养护"))
+                {
+                    await using var careTx = _db.Database.CurrentTransaction == null
+                        ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+                    try
+                    {
+                        await SnowmeetApi.Services.CareCardSaleService.LockAsync(_db, "care-card-order:" + payment.order_id);
+                        await _db.orderPaymentRefund.Where(r => r.id == refund.id && r.state == 0)
+                            .ExecuteUpdateAsync(s => s.SetProperty(r => r.state, 1)
+                                .SetProperty(r => r.memo, transactionId ?? "")
+                                .SetProperty(r => r.TransactionId, (transactionId ?? "").Trim())
+                                .SetProperty(r => r.update_date, DateTime.Now));
+                        await new SnowmeetApi.Services.CareRefundClosureService(_db).TryApplyAsync(payment.order_id);
+                        if (careTx != null) await careTx.CommitAsync();
+                    }
+                    catch
+                    {
+                        if (careTx != null) { await careTx.RollbackAsync(); _db.ChangeTracker.Clear(); }
+                        throw;
+                    }
+                    return;
+                }
                 int currentState = await _db.orderPaymentRefund.AsNoTracking()
                     .Where(r => r.id == refund.id).Select(r => r.state).FirstOrDefaultAsync();
                 if (currentState == 1)

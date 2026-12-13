@@ -646,6 +646,8 @@ namespace SnowmeetApi.Controllers.Order
                     await _context.SaveChangesAsync();
                     break;
             }
+            if (refund.state == 1)
+                await new SnowmeetApi.Services.CareRefundClosureService(_context).TryApplyAsync(payment.order_id, staffId);
             //refund.oper = "";
             return refund;
 
@@ -675,7 +677,11 @@ namespace SnowmeetApi.Controllers.Order
             }
             
             
-            if (orderType.Trim().Equals("雪票"))
+            if (orderType.Trim().Equals("养护"))
+            {
+                await new SnowmeetApi.Services.CareRefundClosureService(_context).TryApplyAsync(payment.order_id);
+            }
+            else if (orderType.Trim().Equals("雪票"))
             {
                 SkiPassController _skipassHelper = new SkiPassController(_context, _originConfig, _httpContextAccessor);
                 await _skipassHelper.RefundCallBack(paymentId, refundId);

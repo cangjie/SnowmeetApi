@@ -3727,6 +3727,8 @@ namespace SnowmeetApi.Controllers
                 order.grantedCoupons = order.foodVoucher?.coupons ?? new List<GrantedCouponSummary>();
             }
 
+            if (order.type == "养护" && await new CareRefundClosureService(_db).TryApplyAsync(orderId, staff?.id))
+                order = await GetOrder(orderId);
             return new ApiResult<Models.Order?>() { code = 0, message = "", data = order };
         }
 

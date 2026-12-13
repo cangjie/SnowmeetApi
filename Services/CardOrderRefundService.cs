@@ -221,6 +221,7 @@ public sealed class CardOrderRefundService(ApplicationDBContext db)
         batch.status = allSucceeded ? "succeeded" : "failed";
         batch.update_date = DateTime.Now;
         await db.SaveChangesAsync();
+        if (allSucceeded) await new CareRefundClosureService(db).TryApplyAsync(batch.order_id);
         await tx.CommitAsync();
     }
 }
