@@ -17,6 +17,22 @@ namespace SnowmeetApi.Helpers
             return orders.Where(order => order.customerCell.EndsWith(normalized, StringComparison.Ordinal)).ToList();
         }
 
+        // 按顾客手机尾号先在数据库里缩小范围（租赁、零售、养护列表）。条件直接写进主查询：试过先查订单号再 Contains，
+        // 匹配几百单的尾号要十几秒。
+        // 条件只能比 Order.customerCell 宽或相等，最终结果仍由 FilterByCustomerCellSuffix 决定：
+        // 订单有联系电话只看联系电话；没有才看会员的手机号、联系号码。
+        public static IQueryable<Order> WhereCustomerCellMayEndWith(this IQueryable<Order> orders, string? cellSuffix)
+        {
+            string? tail = string.IsNullOrWhiteSpace(cellSuffix) ? null : cellSuffix.Trim();
+            if (tail == null)
+            {
+                return orders;
+            }
+            return orders.Where(o => (o.contact_num != null && o.contact_num.EndsWith(tail))
+                || (o.contact_num == null && o.member.memberSocialAccounts.Any(a => a.valid == 1
+                    && (a.type.Trim() == "cell" || a.type.Trim() == "contact") && a.num.Trim().EndsWith(tail))));
+        }
+
         // 顾客自助购买次卡/季卡下单时，零售明细的 retail_type = 商品类目 biz_type + "卡类"（RentController.PlaceMyPunchCardOrder）
         private static readonly string[] SelfServiceCardRetailTypes = { "租赁卡类", "养护卡类" };
 

@@ -215,7 +215,7 @@ namespace SnowmeetApi.Controllers
                     {
                         father = await _db.rentCategory.Where(r => r.id == rentCategoryId).AsNoTracking().FirstOrDefaultAsync();
                     }
-                    orderList = await _db.order.Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
+                    orderList = await _db.order.WhereCustomerCellMayEndWith(cell).Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
                         && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
                         && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
                         && ((!crossShopOnly && (allShops || shopList.Contains(o.shop.Trim())))
@@ -258,7 +258,7 @@ namespace SnowmeetApi.Controllers
                     .OrderByDescending(o => o.id).AsSplitQuery().AsNoTracking().ToListAsync();
                     break;
                 case "零售":
-                    orderList = await _db.order.Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
+                    orderList = await _db.order.WhereCustomerCellMayEndWith(cell).Where(o => (o.biz_date.Date >= ((DateTime)startDate).Date && o.biz_date.Date <= ((DateTime)endDate).Date)
                         && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
                         && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
                         && (allShops || shopList.Contains(o.shop.Trim()))
@@ -279,7 +279,7 @@ namespace SnowmeetApi.Controllers
                     //orderList = orderList.Where(o =>  ((o.retails.Any(r => r.retail_type == retailType) || retailType == null) )).ToList();
                     break;
                 case "养护":
-                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order.Where(o => (rawStartDate == null || o.biz_date.Date >= ((DateTime)rawStartDate).Date)
+                    IQueryable<SnowmeetApi.Models.Order> careOrders = _db.order.WhereCustomerCellMayEndWith(cell).Where(o => (rawStartDate == null || o.biz_date.Date >= ((DateTime)rawStartDate).Date)
                             && (rawEndDate == null || o.biz_date.Date <= ((DateTime)rawEndDate).Date)
                             && (memberId == null || o.member_id == memberId) && (staffId == null || o.staff_id == staffId)
                             && (payOption == null || o.pay_option.Trim().Equals(payOption.Trim()))
@@ -290,7 +290,6 @@ namespace SnowmeetApi.Controllers
                             && (isSummerCare == null || (o.cares.Any(c => (c.biz_type == "非雪季养护")) == isSummerCare))
                             && (useCard == null || (useCard == (o.cares.Any(c => (c.valid == 1 && c.use_card == true))
                                 || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid))))
-                            && (cell == null || (o.member.memberSocialAccounts.Any(msa => msa.type.Trim().Equals("cell") && msa.num.EndsWith(cell)) ))
                             )
                         .Include(o => o.cares.Where(c => c.valid == 1)).ThenInclude(c => c.tasks.Where(t => t.valid == 1).OrderBy(t => t.sort))
                         .Include(o => o.cares.Where(c => c.valid == 1)).ThenInclude(c => c.careImages).ThenInclude(i => i.image)
