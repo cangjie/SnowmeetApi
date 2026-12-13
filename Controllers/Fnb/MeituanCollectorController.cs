@@ -81,11 +81,11 @@ namespace SnowmeetApi.Controllers.Fnb
         }
 
         [HttpPost]
-        public async Task<ActionResult<ApiResult<object?>>> TriggerToday(string? sessionKey = null, bool force = false, bool wait = false)
+        public async Task<ActionResult<ApiResult<object?>>> TriggerToday(string? sessionKey = null, bool force = false, bool wait = false, bool fullDay = false)
         {
             if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
-            var res = await _trigger.TriggerTodayAsync(force: force, wait: wait, ct: ct);
+            var res = await _trigger.TriggerTodayAsync(force: force, wait: wait, ct: ct, fullDay: fullDay);
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
         }
 

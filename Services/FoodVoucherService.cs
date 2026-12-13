@@ -19,6 +19,12 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
 {
     private const string MarkerTable = "food_voucher_event";
     private const string ActivationField = "activation";
+    private static readonly string[] DistributorGrantChannels =
+    {
+        CoachPlatform.CoachCouponQuotaService.Channel,
+        CoachPlatform.CoachCouponMakerService.Channel,
+        CoachPlatform.CoachAdminService.CouponChannel
+    };
     private static readonly SemaphoreSlim[] Gates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
     public async Task<bool> TryGrantForRefundAsync(int refundId, DateTime eventTime)
@@ -246,9 +252,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             granted.coupons = coupons;
             return granted;
         }
-        // 会员以前已获赠过餐券时，本订单不会再发券，也不应显示等待发券。
+        // 会员以前已获赠过餐券（不含分销商发放）时，本订单不会再发券，也不应显示等待发券。
         if (order.member_id != null && await db.ticket.AsNoTracking().AnyAsync(t =>
-            t.template_id == FoodVoucherRules.TemplateId && t.member_id == order.member_id))
+            t.template_id == FoodVoucherRules.TemplateId && t.member_id == order.member_id
+            && (t.channel == null || !DistributorGrantChannels.Contains(t.channel))))
             return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
         if (order.type == "租赁" && order.valid == 1 && order.member_id != null)
         {
@@ -472,7 +479,8 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             bool granted = false;
             if (eligible && order?.member_id != null && await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)
                 && !await db.ticket.AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId
-                    && (t.order_id == orderId || t.member_id == order.member_id)))
+                    && (t.order_id == orderId || (t.member_id == order.member_id
+                        && (t.channel == null || !DistributorGrantChannels.Contains(t.channel))))))
             {
                 var template = await db.ticketTemplate.AsNoTracking().SingleOrDefaultAsync(t => t.id == FoodVoucherRules.TemplateId && t.valid == 1);
                 if (template == null || template.name.Trim() != "多呆一会儿吧餐券" || (template.biz_type ?? "").Trim() != "餐饮")

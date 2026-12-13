@@ -111,6 +111,7 @@ public sealed class RestaurantOrderService(ApplicationDBContext db)
             if (additional.Count > 0)
                 saved.restaurantLines = await db.restaurantOrder.AsNoTracking().Where(x => x.order_id == saved.id && ids.Contains(x.request_id)).OrderByDescending(x => x.is_original).ThenBy(x => x.id).ToListAsync();
             await tx.CommitAsync();
+            Fnb.MeituanOffHoursSyncJob.Notify();
             return saved;
         }
         if (additional.Count > 0 && await db.restaurantOrder.AnyAsync(x => ids.Contains(x.request_id)))

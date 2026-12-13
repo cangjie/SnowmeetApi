@@ -57,9 +57,9 @@ namespace SnowmeetApi.Services.Fnb
             }
         }
 
-        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default, TimeSpan? timeout = null)
+        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default, TimeSpan? timeout = null, bool fullDay = false)
         {
-            string qs = $"wait={(wait ? "1" : "0")}&force={(force ? "1" : "0")}";
+            string qs = $"wait={(wait ? "1" : "0")}&force={(force ? "1" : "0")}" + (fullDay ? "&full_day=1" : "");
             TimeSpan actualTimeout = timeout ?? (wait ? TimeSpan.FromSeconds(250) : TimeSpan.FromSeconds(15));
             return SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", actualTimeout, ct);
         }

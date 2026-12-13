@@ -12,7 +12,7 @@ namespace SnowmeetApi.Services;
 
 /// <summary>
 /// 多呆餐券（模板 24）在餐饮订单上的核销。券换的是指定菜品或饮品，不抵现金。
-/// 核销跟着餐饮明细走：一条明细可以核销多张，每个持券人在一单里最多一张。
+/// 核销跟着餐饮明细走：一条明细可以核销多张，核销环节不限同一持券人在本单核销张数（限领仅在租赁/养护自动发券环节控制）。
 /// 关联记在 discount 表：amount = 0、ticket_code、order_id、biz_type =「餐饮券」、sub_biz_type =「餐饮明细」、
 /// sub_biz_id = 明细编号、member_id = 持券人、staff_id = 经办人、memo = 兑换的菜品。
 /// biz_id 必须留空：租赁等业务按 biz_id 取减免，填了会串到别的单上。
@@ -67,14 +67,20 @@ public sealed class RestaurantVoucherService(ApplicationDBContext db)
         var state = new State { blockReason = BlockReason(order) };
         state.canRedeem = state.blockReason.Length == 0;
 
-        // 本单会员自己名下还能用的券；他在本单已经核销过一张就不再列出。
+        // 本单会员自己名下还能用的餐饮券；核销环节不限张数，剩余可用券全部列出。
         var available = new List<Ticket>();
-        if (state.canRedeem && order.member_id != null && rows.All(r => r.member_id != order.member_id))
+        if (state.canRedeem && order.member_id != null)
         {
             var today = DateTime.Today;
             var tomorrow = today.AddDays(1);
+            var foodTemplateIds = await db.ticketTemplate.AsNoTracking()
+                .Where(tpl => tpl.biz_type == "餐饮")
+                .Select(tpl => tpl.id)
+                .ToListAsync();
+            if (!foodTemplateIds.Contains(FoodVoucherRules.TemplateId))
+                foodTemplateIds.Add(FoodVoucherRules.TemplateId);
             available = await db.ticket.AsNoTracking()
-                .Where(t => t.member_id == order.member_id && t.template_id == FoodVoucherRules.TemplateId
+                .Where(t => t.member_id == order.member_id && foodTemplateIds.Contains(t.template_id)
                     && t.valid == 1 && t.is_active == 1 && t.used == 0 && t.shared != 1
                     && (t.expire_date == null || t.expire_date >= today)
                     && (t.start_date == null || t.start_date < tomorrow))
@@ -125,7 +131,7 @@ public sealed class RestaurantVoucherService(ApplicationDBContext db)
     {
         var note = (memo ?? "").Trim();
         if (note.Length > 100) throw new InvalidOperationException("兑换内容不能超过100字");
-        // 按订单排队（和改、删明细同一把锁）：「每人一单一张」和「明细还在」的检查与写入之间不能插进别的操作。
+        // 按订单排队（和改、删明细同一把锁）：「明细还在」和券状态检查与写入之间不能插进别的操作。
         await RentAppendOrderLock.Run(db, orderId, async () =>
         {
             await using var tx = await db.Database.BeginTransactionAsync();
@@ -232,7 +238,9 @@ public sealed class RestaurantVoucherService(ApplicationDBContext db)
 
     private async Task<string> RefuseReasonAsync(int orderId, Ticket ticket)
     {
-        if (ticket.template_id != FoodVoucherRules.TemplateId) return "这不是多呆餐券";
+        bool isFoodVoucher = ticket.template_id == FoodVoucherRules.TemplateId
+            || await db.ticketTemplate.AsNoTracking().AnyAsync(tpl => tpl.id == ticket.template_id && tpl.biz_type == "餐饮");
+        if (!isFoodVoucher) return "这不是多呆餐券";
         if (ticket.valid != 1) return "这张券已作废";
         if (ticket.used != 0) return "这张券已经使用过";
         if (ticket.is_active != 1) return "这张券还没有激活";
@@ -240,8 +248,6 @@ public sealed class RestaurantVoucherService(ApplicationDBContext db)
         if (ticket.expire_date != null && ticket.expire_date.Value.Date < DateTime.Today) return "这张券已过期";
         if (ticket.start_date != null && ticket.start_date.Value.Date > DateTime.Today) return "这张券还没到可用日期";
         if (ticket.member_id == null) return "这张券没有持有人，不能核销";
-        if (await db.discount.AnyAsync(d => d.order_id == orderId && d.biz_type == DiscountType && d.valid == 1
-            && d.member_id == ticket.member_id)) return "这位持券人在本单已经核销过一张";
         return "";
     }
 

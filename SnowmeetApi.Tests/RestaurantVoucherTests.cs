@@ -106,7 +106,7 @@ public class RestaurantVoucherTests
     }
 
     [Fact]
-    public async Task OneLineTakesSeveralVouchersButEachHolderOnlyOnePerOrder()
+    public async Task OneLineTakesSeveralVouchersFromSameAndDifferentHolders()
     {
         await using var f = await CoachFixture.Create();
         var orderId = await NewOrder(f);
@@ -116,20 +116,39 @@ public class RestaurantVoucherTests
         await NewTicket(f, "100000003", Friend);
 
         Assert.Equal(0, (await Redeem(f, orderId, "100000001")).code);
-        // 同一个人的第二张，换一条明细也不行
-        var second = await AddLine(f, orderId);
-        foreach (var lineId in new[] { first, second })
-            Assert.Equal("这位持券人在本单已经核销过一张", (await Redeem(f, orderId, "100000002", lineId: lineId)).message);
-        Assert.Equal(0, (await Read(f, "100000002")).used);
-
-        // 另一位持券人的券可以核销在同一条明细上
-        Assert.Equal(0, (await Check(f, orderId, "100000003")).code);
-        var friend = await Redeem(f, orderId, "100000003");
-        Assert.Equal(0, friend.code);
-        Assert.Equal(new[] { first, first }, ((RestaurantVoucherService.State)friend.data!).redeemed.Select(r => r.lineId));
+        // 核销完第一张后，本人名下剩余可用券仍会列出，且同一明细可继续核销同一持券人的第二张
+        Assert.Equal("100000002", Assert.Single((await State(f, orderId)).memberVouchers).code);
+        Assert.Equal(0, (await Check(f, orderId, "100000002", first)).code);
+        Assert.Equal(0, (await Redeem(f, orderId, "100000002", lineId: first)).code);
         Assert.Empty((await State(f, orderId)).memberVouchers);
-        // 同一个人换一张订单可以用另一张
-        Assert.Equal(0, (await Redeem(f, await NewOrder(f), "100000002")).code);
+
+        // 另一位持券人的券也可以核销在同一条明细上
+        Assert.Equal(0, (await Check(f, orderId, "100000003", first)).code);
+        var friend = await Redeem(f, orderId, "100000003", lineId: first);
+        Assert.Equal(0, friend.code);
+        Assert.Equal(new[] { first, first, first }, ((RestaurantVoucherService.State)friend.data!).redeemed.Select(r => r.lineId));
+    }
+
+    [Fact]
+    public async Task AnyRestaurantTemplateAndDistributorVoucherCanBeRedeemedOnSameLine()
+    {
+        await using var f = await CoachFixture.Create();
+        var db = f.NewContext();
+        db.ticketTemplate.Add(new TicketTemplate { id = 999, name = "餐饮新品券", biz_type = "餐饮", valid = 1, hide = 0 });
+        await db.SaveChangesAsync();
+
+        var orderId = await NewOrder(f);
+        var first = await LineOf(f, orderId);
+        await NewTicket(f, "200000001", templateId: 999);
+        db = f.NewContext();
+        db.ticket.Add(new Ticket { code = "200000002", name = "多呆一会儿吧餐券", template_id = 24, member_id = Diner, open_id = "mini-" + Diner,
+            used = 0, valid = 1, is_active = 1, shared = 0, biz_type = "", channel = "分销商批次发放",
+            create_date = DateTime.Now, start_date = DateTime.Now.AddDays(-1), expire_date = DateTime.Now.AddDays(30) });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(0, (await Redeem(f, orderId, "200000001", lineId: first)).code);
+        Assert.Equal(0, (await Redeem(f, orderId, "200000002", lineId: first)).code);
+        Assert.Equal(2, (await State(f, orderId)).redeemed.Count(r => r.lineId == first));
     }
 
     [Fact]

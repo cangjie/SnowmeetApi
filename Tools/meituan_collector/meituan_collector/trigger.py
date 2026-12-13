@@ -136,6 +136,8 @@ class TriggerServer:
         self.last_trigger: dict[str, Any] | None = None
         self._pending = False
         self._pending_force = False
+        self._pending_full_day = False
+        self.last_popped_full_day = False
         self._waiters: list[asyncio.Future[dict[str, Any]]] = []
         self._server: asyncio.base_events.Server | None = None
 
@@ -148,11 +150,12 @@ class TriggerServer:
     def has_pending(self) -> bool:
         return self._pending
 
-    def queue(self, force: bool = False) -> asyncio.Future[dict[str, Any]]:
+    def queue(self, force: bool = False, full_day: bool = False) -> asyncio.Future[dict[str, Any]]:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending = True
         self._pending_force = self._pending_force or force
+        self._pending_full_day = self._pending_full_day or full_day
         self._waiters.append(fut)
         self.wakeup.set()
         return fut
@@ -160,11 +163,14 @@ class TriggerServer:
     def pop_pending(self) -> tuple[bool, bool, list[asyncio.Future[dict[str, Any]]]]:
         self.wakeup.clear()
         if not self._pending:
+            self.last_popped_full_day = False
             return False, False, []
         force = self._pending_force
+        self.last_popped_full_day = self._pending_full_day
         waiters = list(self._waiters)
         self._pending = False
         self._pending_force = False
+        self._pending_full_day = False
         self._waiters.clear()
         return True, force, waiters
 
@@ -281,12 +287,14 @@ class TriggerServer:
                     return
                 wait = _truthy(query.get("wait", ["0"])[0])
                 force = _truthy(query.get("force", ["0"])[0])
-                fut = self.queue(force=force)
+                full_day = _truthy(query.get("full_day", ["0"])[0])
+                fut = self.queue(force=force, full_day=full_day)
                 if not wait:
                     await self._send_json(writer, 202, {
                         "ok": True,
                         "status": "queued",
                         "force": force,
+                        "full_day": full_day,
                         "round_running": self.round_running,
                     })
                     return

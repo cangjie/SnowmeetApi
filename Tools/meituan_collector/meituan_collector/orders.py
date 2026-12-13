@@ -62,6 +62,7 @@ TIME_COLUMN = ".ant-time-picker-panel-select"
 # 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间框也设成前一天的这个时刻，
 # 不从 0:00 起把前一天上午、中午的单全查回来。
 ORDERS_FROM = (14, 0)
+OFF_HOURS_FROM = (4, 0)
 
 # 列表页地址与它发出的列表接口（2026-10-03 勘察所得）。
 LIST_PAGES = [
@@ -128,6 +129,13 @@ def orders_from(window_start: datetime) -> datetime:
     营业开始比它还早就从营业开始算。"""
     lead = window_start.replace(hour=ORDERS_FROM[0], minute=ORDERS_FROM[1], second=0, microsecond=0)
     return min(lead, window_start)
+
+
+def off_hours_start(now: datetime) -> datetime:
+    """非营业时段或 full_day 触发时，从最近一个 04:00 起算（当天 04:00 起；00:00～03:59 为昨天 04:00 起）。"""
+    if now.hour >= OFF_HOURS_FROM[0]:
+        return now.replace(hour=OFF_HOURS_FROM[0], minute=OFF_HOURS_FROM[1], second=0, microsecond=0)
+    return (now - timedelta(days=1)).replace(hour=OFF_HOURS_FROM[0], minute=OFF_HOURS_FROM[1], second=0, microsecond=0)
 
 
 def range_start_ms(day: date, start_time: tuple[int, int] | None) -> int:
@@ -344,13 +352,14 @@ class OrderCollector:
         self._failures = 0  # 详情、退款单打开失败的次数
 
     async def run_once(self, today_only: bool = False, force: bool = False,
-                       instore_only: bool = False, now: datetime | None = None) -> RoundResult:
+                       instore_only: bool = False, now: datetime | None = None,
+                       full_day: bool = False) -> RoundResult:
         """today_only：触发那一轮，只抓当前窗口，不复查前一晚、不做定时全量刷新。
         instore_only：只抓店内订单列表和详情，跳过外卖平台、外卖自营和退款单列表（触发那一轮用）。"""
         self.session.listeners.append(self._save_dictionaries)
         try:
             return await self._run_once(today_only=today_only, force_override=force, instore_only=instore_only,
-                                        now=now)
+                                        now=now, full_day=full_day)
         finally:
             self.session.listeners.remove(self._save_dictionaries)
 
@@ -358,7 +367,8 @@ class OrderCollector:
         return last is None or time.monotonic() - last >= minutes * 60
 
     async def _run_once(self, today_only: bool = False, force_override: bool = False,
-                        instore_only: bool = False, now: datetime | None = None) -> RoundResult:
+                        instore_only: bool = False, now: datetime | None = None,
+                        full_day: bool = False) -> RoundResult:
         result = RoundResult()
         now = now or datetime.now()
         start = self.config.window_start(now)
@@ -374,11 +384,16 @@ class OrderCollector:
             await self._check_window(prev_start, prev_end, True, result, now=now)
             self._mark_night_rechecked(start)
 
-        # 2. 当前窗口：最近一个营业开始时刻到现在下的单
-        if force:
-            log.info("本轮不看指纹，重抓窗口（%s 起）内所有订单的详情。", start.strftime("%m-%d %H:%M"))
-        await self._check_window(start, None, force, result, instore_only=instore_only, now=now,
-                                 collect_details=today_only)
+        # 2. 当前窗口：full_day=True 时从最近一个 04:00 起算；否则按营业时段 14:00 起算
+        if full_day:
+            window_begin = off_hours_start(now)
+            await self._check_window(window_begin, None, force, result, instore_only=instore_only, now=now,
+                                     collect_details=today_only)
+        else:
+            if force:
+                log.info("本轮不看指纹，重抓窗口（%s 起）内所有订单的详情。", start.strftime("%m-%d %H:%M"))
+            await self._check_window(start, None, force, result, instore_only=instore_only, now=now,
+                                     collect_details=today_only)
 
         if force and not today_only:
             self.last_full_refresh = time.monotonic()

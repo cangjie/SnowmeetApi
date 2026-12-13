@@ -29,12 +29,16 @@ PAUSE_LOGIN_CHECK_SECONDS = 60 * 60
 
 async def run_round(session: BrowserSession, orders: OrderCollector, force_dishes: bool = False,
                     dishes_only: bool = False, today_only: bool = False,
-                    force: bool = False, instore_only: bool = False) -> tuple[list[str], RoundResult | None]:
+                    force: bool = False, instore_only: bool = False,
+                    full_day: bool = False) -> tuple[list[str], RoundResult | None]:
     """在当前 session.page 上抓一轮：订单（含详情、退款）+ 当天还没抓过的菜品档案。"""
     warnings: list[str] = []
     round_result: RoundResult | None = None
     if not dishes_only:
-        r = await orders.run_once(today_only=today_only, force=force, instore_only=instore_only)
+        kwargs = {"today_only": today_only, "force": force, "instore_only": instore_only}
+        if full_day:
+            kwargs["full_day"] = True
+        r = await orders.run_once(**kwargs)
         round_result = r
         log.info("订单完成（%s）：列表共 %d 单，抓详情 %d 张，未变化跳过 %d 张，内容有变化 %d 张，退款单 %d 笔。%s",
                  "、".join(r.days + [f"补抓 {d}" for d in r.backfill_days]), r.orders, r.details_fetched,
@@ -120,15 +124,19 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
             if trigger is not None:
                 has_trig, trig_force, trig_waiters = trigger.pop_pending()
                 if has_trig:
-                    log.info("收到立即抓取的触发请求（force=%s），抓最近一个 %s 开始的营业时段（%02d:%02d 起下的）店内订单。",
-                             trig_force, config.active_hours.split("-")[0], *ORDERS_FROM)
+                    trig_full_day = trigger.last_popped_full_day
+                    if trig_full_day:
+                        log.info("收到全天补抓触发请求（force=%s），抓最近一个 04:00 起下的店内订单。", trig_force)
+                    else:
+                        log.info("收到立即抓取的触发请求（force=%s），抓最近一个 %s 开始的营业时段（%02d:%02d 起下的）店内订单。",
+                                 trig_force, config.active_hours.split("-")[0], *ORDERS_FROM)
                     trigger.round_running = True
                     try:
                         async with locks.holding_round(config.out):
                             # 触发那一轮只抓店内（用户 2026-12-11 定：外卖不需要）
                             summary = await _one_round(
                                 session, main, orders, state, today_only=True, force=trig_force, trigger=trigger,
-                                instore_only=True)
+                                instore_only=True, full_day=trig_full_day)
                     finally:
                         trigger.round_running = False
                         _sync_trigger_status(trigger, session, orders)
@@ -202,7 +210,8 @@ async def _pause_login_check(session: BrowserSession, main, trigger: TriggerServ
 
 async def _one_round(session: BrowserSession, main, orders: OrderCollector, state: RoundState,
                      today_only: bool = False, force: bool = False,
-                     trigger: TriggerServer | None = None, instore_only: bool = False) -> dict:
+                     trigger: TriggerServer | None = None, instore_only: bool = False,
+                     full_day: bool = False) -> dict:
     # 每轮在新标签页里抓，抓完关掉；主标签页留给人看和登录。
     tracing = session.config.trace_rounds
     work = await session.context.new_page()
@@ -210,8 +219,10 @@ async def _one_round(session: BrowserSession, main, orders: OrderCollector, stat
     try:
         if tracing:
             await session.context.tracing.start(screenshots=True, snapshots=True)
-        warnings, round_result = await run_round(session, orders, today_only=today_only, force=force,
-                                                 instore_only=instore_only)
+        rw_kwargs = {"today_only": today_only, "force": force, "instore_only": instore_only}
+        if full_day:
+            rw_kwargs["full_day"] = True
+        warnings, round_result = await run_round(session, orders, **rw_kwargs)
         if round_result is not None and session.config.server_token:
             sync_days = sorted(set(round_result.days + round_result.backfill_days))
             if sync_days:

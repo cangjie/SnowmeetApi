@@ -559,6 +559,30 @@ public class FoodVoucherTests
         Assert.Equal(care.orderId, Assert.Single(tickets).order_id);
     }
 
+    [Fact]
+    public async Task DistributorFoodVoucherDoesNotBlockRentalOrCareGrant()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        f.Db.ticket.Add(new Ticket
+        {
+            code = "DIST-FOOD-1", template_id = 24, name = "多呆一会儿吧餐券",
+            member_id = CoachFixture.StudentA, valid = 1, is_active = 1, used = 0,
+            channel = SnowmeetApi.Services.CoachPlatform.CoachCouponQuotaService.Channel,
+            expire_date = DateTime.Today.AddDays(30)
+        });
+        await f.Db.SaveChangesAsync();
+
+        var since = DateTime.Now.AddMinutes(-1);
+        var first = await CareEvent(f, DateTime.Now);
+        var second = await CareEvent(f, DateTime.Now);
+        Assert.True(await Service(f).ProcessAsync("care_paid", first.eventId, since));
+        Assert.False(await Service(f).ProcessAsync("care_paid", second.eventId, since));
+        var autoGranted = await f.NewContext().ticket
+            .Where(t => t.template_id == 24 && t.channel == "订单赠券")
+            .ToListAsync();
+        Assert.Equal(first.orderId, Assert.Single(autoGranted).order_id);
+    }
+
     private static Order Rental(string shop, double rent, double discount, double deposit = 500, double confirmedRefund = 0)
     {
         var payment = new OrderPayment { id = 10, status = "支付成功", pay_method = "微信支付", amount = deposit, valid = 1 };
