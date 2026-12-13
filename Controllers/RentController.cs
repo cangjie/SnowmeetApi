@@ -4954,6 +4954,15 @@ namespace SnowmeetApi.Controllers
             // 起租日没有价格预设时按价目表取价：套餐租赁取套餐价（package_id），没有再取分类价；单品取分类价。
             // 只取本店、有效的价目（和 ContinueRental 一致）。以前这里套餐和分类的条件写反了，
             // 套餐租赁在没有预设的日期（比如「延时租赁」起租日是明天）会取成分类价，甚至取不到价、不记第一天租金。
+            // 旗舰店单日统一按门市日场价；保留手工定价与多日租金重算的既有规则。
+            bool flagshipSingleDay = !manualPrice && rentType != "多日"
+                && ContinueRentRules.UsesMultiDayFromFirstDay(await ShopNameOfRentalAsync(rental));
+            if (flagshipSingleDay)
+            {
+                rentType = "日场";
+                scene = RentSceneRules.Shop;
+                price = null;
+            }
             RentPrice? rentPrice = await FindCatalogPriceAsync(rental, dayType, rentType, scene);
             if (rentPrice == null && price == null)
             {
@@ -4993,13 +5002,20 @@ namespace SnowmeetApi.Controllers
                 rental_date = date,
                 rent_item_id = null,
                 amount = (double)price,
-                memo = "",
+                memo = flagshipSingleDay ? ContinueRentRules.FlagshipSingleDayMemo : "",
                 staff_id = staffId,
                 valid = 1,
                 create_date = DateTime.Now
             };
             await _db.rentalDetail.AddAsync(detail);
             await _db.SaveChangesAsync();
+            if (flagshipSingleDay)
+            {
+                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("rental_detail", "单日基准", detail.id,
+                    ContinueRentRules.FlagshipSingleDayBaseline, null, staffId, null,
+                    detail.amount.ToString(System.Globalization.CultureInfo.InvariantCulture), "记录开单时门市日场价"));
+                await _db.SaveChangesAsync();
+            }
             if (discount > 0)
             {
                 Discount discountObj = new Discount()
@@ -5357,6 +5373,8 @@ namespace SnowmeetApi.Controllers
                     var rental = await _db.rental.AsTracking().FirstOrDefaultAsync(r => r.id == rentalId);
                     if (rental?.order_id == null) return Fail("未找到租赁商品");
                     var order = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == rental.order_id);
+                    if (ContinueRentRules.UsesMultiDayFromFirstDay(order?.shop))
+                        await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:rental-charge:" + rentalId);
                     if (order == null || order.type != "租赁" || order.valid != 1 || order.closed != 0
                         || order.create_date.Date != DateTime.Today || rental.valid != 1 || rental.settled != 0)
                         return Fail("仅当天创建且仍在租的订单可以修改起租时间");
@@ -5372,6 +5390,14 @@ namespace SnowmeetApi.Controllers
                         || await _db.rentalSeasonCardUse.AsNoTracking().AnyAsync(s => s.order_id == order.id && s.valid))
                         return Fail("订单已有退款或核销记录，无法自动重算，请先处理");
                     var rows = await _db.rentalDetail.AsTracking().Where(d => d.rental_id == rentalId && d.charge_type == "租金").ToListAsync();
+                    var automaticFutureDates = rows.Where(d => d.valid == 1 && d.rental_date.Date > DateTime.Today
+                        && d.memo == ContinueRentRules.SystemContinueMemo).Select(d => d.rental_date.Date).ToHashSet();
+                    bool preserveSingleDayBaseline = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop)
+                        && request.start.Date == DateTime.Today
+                        && rows.Count(d => d.valid == 1 && d.rental_date.Date <= DateTime.Today) == 1
+                        && rows.Any(d => d.valid == 1 && d.rental_date.Date == DateTime.Today)
+                        && automaticFutureDates.Count > 0
+                        && rows.Where(d => d.valid == 1 && d.rental_date.Date > DateTime.Today).All(d => automaticFutureDates.Contains(d.rental_date.Date));
                     var rowIds = rows.Select(d => d.id).ToList();
                     var discounts = await _db.discount.AsTracking().Where(d => d.biz_type == "租赁" && d.biz_id == rentalId
                         && d.valid == 1 && (d.sub_biz_type == "日租金" || d.sub_biz_id == null
@@ -5405,12 +5431,12 @@ namespace SnowmeetApi.Controllers
                         if (presets.Count(p => p.rent_date.Date == date) > 1) return Fail("存在重复价目，请先处理");
                         string dayType = presets.FirstOrDefault(p => p.rent_date.Date == date)?.day_type == "节假日"
                             ? "节假日" : date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
+                        bool flagshipSingleDay = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop) && chargeDays == 1 && date <= lastDay;
                         string rentType = date != request.start.Date || (chargeDays >= 2 && ContinueRentRules.UsesMultiDayFromFirstDay(order.shop))
                             ? "多日" : request.start.Date != DateTime.Today ? "日场"
                             : request.start.Hour >= 16 ? "夜场" : request.start.Hour >= 13 ? "下午场" : "日场";
-                        if (ContinueRentRules.UsesMultiDayFromFirstDay(order.shop) && chargeDays == 1
-                            && date <= lastDay && date != request.start.Date) rentType = "日场";
-                        string actualScene = priceScene;
+                        if (flagshipSingleDay) rentType = "日场";
+                        string actualScene = flagshipSingleDay ? RentSceneRules.Shop : priceScene;
                         var price = await FindCatalogPriceAsync(rental, dayType, rentType, actualScene);
                         if (price?.price == null && actualScene != RentSceneRules.Shop)
                         {
@@ -5425,6 +5451,13 @@ namespace SnowmeetApi.Controllers
                             { price = reserve; actualScene = RentSceneRules.Reserve; }
                         }
                         newPrices.Add((date, dayType, rentType, actualScene, price.price.Value));
+                    }
+                    RentPrice? singleDayBaseline = null;
+                    if (preserveSingleDayBaseline)
+                    {
+                        var dayType = newPrices.First(p => p.date == request.start.Date).dayType;
+                        singleDayBaseline = await FindCatalogPriceAsync(rental, dayType, "日场", RentSceneRules.Shop);
+                        if (singleDayBaseline?.price == null) return Fail("缺少门市日场价，无法重算");
                     }
                     var now = DateTime.Now;
                     foreach (var row in rows.Where(d => d.valid == 1))
@@ -5449,7 +5482,10 @@ namespace SnowmeetApi.Controllers
                         var preset = presets.FirstOrDefault(p => p.rent_date.Date == newPrice.date);
                         if (preset == null) { preset = new RentalPricePreset { rental_id = rentalId }; _db.rentalPricePreset.Add(preset); }
                         preset.rent_date = newPrice.date; preset.rent_type = newPrice.rentType; preset.day_type = newPrice.dayType;
-                        preset.scene = newPrice.scene; preset.price = newPrice.amount; preset.discount = 0; preset.manual = false; preset.update_date = now;
+                        // 首日实收门市价，但保留原先的价目选择供之后发生续租时使用。
+                        preset.scene = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop) && chargeDays == 1 && newPrice.date <= lastDay
+                            ? priceScene : newPrice.scene;
+                        preset.price = newPrice.amount; preset.discount = 0; preset.manual = false; preset.update_date = now;
                     }
                     string? previous = rental.start_date?.ToString("yyyy-MM-dd HH:mm:ss");
                     rental.start_date = request.start; rental.update_date = now;
@@ -5457,9 +5493,21 @@ namespace SnowmeetApi.Controllers
                         "修改起租时间", null, staff.id, previous, request.start.ToString("yyyy-MM-dd HH:mm:ss"), "修改起租时间并重算租金"));
                     await _db.SaveChangesAsync();
                     foreach (var newPrice in newPrices)
-                        if (newPrice.date <= lastDay && !waivedDates.Contains(newPrice.date)
-                            && await SetRentalDetailCore(rentalId, newPrice.date, staff.id) == null)
-                            throw new InvalidOperationException("无法生成新的租金明细");
+                    {
+                        if (newPrice.date > lastDay || waivedDates.Contains(newPrice.date)) continue;
+                        var created = await SetRentalDetailCore(rentalId, newPrice.date, staff.id);
+                        if (created == null) throw new InvalidOperationException("无法生成新的租金明细");
+                        if (preserveSingleDayBaseline && newPrice.date == request.start.Date)
+                        {
+                            created.memo = ContinueRentRules.FlagshipSingleDayMemo;
+                            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("rental_detail", "单日基准", created.id,
+                                ContinueRentRules.FlagshipSingleDayBaseline, null, staff.id, null,
+                                singleDayBaseline!.price.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), "修改起租时间后记录单日门市价"));
+                        }
+                        else if (preserveSingleDayBaseline && automaticFutureDates.Contains(newPrice.date))
+                            created.memo = ContinueRentRules.SystemContinueMemo;
+                    }
+                    await _db.SaveChangesAsync();
                     await transaction.CommitAsync();
                     return Ok(new ApiResult<Models.Rental?> { code = 0, data = await GetRental(rentalId) });
                 }
@@ -5784,6 +5832,8 @@ namespace SnowmeetApi.Controllers
                 if (rentItem.status == "已发放" && rentItem.noNeed != true)
                 {
                     newRental = (ActionResult<ApiResult<Models.Rental?>>)(await SetRentItemStatus(rentItem.id, "已归还", sessionKey, sessionType));
+                    if (newRental.Result is OkObjectResult ok && ok.Value is ApiResult<Models.Rental?> api && api.code != 0)
+                        return newRental;
                 }
             }
             return newRental;
@@ -5816,7 +5866,9 @@ namespace SnowmeetApi.Controllers
                             .AsNoTracking().FirstOrDefaultAsync();
                         if (await _db.rentCategory.AnyAsync(c => c.id == item.category_id && c.valid == 1 && c.code.IndexOf(fatherCategory.code) == 0 ))
                         {
-                            await SetRentItemStatus(item.id, "已归还", sessionKey, sessionType);
+                            var result = await SetRentItemStatus(item.id, "已归还", sessionKey, sessionType);
+                            if (result.Result is OkObjectResult ok && ok.Value is ApiResult<Models.Rental?> api && api.code != 0)
+                                return Ok(new ApiResult<Models.Order?> { code = api.code, message = api.message });
                         }
                     }
                     
@@ -5843,6 +5895,41 @@ namespace SnowmeetApi.Controllers
                     (item.rent_product_id == null && !item.noCode && _db.rentProduct.Any(product => product.id == board.rent_product_id
                         && product.category_id == item.category_id && product.barcode != null
                         && item.code != null && product.barcode.Trim() == item.code.Trim())))));
+            int? flagshipRentalId = status != "已归还" ? null : await (from item in _db.rentItem.AsNoTracking()
+                join rental in _db.rental.AsNoTracking() on item.rental_id equals rental.id
+                join order in _db.order.AsNoTracking() on rental.order_id equals order.id
+                where item.id == rentItemId && order.shop.Trim() == "崇礼旗舰店"
+                select (int?)rental.id).FirstOrDefaultAsync();
+            if (flagshipRentalId != null)
+            {
+                // 与夜间续租串行；归还、撤销提前续租及重算必须一起提交。
+                return await RentalBenefitRefundLock.Run(_db, async () =>
+                {
+                    await RentalChargeLock.WaitAsync();
+                    try
+                    {
+                        if (_db.Database.CurrentTransaction != null)
+                        {
+                            await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:rental-charge:" + flagshipRentalId.Value);
+                            if (trialBoard) await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:mini-ticket:issuance");
+                            return await SetRentItemStatusCore(rentItemId, status, sessionKey, sessionType);
+                        }
+                        await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+                        await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:rental-charge:" + flagshipRentalId.Value);
+                        if (trialBoard) await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:mini-ticket:issuance");
+                        var result = await SetRentItemStatusCore(rentItemId, status, sessionKey, sessionType);
+                        if (result.Result is OkObjectResult ok && ok.Value is ApiResult<Models.Rental?> api && api.code != 0)
+                        {
+                            await tx.RollbackAsync();
+                            _db.ChangeTracker.Clear();
+                            return result;
+                        }
+                        await tx.CommitAsync();
+                        return result;
+                    }
+                    finally { RentalChargeLock.Release(); }
+                });
+            }
             if (!trialBoard || (status != "已发放" && status != "已归还"))
                 return await SetRentItemStatusCore(rentItemId, status, sessionKey, sessionType);
             if (_db.Database.CurrentTransaction != null)
@@ -5924,6 +6011,17 @@ namespace SnowmeetApi.Controllers
             if (status == "已发放" && !rentItem.noCode && !resumingExistingRental
                 && await new RentProductAvailability(_db).IsBlockedForOpenRentalAsync(rentItem.rent_product_id, rentItem.code, DateTime.Now, DateTime.Now, rentItem.category_id))
                 return Ok(new ApiResult<Models.Rental?> { code = 1, message = "租赁物已被试滑预约，无法发放" });
+            if (status == "已归还" && rentItem.valid == 1 && !rentItem.noNeed && rentItem.status != "已归还")
+            {
+                var beforeReturn = await GetRental((int)rentItem.rental_id);
+                bool lastRequired = beforeReturn.rentItems.Where(i => i.id != rentItemId && i.valid == 1 && !i.noNeed && i.status != "已更换")
+                    .All(i => i.status == "已归还");
+                if (lastRequired && ContinueRentRules.UsesMultiDayFromFirstDay(await ShopNameOfRentalAsync(beforeReturn)))
+                {
+                    string? error = await ReconcileFlagshipSameDayReturnAsync(beforeReturn, staff.id, DateTime.Now);
+                    if (error != null) return Ok(new ApiResult<Models.Rental?> { code = 1, message = error });
+                }
+            }
             RentItemLog log = new RentItemLog()
             {
                 id = 0,
@@ -6023,6 +6121,118 @@ namespace SnowmeetApi.Controllers
                 data = rental
             });
         }
+        // 22:45 会预生成次日租金；同日最后归还时撤销预生成行并恢复原单日价格。
+        // 涉及人工调整或权益核销时提示先核对，避免覆盖已处理账目。
+        private async Task<string?> ReconcileFlagshipSameDayReturnAsync(Rental rental, int staffId, DateTime now)
+        {
+            var rows = await _db.rentalDetail.AsTracking()
+                .Where(d => d.rental_id == rental.id && d.valid == 1 && d.charge_type == "租金")
+                .OrderBy(d => d.rental_date).ToListAsync();
+            var due = rows.Where(d => d.rental_date.Date <= now.Date).ToList();
+            var future = rows.Where(d => d.rental_date.Date > now.Date).ToList();
+            if (due.Count != 1 || due[0].rental_date.Date != now.Date || future.Count == 0) return null;
+            var first = due[0];
+            var presets = await _db.rentalPricePreset.AsNoTracking().Where(p => p.rental_id == rental.id).ToListAsync();
+            bool manual = presets.Any(p => p.manual);
+            if (future.Any(d => d.memo != ContinueRentRules.SystemContinueMemo || d.rental_date.Date != now.Date.AddDays(1)))
+                return "存在人工或多日未来租金，请先核对租金明细";
+            var ids = rows.Select(d => d.id).ToList();
+            if (await _db.rentalBenefitDetailPreference.AsNoTracking().AnyAsync(p => ids.Contains(p.rental_detail_id))
+                || await _db.coreDataModLog.AsNoTracking().AnyAsync(l => ids.Contains(l.key_value)
+                    && (l.table_name == "rental_detail" || l.table_name == "RentalDetail" || l.table_name == "RentDetail")
+                    && (l.field_name == "amount" || l.field_name == "valid" || l.field_name == "scene" || l.field_name == "rent_price_id")
+                    && l.scene != ContinueRentRules.SystemContinueMemo && l.create_date >= first.create_date)
+                || await _db.orderPaymentRefund.AsNoTracking().AnyAsync(r => r.order_id == rental.order_id)
+                || await _db.rentalBenefitSettlement.AsNoTracking().AnyAsync(s => s.order_id == rental.order_id)
+                || await _db.rentalSeasonCardUse.AsNoTracking().AnyAsync(u => u.valid && ids.Contains(u.rental_detail_id))
+                || await _db.punchCardUsed.AsNoTracking().AnyAsync(u => u.valid && u.order_id == rental.order_id && u.biz_type == "租赁" && u.biz_id == rental.id))
+                return "租金已人工调整或核销，请先核对租金明细";
+            var futureIds = future.Select(d => d.id).ToList();
+            var discounts = await _db.discount.AsTracking().Where(d => d.valid == 1 && d.biz_type == "租赁"
+                && d.biz_id == rental.id && d.sub_biz_id != null && futureIds.Contains(d.sub_biz_id.Value)).ToListAsync();
+            if (discounts.Any(d => d.ticket_code != null)) return "次日租金已使用优惠券，请先核对租金明细";
+            var firstDiscounts = await _db.discount.AsTracking().Where(d => d.valid == 1 && d.biz_type == "租赁"
+                && d.biz_id == rental.id && d.sub_biz_type == "日租金" && d.sub_biz_id == first.id).ToListAsync();
+            var firstUses = await _db.coachCardUse.AsTracking().Where(u => u.biz_type == "租赁" && u.biz_id == rental.id
+                && u.sub_biz_id == first.id && u.status == CoachCardUse.StatusEffective).ToListAsync();
+            if (firstDiscounts.Any(d => d.ticket_code != null) || firstUses.Count > 1
+                || (firstUses.Count == 1 && (firstDiscounts.Count != 1
+                    || Math.Abs(firstDiscounts[0].amount - firstUses[0].discount_amount) > 0.001)))
+                return "首日租金优惠需要核对，请先处理";
+
+            RentPrice? dayPrice = null;
+            double originalAmount = first.amount;
+            if (!manual)
+            {
+                string? dayType = presets.FirstOrDefault(p => p.rent_date.Date == first.rental_date.Date)?.day_type;
+                if (string.IsNullOrWhiteSpace(dayType))
+                    dayType = first.rental_date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
+                dayPrice = await FindCatalogPriceAsync(rental, dayType.Trim(), "日场", RentSceneRules.Shop);
+                if (dayPrice?.price == null) return "缺少门市日场价，请先核对租金明细";
+                var original = await _db.coreDataModLog.AsNoTracking()
+                    .Where(l => l.table_name == "rental_detail" && l.field_name == "单日基准" && l.key_value == first.id
+                        && l.scene == ContinueRentRules.FlagshipSingleDayBaseline)
+                    .OrderByDescending(l => l.id).Select(l => l.current_value).FirstOrDefaultAsync();
+                if (original == null && first.memo == ContinueRentRules.FlagshipSingleDayMemo)
+                    original = await _db.coreDataModLog.AsNoTracking()
+                        .Where(l => l.table_name == "RentDetail" && l.field_name == "amount" && l.key_value == first.id
+                            && l.scene == ContinueRentRules.SystemContinueMemo && l.create_date >= first.create_date)
+                        .OrderBy(l => l.id).Select(l => l.prev_value).FirstOrDefaultAsync();
+                if (original == null && first.memo != ContinueRentRules.FlagshipSingleDayMemo)
+                    original = dayPrice.price.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (original == null) return "原单日租金记录缺失，请先核对租金明细";
+                if (original != null && !double.TryParse(original, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out originalAmount))
+                    return "原单日租金无法识别，请先核对租金明细";
+                if (firstUses.Count == 0 && firstDiscounts.Sum(d => d.amount) > originalAmount)
+                    return "首日租金优惠超过单日租金，请先核对";
+                var presetDiscount = presets.FirstOrDefault(p => p.rent_date.Date == first.rental_date.Date)?.discount ?? 0;
+                if (presetDiscount > 0 && ((firstUses.Count == 1
+                        && presetDiscount >= CoachCardRules.RentalDiscount(firstUses[0].mode_value, originalAmount))
+                    || (firstUses.Count == 0 && rental.coach_card_id != null)))
+                    return "首日预设减免与学员卡优惠需要核对";
+            }
+
+            foreach (var detail in future)
+            {
+                detail.valid = 0; detail.update_date = now;
+                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("rental_detail", "valid", detail.id,
+                    "归还租赁物", null, staffId, "1", "0", "当天归还，撤销提前续租"));
+            }
+            foreach (var discount in discounts)
+            {
+                discount.valid = 0; discount.update_date = now;
+                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("discount", "valid", discount.id,
+                    "归还租赁物", null, staffId, "1", "0", "当天归还，撤销次日租金减免"));
+            }
+            var coachUses = await _db.coachCardUse.AsTracking().Where(u => u.biz_type == "租赁" && u.biz_id == rental.id
+                && futureIds.Contains(u.sub_biz_id) && u.status == CoachCardUse.StatusEffective).ToListAsync();
+            foreach (var use in coachUses)
+            { use.status = CoachCardUse.StatusReversed; use.reverse_date = now; use.reverse_reason = "当天归还，撤销提前续租"; }
+            if (!manual)
+            {
+                if (first.amount != originalAmount)
+                    _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("rental_detail", "amount", first.id,
+                        "归还租赁物", null, staffId, first.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        originalAmount.ToString(System.Globalization.CultureInfo.InvariantCulture), "当天归还，恢复单日门市价"));
+                first.amount = originalAmount; first.rent_price_id = dayPrice!.id; first.scene = RentSceneRules.Shop; first.update_date = now;
+                if (firstUses.Count == 1)
+                {
+                    var use = firstUses[0];
+                    var discount = firstDiscounts[0];
+                    double newDiscount = CoachCardRules.RentalDiscount(use.mode_value, originalAmount);
+                    _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("discount", "amount", discount.id,
+                        "归还租赁物", null, staffId, discount.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        newDiscount.ToString(System.Globalization.CultureInfo.InvariantCulture), "当天归还，按单日租金重算学员卡优惠"));
+                    discount.amount = newDiscount; discount.update_date = now;
+                    if (newDiscount == 0) discount.valid = 0;
+                    use.base_amount = originalAmount; use.discount_amount = newDiscount;
+                    if (newDiscount == 0) { use.status = CoachCardUse.StatusReversed; use.reverse_date = now; use.reverse_reason = "当天归还，单日租金无学员卡优惠"; }
+                }
+            }
+            return null;
+        }
+
         [NonAction]
         public async Task<Models.Rental> UpdateRental(Models.Rental rental, string scene, int? staffId, int? memberId = null)
         {
@@ -6236,7 +6446,7 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<Models.Rental?>() { code = 1, message = "无此租金明细", data = null });
             }
             // 先核对剩余天数对应的价目，避免免除成功后才发现无法完成重算。
-            List<(Models.RentalDetail detail, double amount)>? repriced = null;
+            List<(Models.RentalDetail detail, RentPrice price, Discount? discount, CoachCardUse? coach)>? repriced = null;
             if (waived && rentDetail.valid == 1 && rentDetail.charge_type == "租金"
                 && ContinueRentRules.UsesMultiDayFromFirstDay(order.shop))
             {
@@ -6249,20 +6459,44 @@ namespace SnowmeetApi.Controllers
                 {
                     var preset = await _db.rentalPricePreset.AsNoTracking()
                         .FirstOrDefaultAsync(p => p.rental_id == rentalId && p.rent_date.Date == detail.rental_date.Date);
+                    if (preset?.manual == true
+                        || await _db.rentalBenefitDetailPreference.AsNoTracking().AnyAsync(p => p.rental_detail_id == detail.id)
+                        || await _db.coreDataModLog.AsNoTracking().AnyAsync(l => l.key_value == detail.id
+                            && (l.table_name == "rental_detail" || l.table_name == "RentalDetail" || l.table_name == "RentDetail")
+                            && (l.field_name == "amount" || l.field_name == "valid" || l.field_name == "scene" || l.field_name == "rent_price_id")
+                            && l.scene != ContinueRentRules.SystemContinueMemo && l.create_date >= detail.create_date))
+                        continue;
                     var originalPrice = detail.rent_price_id == null ? null : await _db.rentPrice.AsNoTracking()
                         .FirstOrDefaultAsync(p => p.id == detail.rent_price_id);
                     string dayType = originalPrice?.day_type ?? preset?.day_type ?? "";
                     if (string.IsNullOrWhiteSpace(dayType))
                         dayType = detail.rental_date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
-                    string priceScene = RentSceneRules.Normalize(detail.scene);
+                    string priceScene = rentType == "日场" ? RentSceneRules.Shop : RentSceneRules.Normalize(detail.scene);
                     var price = await FindCatalogPriceAsync(rental, dayType.Trim(), rentType, priceScene);
                     if (price?.price == null && priceScene != RentSceneRules.Shop)
                         price = await FindCatalogPriceAsync(rental, dayType.Trim(), rentType, RentSceneRules.Shop);
                     if (price?.price == null)
                         return Ok(new ApiResult<Models.Rental?> { code = 1,
                             message = $"{detail.rental_date:yyyy-MM-dd}缺少{dayType}{rentType}租金价目，无法免除并重算" });
-                    repriced.Add((detail, price.price.Value));
+                    var dayDiscounts = await _db.discount.AsTracking().Where(d => d.valid == 1 && d.biz_type == "租赁"
+                        && d.biz_id == rental.id && d.sub_biz_type == "日租金" && d.sub_biz_id == detail.id).ToListAsync();
+                    var uses = await _db.coachCardUse.AsTracking().Where(u => u.biz_type == "租赁" && u.biz_id == rental.id
+                        && u.sub_biz_id == detail.id && u.status == CoachCardUse.StatusEffective).ToListAsync();
+                    if (dayDiscounts.Any(d => d.ticket_code != null) || uses.Count > 1
+                        || (uses.Count == 1 && (dayDiscounts.Count != 1
+                            || Math.Abs(dayDiscounts[0].amount - uses[0].discount_amount) > 0.001))
+                        || (preset?.discount > 0 && ((uses.Count == 1 && preset.discount >= CoachCardRules.RentalDiscount(uses[0].mode_value, price.price.Value))
+                            || (uses.Count == 0 && rental.coach_card_id != null)))
+                        || (uses.Count == 0 && dayDiscounts.Sum(d => d.amount) > price.price.Value))
+                        return Ok(new ApiResult<Models.Rental?> { code = 1, message = "剩余租金优惠需要核对，请先处理" });
+                    repriced.Add((detail, price, uses.Count == 1 ? dayDiscounts[0] : null, uses.FirstOrDefault()));
                 }
+                if (repriced.Any(x => x.detail.amount != x.price.price.Value)
+                    && (await _db.orderPaymentRefund.AsNoTracking().AnyAsync(r => r.order_id == order.id)
+                        || await _db.rentalBenefitSettlement.AsNoTracking().AnyAsync(s => s.order_id == order.id)
+                        || await _db.rentalSeasonCardUse.AsNoTracking().AnyAsync(s => s.order_id == order.id && s.valid)
+                        || await _db.punchCardUsed.AsNoTracking().AnyAsync(p => p.order_id == order.id && p.biz_type == "租赁" && p.biz_id == rental.id && p.valid)))
+                    return Ok(new ApiResult<Models.Rental?> { code = 1, message = "订单已有退款或核销记录，请先核对租金" });
             }
             var oldDailyDiscount = await _db.discount.AsNoTracking().Where(d => d.order_id == rental.order_id
                     && d.biz_type == "租赁" && d.biz_id == rental.id && d.sub_biz_type == "日租金"
@@ -6293,17 +6527,34 @@ namespace SnowmeetApi.Controllers
                     _db.Entry(rentDetail).State = EntityState.Modified;
                     if (repriced != null)
                     {
-                        foreach (var (detail, amount) in repriced)
+                        foreach (var (detail, price, dayDiscount, coach) in repriced)
                         {
-                            if (detail.amount == amount) continue;
-                            await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("rental_detail", "amount",
-                                detail.id, scene, null, staff.id,
-                                detail.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                                amount.ToString(System.Globalization.CultureInfo.InvariantCulture), "整日免租后重算租金"));
-                            detail.amount = amount;
+                            if (detail.amount != price.price.Value)
+                                await _db.coreDataModLog.AddAsync(CoreDataModLog.CreateManualLog("rental_detail", "amount",
+                                    detail.id, scene, null, staff.id,
+                                    detail.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                    price.price.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), "整日免租后重算租金"));
+                            detail.amount = price.price.Value;
+                            detail.rent_price_id = price.id;
+                            detail.scene = RentSceneRules.Normalize(price.scene);
                             detail.update_date = DateTime.Now;
+                            if (coach != null && dayDiscount != null)
+                            {
+                                double newDiscount = CoachCardRules.RentalDiscount(coach.mode_value, price.price.Value);
+                                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("discount", "amount", dayDiscount.id,
+                                    scene, null, staff.id, dayDiscount.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                    newDiscount.ToString(System.Globalization.CultureInfo.InvariantCulture), "整日免租后重算学员卡优惠"));
+                                dayDiscount.amount = newDiscount; dayDiscount.update_date = DateTime.Now;
+                                coach.base_amount = price.price.Value; coach.discount_amount = newDiscount;
+                                if (newDiscount == 0)
+                                { dayDiscount.valid = 0; coach.status = CoachCardUse.StatusReversed; coach.reverse_date = DateTime.Now; coach.reverse_reason = "免租后无学员卡优惠"; }
+                            }
                         }
                     }
+                    var waivedCoachUses = await _db.coachCardUse.AsTracking().Where(u => u.biz_type == "租赁" && u.biz_id == rental.id
+                        && u.sub_biz_id == rentDetail.id && u.status == CoachCardUse.StatusEffective).ToListAsync();
+                    foreach (var use in waivedCoachUses)
+                    { use.status = CoachCardUse.StatusReversed; use.reverse_date = DateTime.Now; use.reverse_reason = "免除当日租金"; }
                     await _db.SaveChangesAsync();
                 }
                 // 2) 当天超时费（按天定位）
@@ -8348,7 +8599,22 @@ namespace SnowmeetApi.Controllers
         public async Task ContinueRental(Models.Rental rental, DateTime rentDate)
         {
             await RentalChargeLock.WaitAsync();
-            try { await ContinueRentalCore(rental, rentDate); }
+            try
+            {
+                if (!ContinueRentRules.UsesMultiDayFromFirstDay(await ShopNameOfRentalAsync(rental)))
+                {
+                    await ContinueRentalCore(rental, rentDate);
+                    return;
+                }
+                await using var tx = _db.Database.CurrentTransaction == null
+                    ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+                await SnowmeetApi.Services.Tickets.MiniTicketTransaction.Lock(_db, "snowmeet:rental-charge:" + rental.id);
+                // 续租入口先读了订单快照；拿锁后重新读取，不能为已归还或关单的订单生成次日租金。
+                var current = await GetRental(rental.id);
+                if (current?.order != null && current.order.valid == 1 && current.order.closed == 0)
+                    await ContinueRentalCore(current, rentDate);
+                if (tx != null) await tx.CommitAsync();
+            }
             finally { RentalChargeLock.Release(); }
         }
 
@@ -8421,6 +8687,11 @@ namespace SnowmeetApi.Controllers
                     .Where(d => d.valid == 1 && d.charge_type == "租金" && d.rental_date.Date < rentDate.Date)
                     .OrderByDescending(d => d.rental_date).ThenByDescending(d => d.id).FirstOrDefault();
                 if (RentSceneRules.IsReserve(prevRent?.scene))
+                {
+                    scene = RentSceneRules.Reserve;
+                }
+                else if (prevRent?.memo == ContinueRentRules.FlagshipSingleDayMemo
+                    && RentSceneRules.IsReserve(rental.pricePresets.FirstOrDefault(p => p.rent_date.Date == prevRent.rental_date.Date)?.scene))
                 {
                     scene = RentSceneRules.Reserve;
                 }
@@ -8561,6 +8832,11 @@ namespace SnowmeetApi.Controllers
                 dayType = first.rental_date.DayOfWeek == DayOfWeek.Saturday || first.rental_date.DayOfWeek == DayOfWeek.Sunday ? "周末" : "平日";
             }
             string scene = RentSceneRules.Normalize(first.scene);
+            if (first.memo == ContinueRentRules.FlagshipSingleDayMemo)
+            {
+                var selected = rental.pricePresets.FirstOrDefault(p => p.rent_date.Date == first.rental_date.Date);
+                if (selected != null) scene = RentSceneRules.Normalize(selected.scene);
+            }
             RentPrice? multi = await FindCatalogPriceAsync(rental, dayType.Trim(), "多日", scene);
             if (multi?.price == null && scene != RentSceneRules.Shop)
             {
@@ -8571,6 +8847,7 @@ namespace SnowmeetApi.Controllers
             {
                 return;
             }
+            if (!await RepriceFlagshipContinuationDiscountAsync(rental, first, multi.price.Value)) return;
             double oldAmount = first.amount;
             first.amount = multi.price.Value;
             first.rent_price_id = multi.id;
@@ -8582,7 +8859,7 @@ namespace SnowmeetApi.Controllers
                 "崇礼旗舰店续租：第一天（" + first.rental_date.ToString("MM-dd") + "）的租金改按多日价"));
         }
         // 连租按预约价封顶的「上一日」部分：上一日有效的租金明细若大于它那一天场次/日类型对应的预约价，就改成预约价。
-        // 只改 amount 和指向的价目（rent_price_id）；已有的减免行不动。改动由调用方随次日租金一起 SaveChanges。
+        // 旗舰店同时核对并重算学员卡减免；不能安全重算时保留原价并记录待核对。改动随次日租金一起保存。
         private async Task CapPreviousDayRentAtReservePriceAsync(Models.Rental rental, DateTime rentDate)
         {
             DateTime prevDate = rentDate.Date.AddDays(-1);
@@ -8616,6 +8893,8 @@ namespace SnowmeetApi.Controllers
             {
                 return;
             }
+            if (ContinueRentRules.UsesMultiDayFromFirstDay(await ShopNameOfRentalAsync(rental)))
+                if (!await RepriceFlagshipContinuationDiscountAsync(rental, prev, reserve.price.Value)) return;
             double oldAmount = prev.amount;
             prev.amount = reserve.price.Value;
             prev.rent_price_id = reserve.id;
@@ -8625,6 +8904,46 @@ namespace SnowmeetApi.Controllers
                 null, null, oldAmount.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 prev.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "连租按预约价封顶：" + prevDate.ToString("MM-dd") + " 的租金改为预约价"));
+        }
+
+        private async Task<bool> RepriceFlagshipContinuationDiscountAsync(Rental rental, Models.RentalDetail detail, double amount)
+        {
+            var discounts = await _db.discount.AsTracking().Where(d => d.valid == 1 && d.biz_type == "租赁"
+                && d.biz_id == rental.id && d.sub_biz_type == "日租金" && d.sub_biz_id == detail.id).ToListAsync();
+            var uses = await _db.coachCardUse.AsTracking().Where(u => u.biz_type == "租赁" && u.biz_id == rental.id
+                && u.sub_biz_id == detail.id && u.status == CoachCardUse.StatusEffective).ToListAsync();
+            double presetDiscount = rental.pricePresets.FirstOrDefault(p => p.rent_date.Date == detail.rental_date.Date)?.discount ?? 0;
+            if (discounts.Any(d => d.ticket_code != null) || uses.Count > 1
+                || (uses.Count == 1 && (discounts.Count != 1 || Math.Abs(discounts[0].amount - uses[0].discount_amount) > 0.001))
+                || (presetDiscount > 0 && ((uses.Count == 1 && presetDiscount >= CoachCardRules.RentalDiscount(uses[0].mode_value, amount))
+                    || (uses.Count == 0 && rental.coach_card_id != null)))
+                || (uses.Count == 0 && discounts.Sum(d => d.amount) > amount)
+                || await _db.orderPaymentRefund.AsNoTracking().AnyAsync(r => r.order_id == rental.order_id)
+                || await _db.rentalBenefitSettlement.AsNoTracking().AnyAsync(s => s.order_id == rental.order_id)
+                || await _db.rentalSeasonCardUse.AsNoTracking().AnyAsync(u => u.valid && u.rental_detail_id == detail.id)
+                || await _db.punchCardUsed.AsNoTracking().AnyAsync(u => u.valid && u.order_id == rental.order_id && u.biz_type == "租赁" && u.biz_id == rental.id))
+            {
+                // 保留已有金额和优惠，但仍生成次日租金，避免一次异常造成后续租金永久漏记。
+                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("rental_detail", "续租待核对", detail.id,
+                    ContinueRentRules.SystemContinueMemo, null, null, null, null, "租金优惠、退款或核销记录需要人工核对"));
+                return false;
+            }
+            if (uses.Count == 0) return true;
+            var use = uses[0];
+            var discount = discounts[0];
+            double updated = CoachCardRules.RentalDiscount(use.mode_value, amount);
+            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("discount", "amount", discount.id,
+                ContinueRentRules.SystemContinueMemo, null, null,
+                discount.amount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                updated.ToString(System.Globalization.CultureInfo.InvariantCulture), "续租重算学员卡优惠"));
+            discount.amount = updated; discount.update_date = DateTime.Now;
+            use.base_amount = amount; use.discount_amount = updated;
+            if (updated == 0)
+            {
+                discount.valid = 0; use.status = CoachCardUse.StatusReversed;
+                use.reverse_date = DateTime.Now; use.reverse_reason = "续租后无学员卡优惠";
+            }
+            return true;
         }
         [HttpGet]
         public async Task<ActionResult<ApiResult<List<Models.Order>?>>> GetConfirmedRentOrder(string shop,

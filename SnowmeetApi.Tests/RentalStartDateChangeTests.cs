@@ -41,8 +41,8 @@ public class RentalStartDateChangeTests
             new RentController.ChangeRentalStartDateRequest { expectedStart = expected, start = next }, session)).Result).Value);
 
     [Theory]
-    [InlineData(0, 14, 120)]
-    [InlineData(0, 17, 80)]
+    [InlineData(0, 14, 150)]
+    [InlineData(0, 17, 150)]
     [InlineData(1, 17, 150)]
     public async Task 修改起租时间重建价格和减免并记录历史(int dayOffset, int hour, double expectedAmount)
     {
@@ -124,8 +124,8 @@ public class RentalStartDateChangeTests
         Assert.Equal(0, (await Change(f, s.rentalId, s.start, DateTime.Today.AddHours(17))).code);
         var after = f.NewContext();
         var active = await after.rentalDetail.SingleAsync(d => d.rental_id == s.rentalId && d.charge_type == "租金" && d.valid == 1);
-        Assert.Equal(80, active.amount);
-        Assert.Equal(40, (await after.discount.SingleAsync(d => d.sub_biz_id == active.id && d.valid == 1)).amount);
+        Assert.Equal(150, active.amount);
+        Assert.Equal(75, (await after.discount.SingleAsync(d => d.sub_biz_id == active.id && d.valid == 1)).amount);
         Assert.True(await after.coachCardUse.AnyAsync(u => u.sub_biz_id == active.id && u.status == CoachCardUse.StatusEffective));
     }
 

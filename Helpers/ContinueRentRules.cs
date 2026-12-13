@@ -13,6 +13,8 @@ namespace SnowmeetApi.Helpers
 
         /// <summary>系统续租生成的租金行的备注（RentController.ContinueRentalCore 写的）。</summary>
         public const string SystemContinueMemo = "系统续租";
+        public const string FlagshipSingleDayMemo = "旗舰店单日门市价";
+        public const string FlagshipSingleDayBaseline = "旗舰店单日价基准";
 
         public static bool UsesMultiDayFromFirstDay(string? shop) => (shop ?? "").Trim() == MultiDayFromFirstDayShop;
     }

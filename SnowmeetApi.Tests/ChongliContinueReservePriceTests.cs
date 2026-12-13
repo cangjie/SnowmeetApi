@@ -175,8 +175,8 @@ public class ChongliContinueReservePriceTests
         await using var f = await CoachFixture.Create(withPricing: false);
         var s = await SeedStartedRental(f, firstPrice: 120, firstScene: "预约", reserveDay: 120, reserveMulti: 100);
         var firstRow = Assert.Single(await Rents(f, s.RentalId));
-        Assert.Equal(120, firstRow.amount);
-        Assert.Equal("预约", firstRow.scene);
+        Assert.Equal(150, firstRow.amount);
+        Assert.Equal("门市", firstRow.scene);
 
         await Rent(f).ContinueRentOrder(Tomorrow);
 

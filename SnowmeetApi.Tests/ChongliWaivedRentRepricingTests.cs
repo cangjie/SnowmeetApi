@@ -55,7 +55,7 @@ public class ChongliWaivedRentRepricingTests
         var rows = await after.rentalDetail.Where(d => d.rental_id == rentalId).OrderBy(d => d.id).ToListAsync();
         Assert.Equal(0, rows[0].valid);
         Assert.Equal(100, rows[0].amount);
-        Assert.All(rows.Skip(1), d => { Assert.Equal(expected, d.amount); Assert.Equal("门市", d.scene); Assert.Null(d.rent_price_id); });
+        Assert.All(rows.Skip(1), d => { Assert.Equal(expected, d.amount); Assert.Equal("门市", d.scene); Assert.NotNull(d.rent_price_id); });
         Assert.Equal(77, (await after.rentalDetail.SingleAsync(d => d.rental_id == other.id)).amount);
         Assert.Equal(days - 1, await after.coreDataModLog.CountAsync(l => l.table_name == "rental_detail" && l.field_name == "amount"));
     }
@@ -91,7 +91,7 @@ public class ChongliWaivedRentRepricingTests
     }
 
     [Fact]
-    public async Task 套餐使用预约价和原价目日类型_保留其他字段()
+    public async Task 套餐免除后剩一天_按原日类型的门市日场价()
     {
         await using var f = await CoachFixture.Create(withPricing: false);
         var (rentalId, ids) = await Seed(f, "崇礼旗舰店", 2, prices: false);
@@ -99,13 +99,54 @@ public class ChongliWaivedRentRepricingTests
         await db.rental.Where(r => r.id == rentalId).ExecuteUpdateAsync(s => s.SetProperty(r => r.package_id, 88));
         var original = new RentPrice { type = "套餐", shop_id = 2, package_id = 88, scene = "预约", day_type = "节假日", rent_type = "多日", price = 100, valid = 1 };
         db.rentPrice.Add(original); await db.SaveChangesAsync();
-        db.rentPrice.Add(new RentPrice { type = "套餐", shop_id = 2, package_id = 88, scene = "预约", day_type = "节假日", rent_type = "日场", price = 210, valid = 1 });
+        var dayPrice = new RentPrice { type = "套餐", shop_id = 2, package_id = 88, scene = "门市", day_type = "节假日", rent_type = "日场", price = 250, valid = 1 };
+        db.rentPrice.Add(dayPrice);
         await db.rentalDetail.Where(d => d.id == ids[1]).ExecuteUpdateAsync(s => s.SetProperty(d => d.scene, "预约").SetProperty(d => d.rent_price_id, original.id));
         await db.SaveChangesAsync();
         Assert.Equal(0, (await Waive(f, rentalId, ids[0])).code);
         var remaining = await f.NewContext().rentalDetail.SingleAsync(d => d.id == ids[1]);
-        Assert.Equal(210, remaining.amount);
-        Assert.Equal("预约", remaining.scene);
-        Assert.Equal(original.id, remaining.rent_price_id);
+        Assert.Equal(250, remaining.amount);
+        Assert.Equal("门市", remaining.scene);
+        Assert.Equal(dayPrice.id, remaining.rent_price_id);
+    }
+
+    [Fact]
+    public async Task 免除后剩一天_学员卡优惠按门市日场价重算()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var (rentalId, ids) = await Seed(f, "崇礼旗舰店", 2);
+        var db = f.NewContext();
+        var rental = await db.rental.SingleAsync(r => r.id == rentalId);
+        db.discount.Add(new Discount { order_id = rental.order_id, biz_type = "租赁", biz_id = rentalId,
+            sub_biz_type = "日租金", sub_biz_id = ids[1], amount = 50, valid = 1 });
+        db.coachCardUse.Add(new CoachCardUse { order_id = rental.order_id, biz_type = "租赁", biz_id = rentalId,
+            sub_biz_id = ids[1], mode_value = .5, base_amount = 100, discount_amount = 50, status = CoachCardUse.StatusEffective });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(0, (await Waive(f, rentalId, ids[0])).code);
+
+        var after = f.NewContext();
+        Assert.Equal(150, (await after.rentalDetail.SingleAsync(d => d.id == ids[1])).amount);
+        Assert.Equal(75, (await after.discount.SingleAsync(d => d.sub_biz_id == ids[1] && d.valid == 1)).amount);
+        var use = await after.coachCardUse.SingleAsync(u => u.sub_biz_id == ids[1] && u.status == CoachCardUse.StatusEffective);
+        Assert.Equal(150, use.base_amount);
+        Assert.Equal(75, use.discount_amount);
+    }
+
+    [Fact]
+    public async Task 免除一天时保留剩余天的手工价格()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var (rentalId, ids) = await Seed(f, "崇礼旗舰店", 2);
+        var db = f.NewContext();
+        db.rentalPricePreset.Add(new RentalPricePreset { rental_id = rentalId, rent_date = new DateTime(2026, 12, 8),
+            rent_type = "多日", day_type = "平日", scene = "门市", price = 100, manual = true });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(0, (await Waive(f, rentalId, ids[0])).code);
+
+        var remaining = await f.NewContext().rentalDetail.SingleAsync(d => d.id == ids[1]);
+        Assert.Equal(100, remaining.amount);
+        Assert.Equal(1, remaining.valid);
     }
 }
