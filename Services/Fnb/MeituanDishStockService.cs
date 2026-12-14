@@ -432,5 +432,199 @@ namespace SnowmeetApi.Services.Fnb
                 .ToListAsync(ct);
             return list.Select(ToBrief).ToList();
         }
+
+        public sealed class DishStockHistoryEvent
+        {
+            public string event_type { get; set; } = "";
+            public string event_time { get; set; } = "";
+            public string? window_end { get; set; }
+            public string title { get; set; } = "";
+            public string? operator_name { get; set; }
+            public decimal? set_qty { get; set; }
+            public decimal? deduct_qty { get; set; }
+            public decimal? return_qty { get; set; }
+            public decimal? net_change { get; set; }
+            public decimal? stock_before { get; set; }
+            public decimal? stock_after { get; set; }
+            public decimal? actual_qty { get; set; }
+            public decimal? theoretical_qty { get; set; }
+            public decimal? diff_qty { get; set; }
+            public string? note { get; set; }
+        }
+
+        public sealed class DishStockHistoryResponse
+        {
+            public string dish_code { get; set; } = "";
+            public string dish_name { get; set; } = "";
+            public string dish_tag { get; set; } = "";
+            public string? category_name { get; set; }
+            public string? unit_name { get; set; }
+            public bool tracked { get; set; }
+            public decimal? current_stock { get; set; }
+            public List<DishStockHistoryEvent> events { get; set; } = new();
+        }
+
+        public async Task<DishStockHistoryResponse> GetDishHistoryAsync(
+            string dishCode,
+            string? dishTag = null,
+            int days = 30,
+            CancellationToken ct = default)
+        {
+            string code = (dishCode ?? "").Trim();
+            if (string.IsNullOrEmpty(code))
+                throw new ArgumentException("dishCode 不能为空", nameof(dishCode));
+            string tag = (dishTag ?? "").Trim();
+            bool hasTag = tag.Length > 0;
+
+            var ops = await _db.meituanDishOutStockOp.AsNoTracking()
+                .Where(x => x.dish_code == code && (!hasTag || x.dish_tag == tag))
+                .OrderBy(x => x.op_time)
+                .ThenBy(x => x.id)
+                .ToListAsync(ct);
+
+            var deltas = await _db.meituanDishOutStockDelta.AsNoTracking()
+                .Where(x => x.dish_code == code && (!hasTag || x.dish_tag == tag) && (x.deduct_qty != 0m || x.return_qty != 0m))
+                .OrderBy(x => x.window_start)
+                .ThenBy(x => x.id)
+                .ToListAsync(ct);
+
+            var stocktakes = await _db.meituanDishStocktakeLine.AsNoTracking()
+                .Include(x => x.stocktake)
+                .Where(x => x.dish_code == code && (!hasTag || x.dish_tag == tag) && x.actual_qty != null)
+                .ToListAsync(ct);
+
+            var timeline = new List<(DateTime Time, int Priority, int Id, string Kind, object Raw)>();
+            foreach (var op in ops)
+                timeline.Add((op.op_time, 0, op.id, "op", op));
+            foreach (var d in deltas)
+                timeline.Add((d.window_start, 1, d.id, "delta", d));
+            foreach (var st in stocktakes)
+            {
+                if (st.stocktake != null)
+                    timeline.Add((st.stocktake.as_of_time, 2, st.id, "stocktake", st));
+            }
+
+            timeline = timeline
+                .OrderBy(x => x.Time)
+                .ThenBy(x => x.Priority)
+                .ThenBy(x => x.Id)
+                .ToList();
+
+            string dishName = "";
+            string? catName = null;
+            string? unitName = null;
+            string resolvedTag = tag;
+            bool tracked = false;
+            decimal? runningStock = null;
+            var built = new List<(DateTime Time, DishStockHistoryEvent Ev)>();
+
+            foreach (var item in timeline)
+            {
+                if (item.Kind == "op")
+                {
+                    var op = (MeituanDishOutStockOp)item.Raw;
+                    dishName = op.dish_name;
+                    catName = op.category_name ?? catName;
+                    unitName = op.unit_name ?? unitName;
+                    if (!hasTag && string.IsNullOrEmpty(resolvedTag)) resolvedTag = op.dish_tag;
+
+                    decimal? before = runningStock;
+                    if (string.Equals(op.plan_type.Trim(), "按总数设置", StringComparison.Ordinal) && op.set_qty.HasValue)
+                    {
+                        tracked = true;
+                        runningStock = op.set_qty.Value;
+                        built.Add((item.Time, new DishStockHistoryEvent
+                        {
+                            event_type = "op_set",
+                            event_time = op.op_time.ToString("yyyy-MM-dd HH:mm:ss"),
+                            title = "按总数设置",
+                            operator_name = op.operator_name,
+                            set_qty = op.set_qty.Value,
+                            stock_before = before,
+                            stock_after = runningStock
+                        }));
+                    }
+                    else
+                    {
+                        tracked = false;
+                        runningStock = null;
+                        built.Add((item.Time, new DishStockHistoryEvent
+                        {
+                            event_type = "op_cancel",
+                            event_time = op.op_time.ToString("yyyy-MM-dd HH:mm:ss"),
+                            title = op.plan_type,
+                            operator_name = op.operator_name,
+                            stock_before = before,
+                            stock_after = null
+                        }));
+                    }
+                }
+                else if (item.Kind == "delta")
+                {
+                    var d = (MeituanDishOutStockDelta)item.Raw;
+                    if (string.IsNullOrEmpty(dishName)) dishName = d.dish_name;
+                    catName ??= d.category_name;
+                    if (!hasTag && string.IsNullOrEmpty(resolvedTag)) resolvedTag = d.dish_tag;
+
+                    decimal net = d.return_qty - d.deduct_qty;
+                    decimal? before = runningStock;
+                    if (tracked && runningStock.HasValue)
+                        runningStock = runningStock.Value + net;
+
+                    built.Add((item.Time, new DishStockHistoryEvent
+                    {
+                        event_type = "delta",
+                        event_time = d.window_start.ToString("yyyy-MM-dd HH:mm:ss"),
+                        window_end = d.window_end.ToString("yyyy-MM-dd HH:mm:ss"),
+                        title = d.deduct_qty > 0 && d.return_qty > 0 ? "沽清扣减/退库" : (d.return_qty > 0 ? "沽清退库" : "沽清扣减"),
+                        deduct_qty = d.deduct_qty,
+                        return_qty = d.return_qty,
+                        net_change = net,
+                        stock_before = before,
+                        stock_after = runningStock
+                    }));
+                }
+                else
+                {
+                    var l = (MeituanDishStocktakeLine)item.Raw;
+                    var st = l.stocktake!;
+                    if (string.IsNullOrEmpty(dishName)) dishName = l.dish_name;
+                    catName ??= l.category_name;
+                    unitName ??= l.unit_name;
+
+                    built.Add((item.Time, new DishStockHistoryEvent
+                    {
+                        event_type = "stocktake",
+                        event_time = st.as_of_time.ToString("yyyy-MM-dd HH:mm:ss"),
+                        title = "小程序盘点",
+                        operator_name = st.staff_name,
+                        actual_qty = l.actual_qty,
+                        theoretical_qty = l.theoretical_qty,
+                        diff_qty = l.diff_qty,
+                        note = l.note ?? st.remark
+                    }));
+                }
+            }
+
+            DateTime? cutoff = days > 0 ? DateTime.Now.Date.AddDays(-days) : null;
+            var events = built
+                .Select((x, idx) => (x.Time, idx, x.Ev))
+                .Where(x => !cutoff.HasValue || x.Time >= cutoff.Value)
+                .OrderByDescending(x => x.idx)
+                .Select(x => x.Ev)
+                .ToList();
+
+            return new DishStockHistoryResponse
+            {
+                dish_code = code,
+                dish_name = dishName,
+                dish_tag = resolvedTag,
+                category_name = catName,
+                unit_name = unitName,
+                tracked = tracked,
+                current_stock = runningStock,
+                events = events
+            };
+        }
     }
 }

@@ -278,5 +278,25 @@ public class MeituanDishOutStockSyncTests
         var history = await stockSvc.GetStocktakeHistoryAsync(new DateTime(2026, 12, 14), new DateTime(2026, 12, 14));
         Assert.Single(history);
         Assert.Equal(-2m, (await stockSvc.GetSnapshotAsync(new DateTime(2026, 12, 14), stocktakeId: saved.id)).items.Single(x => x.dish_code == "D1").saved_diff_qty);
+
+        // 4. 单品库存变化历史（按时间倒序）
+        var d1Hist = await stockSvc.GetDishHistoryAsync("D1", "店内", days: 30);
+        Assert.True(d1Hist.tracked);
+        Assert.Equal(21m, d1Hist.current_stock);
+        Assert.Equal(5, d1Hist.events.Count);
+        Assert.Equal("stocktake", d1Hist.events[0].event_type);
+        Assert.Equal(19m, d1Hist.events[0].actual_qty);
+        Assert.Equal("delta", d1Hist.events[1].event_type);
+        Assert.Equal(24m, d1Hist.events[1].stock_before);
+        Assert.Equal(21m, d1Hist.events[1].stock_after);
+        Assert.Equal("op_set", d1Hist.events[2].event_type);
+        Assert.Equal(15m, d1Hist.events[2].stock_before);
+        Assert.Equal(24m, d1Hist.events[2].stock_after);
+
+        var d2Hist = await stockSvc.GetDishHistoryAsync("D2", "店内", days: 30);
+        Assert.False(d2Hist.tracked);
+        Assert.Null(d2Hist.current_stock);
+        Assert.Equal("op_cancel", d2Hist.events[0].event_type);
+        Assert.Equal(10m, d2Hist.events[0].stock_before);
     }
 }

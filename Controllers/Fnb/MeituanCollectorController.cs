@@ -426,6 +426,21 @@ namespace SnowmeetApi.Controllers.Fnb
         }
 
         [HttpGet]
+        public async Task<ActionResult<ApiResult<MeituanDishStockService.DishStockHistoryResponse?>>> DishStockHistory(
+            string? dishCode = null,
+            string? dishTag = null,
+            int days = 30,
+            string? sessionKey = null)
+        {
+            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            if (string.IsNullOrWhiteSpace(dishCode))
+                return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 1, message = "dishCode 不能为空", data = null });
+            var res = await _dishStock.GetDishHistoryAsync(dishCode, dishTag, days, ct);
+            return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 0, message = "", data = res });
+        }
+
+        [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> LinkedOrders(string? date = null, string? sessionKey = null)
         {
             if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
