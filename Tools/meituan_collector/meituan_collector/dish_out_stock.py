@@ -332,6 +332,23 @@ class DishOutStockCollector:
         })""")
         exp_start = start_dt.strftime("%Y/%m/%d %H:%M:%S")
         exp_end = end_dt.strftime("%Y/%m/%d %H:%M:%S")
+        if vals["start"] != exp_start and vals["end"] == exp_end:
+            # 旧的结束时间早于新开始时间时，RangePicker 会夹紧开始时间；此时结束时间已更新，重选一次开始时间即可
+            await frame.evaluate("""() => {
+                const startIn = document.querySelector('input[placeholder="开始日期"]');
+                if (startIn) { startIn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true})); startIn.click(); }
+            }""")
+            await self.session.page.wait_for_timeout(400)
+            await self._pick_one_datetime(frame, start_dt)
+            await frame.evaluate("""() => {
+                const okBtn = Array.from(document.querySelectorAll('.saas-picker-dropdown button')).find(b => (b.innerText || '').replace(/\\s+/g, '') === '确定');
+                if (okBtn && okBtn.offsetParent !== null) okBtn.click();
+            }""")
+            await self.session.page.wait_for_timeout(300)
+            vals = await frame.evaluate("""() => ({
+                start: document.querySelector('input[placeholder="开始日期"]')?.value || '',
+                end: document.querySelector('input[placeholder="结束日期"]')?.value || '',
+            })""")
         if vals["start"] != exp_start or vals["end"] != exp_end:
             raise RuntimeError(f"日期框回显不一致：期望 {exp_start} ~ {exp_end}，实际 {vals['start']} ~ {vals['end']}")
 

@@ -3,6 +3,8 @@ import json
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,6 +21,22 @@ BEIJING = timezone(timedelta(hours=8))
 
 
 class DishOutStockTest(unittest.TestCase):
+    def test_range_picker_retries_clamped_start_after_end_is_updated(self):
+        start = datetime(2026, 12, 14, 9, 0, 0, tzinfo=BEIJING)
+        end = datetime(2026, 12, 14, 10, 0, 0, tzinfo=BEIJING)
+        frame = SimpleNamespace(evaluate=AsyncMock(side_effect=[
+            True,
+            {"start": "2026/12/13 08:59:59", "end": "2026/12/14 10:00:00"},
+            None,
+            None,
+            {"start": "2026/12/14 09:00:00", "end": "2026/12/14 10:00:00"},
+        ]))
+        session = SimpleNamespace(page=SimpleNamespace(wait_for_timeout=AsyncMock()))
+        collector = dish_out_stock.DishOutStockCollector(session)
+        collector._pick_one_datetime = AsyncMock()
+        asyncio.run(collector._set_date_range(frame, start, end))
+        self.assertEqual([call.args[1] for call in collector._pick_one_datetime.await_args_list], [start, end, start])
+
     def test_window_for_date_cross_month_and_year(self):
         s1, e1 = dish_out_stock.window_for_date(date(2026, 3, 1))
         self.assertEqual(s1.strftime("%Y-%m-%d %H:%M:%S"), "2026-02-28 09:00:00")
