@@ -75,6 +75,13 @@ namespace SnowmeetApi.Services.Fnb
             return SendAsync(HttpMethod.Get, $"/unpaid?table={qs}", TimeSpan.FromSeconds(8), ct);
         }
 
+        public Task<TriggerResult> TriggerDishOutStockSyncAsync(bool wait = true, CancellationToken ct = default, TimeSpan? timeout = null)
+        {
+            string qs = $"wait={(wait ? "1" : "0")}";
+            TimeSpan actualTimeout = timeout ?? (wait ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(15));
+            return SendAsync(HttpMethod.Post, $"/trigger/dish-out-stock-sync?{qs}", actualTimeout, ct);
+        }
+
         async Task<TriggerResult> SendAsync(HttpMethod method, string pathAndQuery, TimeSpan timeout, CancellationToken ct)
         {
             var cfg = _configProvider();

@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import date, datetime, timedelta
 import json
 import sys
 from pathlib import Path
 
-from . import commands, config as config_mod, locks, probe, sync, trigger
+from . import commands, config as config_mod, dish_out_stock, locks, probe, sync, trigger
 from .browser import BrowserSession
+from .dish_out_stock import DishOutStockCollector
 from .log import init as init_log, log
 from .orders import OrderCollector
 from .recorder import Recorder, resanitize
@@ -66,6 +68,37 @@ async def _login(cfg, sanitizer) -> int:
         await session.close()
 
 
+async def _dish_out_stock(cfg, sanitizer, args) -> int:
+    target = date.fromisoformat(args.date) if args.date else dish_out_stock.default_stat_date()
+    session = BrowserSession(cfg, sanitizer)
+    try:
+        await session.start()
+        if args.trace:
+            await session.context.tracing.start(screenshots=True, snapshots=True)
+        if not await session.ensure_logged_in():
+            return 1
+        async with locks.holding_round(cfg.out):
+            res = await DishOutStockCollector(session).run(
+                target, sync_to_server=not args.no_sync, force=args.force)
+        if args.trace:
+            await session.context.tracing.stop()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as e:
+        log.error("菜品沽清抓取出错：%r", e)
+        directory = await session.save_debug_bundle(e, trace=args.trace)
+        log.error("诊断包已保存：%s", directory)
+        return 1
+    finally:
+        await session.close()
+    session = BrowserSession(cfg, sanitizer)
+    try:
+        await session.start()
+        return 0 if await session.ensure_logged_in() else 1
+    finally:
+        await session.close()
+
+
 async def _record(cfg, sanitizer, trace: bool) -> int:
     session = BrowserSession(cfg, sanitizer)
     try:
@@ -91,6 +124,35 @@ async def _record(cfg, sanitizer, trace: bool) -> int:
                     await session.context.tracing.start_chunk()
         log.info("录制结束，共保存 %d 个接口返回。", recorder.count)
         return 0
+    finally:
+        await session.close()
+
+
+async def _dish_out_stock_sync(cfg, sanitizer, args) -> int:
+    since_dt = None
+    if args.since:
+        since_dt = datetime.strptime(args.since, "%Y-%m-%d %H:%M:%S").replace(tzinfo=dish_out_stock.BEIJING)
+    elif args.days:
+        since_dt = (datetime.now(dish_out_stock.BEIJING) - timedelta(days=args.days)).replace(microsecond=0)
+    session = BrowserSession(cfg, sanitizer)
+    try:
+        await session.start()
+        if args.trace:
+            await session.context.tracing.start(screenshots=True, snapshots=True)
+        if not await session.ensure_logged_in():
+            return 1
+        async with locks.holding_round(cfg.out):
+            res = await dish_out_stock.run_realtime_sync(
+                DishOutStockCollector(session), since_dt=since_dt, sync_to_server=not args.no_sync)
+        if args.trace:
+            await session.context.tracing.stop()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as e:
+        log.error("菜品沽清实时同步出错：%r", e)
+        directory = await session.save_debug_bundle(e, trace=args.trace)
+        log.error("诊断包已保存：%s", directory)
+        return 1
     finally:
         await session.close()
 
@@ -124,6 +186,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--trace", action="store_true")
     p = sub.add_parser("resanitize")
     p.add_argument("directory")
+    p = sub.add_parser("dish-out-stock")
+    p.add_argument("--date", default=None, help="统计日期 YYYY-MM-DD（默认最近一个 09:00 窗口）")
+    p.add_argument("--no-sync", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--trace", action="store_true")
+    p = sub.add_parser("dish-out-stock-sync")
+    p.add_argument("--days", type=int, default=None, help="回溯最近 N 天")
+    p.add_argument("--since", default=None, help="起始时间 YYYY-MM-DD HH:MM:SS")
+    p.add_argument("--no-sync", action="store_true")
+    p.add_argument("--trace", action="store_true")
     args = parser.parse_args(argv)
 
     try:
@@ -161,6 +233,10 @@ def main(argv: list[str] | None = None) -> int:
             n = resanitize(Path(args.directory), sanitizer)
             print(f"已按当前打码规则重新处理，改动 {n} 个文件。")
             return 0
+        if args.command == "dish-out-stock":
+            return asyncio.run(_dish_out_stock(cfg, sanitizer, args))
+        if args.command == "dish-out-stock-sync":
+            return asyncio.run(_dish_out_stock_sync(cfg, sanitizer, args))
     except KeyboardInterrupt:
         return 130
     except Exception as e:

@@ -8,13 +8,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, datetime, timedelta
 import time
 
 from playwright.async_api import Error as PlaywrightError
 
-from . import locks, sync
+from . import dish_out_stock, locks, sync
 from .browser import BrowserSession, NeedLogin
 from .config import Config
+from .dish_out_stock import DishOutStockCollector
 from .dishes import DishCatalogCollector
 from .heartbeat import HeartbeatClient, RoundState, build_payload
 from .log import log
@@ -143,6 +145,62 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                     trigger.finish(trig_waiters, summary)
                     continue
 
+                has_dish, dish_date_str, dish_force, dish_waiters = trigger.pop_pending_dish_out_stock()
+                if has_dish:
+                    target_date = (date.fromisoformat(dish_date_str)
+                                   if dish_date_str else dish_out_stock.default_stat_date())
+                    log.info("收到菜品沽清抓取触发请求（date=%s, force=%s）。", target_date.isoformat(), dish_force)
+                    trigger.round_running = True
+                    try:
+                        async with locks.holding_round(config.out):
+                            summary = await _run_dish_out_stock_round(
+                                session, main, target_date, trigger=trigger, force=dish_force)
+                    finally:
+                        trigger.round_running = False
+                        _sync_trigger_status(trigger, session, orders)
+                    trigger.finish_dish_out_stock(dish_waiters, summary)
+                    continue
+
+                has_rt, rt_days, rt_waiters = trigger.pop_pending_dish_out_stock_realtime()
+                if has_rt:
+                    since_dt = (datetime.now(dish_out_stock.BEIJING) - timedelta(days=rt_days)).replace(microsecond=0) if rt_days else None
+                    log.info("收到菜品沽清实时同步触发请求（days=%s）。", rt_days)
+                    trigger.round_running = True
+                    try:
+                        async with locks.holding_round(config.out):
+                            summary = await _run_dish_out_stock_realtime_round(
+                                session, main, since_dt=since_dt, trigger=trigger)
+                    finally:
+                        trigger.round_running = False
+                        _sync_trigger_status(trigger, session, orders)
+                    trigger.finish_dish_out_stock_realtime(rt_waiters, summary)
+                    continue
+
+            due_dish_date = dish_out_stock.is_due(config.out)
+            if due_dish_date is not None and not locks.cmd_recent(config.out):
+                log.info("到达每日 09:00 菜品沽清抓取窗口（%s），开始抓取前 24 小时数据。", due_dish_date.isoformat())
+                if trigger is not None:
+                    trigger.round_running = True
+                try:
+                    async with locks.holding_round(config.out):
+                        await _run_dish_out_stock_round(session, main, due_dish_date, trigger=trigger)
+                finally:
+                    if trigger is not None:
+                        trigger.round_running = False
+                        _sync_trigger_status(trigger, session, orders)
+
+            active_now = config.is_active_now()
+            if dish_out_stock.is_realtime_due(config.out, active_now) and not locks.cmd_recent(config.out):
+                if trigger is not None:
+                    trigger.round_running = True
+                try:
+                    async with locks.holding_round(config.out):
+                        await _run_dish_out_stock_realtime_round(session, main, trigger=trigger)
+                finally:
+                    if trigger is not None:
+                        trigger.round_running = False
+                        _sync_trigger_status(trigger, session, orders)
+
             active = config.is_active_now()
             state.set_active(active)
             if active != was_active:
@@ -173,6 +231,18 @@ async def serve(config: Config, sanitizer: Sanitizer, record: bool) -> int:
                 try:
                     async with locks.holding_round(config.out):
                         await _one_round(session, main, orders, state, trigger=trigger)
+                finally:
+                    if trigger is not None:
+                        trigger.round_running = False
+                        _sync_trigger_status(trigger, session, orders)
+
+            active_now = config.is_active_now()
+            if dish_out_stock.is_realtime_due(config.out, active_now) and not locks.cmd_recent(config.out):
+                if trigger is not None:
+                    trigger.round_running = True
+                try:
+                    async with locks.holding_round(config.out):
+                        await _run_dish_out_stock_realtime_round(session, main, trigger=trigger)
                 finally:
                     if trigger is not None:
                         trigger.round_running = False
@@ -261,6 +331,142 @@ async def _one_round(session: BrowserSession, main, orders: OrderCollector, stat
         summary = _round_summary(None, [], ok=False, error=repr(e))
         if trigger is not None:
             trigger.last_round = summary
+        return summary
+    finally:
+        session.page = main
+        try:
+            await work.close()
+        except Exception:
+            pass
+
+
+async def _run_dish_out_stock_realtime_round(
+    session: BrowserSession,
+    main,
+    since_dt: datetime | None = None,
+    trigger: TriggerServer | None = None,
+) -> dict:
+    work = await session.context.new_page()
+    session.page = work
+    try:
+        res = await dish_out_stock.run_realtime_sync(DishOutStockCollector(session), since_dt=since_dt, sync_to_server=True)
+        summary = {"ok": True, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **res}
+        if trigger is not None:
+            trigger.last_dish_out_stock_realtime = summary
+        return summary
+    except NeedLogin:
+        log.warning("实时同步菜品沽清时发现美团管家登录已失效，等人在浏览器窗口里重新登录。")
+        session.page = main
+        if trigger is not None:
+            trigger.waiting_login = True
+        try:
+            await session.ensure_logged_in(wait_forever=True)
+        finally:
+            if trigger is not None:
+                trigger.waiting_login = False
+        return {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": "need_login"}
+    except Exception as e:
+        log.error("菜品沽清实时同步出错：%r", e)
+        dish_out_stock.mark_realtime_state(session.config.out, error=repr(e))
+        try:
+            directory = await session.save_debug_bundle(e, work, trace=session.config.trace_rounds)
+            log.error("菜品沽清实时同步诊断包已保存：%s", directory)
+        except Exception:
+            pass
+        summary = {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": repr(e)}
+        if trigger is not None:
+            trigger.last_dish_out_stock_realtime = summary
+        return summary
+    finally:
+        session.page = main
+        try:
+            await work.close()
+        except Exception:
+            pass
+
+
+async def _run_dish_out_stock_round(
+    session: BrowserSession,
+    main,
+    stat_date: date,
+    trigger: TriggerServer | None = None,
+    force: bool = False,
+) -> dict:
+    work = await session.context.new_page()
+    session.page = work
+    try:
+        res = await DishOutStockCollector(session).run(stat_date, sync_to_server=True, force=force)
+        summary = {"ok": True, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **res}
+        if trigger is not None:
+            trigger.last_dish_out_stock = summary
+        return summary
+    except NeedLogin:
+        log.warning("抓取菜品沽清时发现美团管家登录已失效，等人在浏览器窗口里重新登录。")
+        session.page = main
+        if trigger is not None:
+            trigger.waiting_login = True
+        try:
+            await session.ensure_logged_in(wait_forever=True)
+        finally:
+            if trigger is not None:
+                trigger.waiting_login = False
+        return {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": "need_login"}
+    except Exception as e:
+        log.error("菜品沽清抓取出错：%r", e)
+        dish_out_stock.mark_state(session.config.out, stat_date, captured=False, synced=False, error=repr(e))
+        try:
+            directory = await session.save_debug_bundle(e, work, trace=session.config.trace_rounds)
+            log.error("菜品沽清诊断包已保存：%s", directory)
+        except Exception:
+            pass
+        summary = {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": repr(e)}
+        if trigger is not None:
+            trigger.last_dish_out_stock = summary
+        return summary
+    finally:
+        session.page = main
+        try:
+            await work.close()
+        except Exception:
+            pass
+
+
+async def _run_dish_out_stock_realtime_round(
+    session: BrowserSession,
+    main,
+    since_dt: datetime | None = None,
+    trigger: TriggerServer | None = None,
+) -> dict:
+    work = await session.context.new_page()
+    session.page = work
+    try:
+        res = await dish_out_stock.run_realtime_sync(DishOutStockCollector(session), since_dt=since_dt, sync_to_server=True)
+        summary = {"ok": True, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **res}
+        if trigger is not None:
+            trigger.last_dish_out_stock_realtime = summary
+        return summary
+    except NeedLogin:
+        log.warning("实时同步菜品沽清时发现美团管家登录已失效，等人在浏览器窗口里重新登录。")
+        session.page = main
+        if trigger is not None:
+            trigger.waiting_login = True
+        try:
+            await session.ensure_logged_in(wait_forever=True)
+        finally:
+            if trigger is not None:
+                trigger.waiting_login = False
+        return {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": "need_login"}
+    except Exception as e:
+        log.error("菜品沽清实时同步出错：%r", e)
+        dish_out_stock.mark_realtime_state(session.config.out, error=repr(e))
+        try:
+            directory = await session.save_debug_bundle(e, work, trace=session.config.trace_rounds)
+            log.error("菜品沽清实时同步诊断包已保存：%s", directory)
+        except Exception:
+            pass
+        summary = {"ok": False, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "error": repr(e)}
+        if trigger is not None:
+            trigger.last_dish_out_stock_realtime = summary
         return summary
     finally:
         session.page = main

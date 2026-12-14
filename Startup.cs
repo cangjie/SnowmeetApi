@@ -96,6 +96,8 @@ namespace SnowmeetApi
                 sp.GetRequiredService<IServiceScopeFactory>()));
             services.AddSingleton<SnowmeetApi.Services.Fnb.MeituanCollectorTriggerClient>();
             services.AddScoped<SnowmeetApi.Services.Fnb.MeituanOrderSyncService>();
+            services.AddScoped<SnowmeetApi.Services.Fnb.MeituanDishOutStockSyncService>();
+            services.AddScoped<SnowmeetApi.Services.Fnb.MeituanDishStockService>();
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Fnb.MeituanCollectorWatchdog>();
             if (!backgroundJobsOff) services.AddHostedService<SnowmeetApi.Services.Fnb.MeituanOffHoursSyncJob>();
             // 数据库备份脚本（Tools/db_backup）出问题时，由服务器发企业微信提醒

@@ -29,6 +29,8 @@ namespace SnowmeetApi.Controllers.Fnb
         readonly MeituanCollectorTriggerClient _trigger;
         readonly ApplicationDBContext _db;
         readonly MeituanOrderSyncService _sync;
+        readonly MeituanDishOutStockSyncService _dishOutStockSync;
+        readonly MeituanDishStockService _dishStock;
         readonly MeituanTriggerTimingGate _timingGate;
 
         public MeituanCollectorController(
@@ -36,13 +38,17 @@ namespace SnowmeetApi.Controllers.Fnb
             MeituanCollectorTriggerClient trigger,
             ApplicationDBContext db,
             MeituanOrderSyncService? sync = null,
-            MeituanTriggerTimingGate? timingGate = null)
+            MeituanTriggerTimingGate? timingGate = null,
+            MeituanDishOutStockSyncService? dishOutStockSync = null,
+            MeituanDishStockService? dishStock = null)
         {
             _monitor = monitor;
             _trigger = trigger;
             _db = db;
             _sync = sync ?? new MeituanOrderSyncService(db);
             _timingGate = timingGate ?? MeituanTriggerTimingGate.Shared;
+            _dishOutStockSync = dishOutStockSync ?? new MeituanDishOutStockSyncService(db);
+            _dishStock = dishStock ?? new MeituanDishStockService(db);
         }
 
         public static bool TokenMatches(string? expected, string? given)
@@ -280,6 +286,143 @@ namespace SnowmeetApi.Controllers.Fnb
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var res = await _sync.MatchAndSyncAsync(body, ct);
             return Ok(new ApiResult<MeituanOrderSyncService.SyncBatchResult> { code = 0, message = "", data = res });
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<MeituanDishOutStockSyncService.SyncDishOutStockResult?>>> SyncDishOutStock([FromBody] MeituanDishOutStockSyncService.SyncDishOutStockRequest body)
+        {
+            if (!Authorized()) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            try
+            {
+                var res = await _dishOutStockSync.SyncBatchAsync(body, ct);
+                return Ok(new ApiResult<MeituanDishOutStockSyncService.SyncDishOutStockResult?> { code = 0, message = "", data = res });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<MeituanDishOutStockSyncService.SyncDishOutStockResult?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<object?>>> DishOutStock(string? date = null, string? sessionKey = null)
+        {
+            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            var q = _db.meituanDishOutStock.AsNoTracking().AsQueryable();
+            if (!string.IsNullOrWhiteSpace(date) && DateTime.TryParse(date.Trim(), out var d))
+                q = q.Where(x => x.stat_date == d.Date);
+            var rows = await q
+                .OrderByDescending(x => x.stat_date)
+                .ThenBy(x => x.id)
+                .Take(500)
+                .ToListAsync(ct);
+            var list = rows
+                .OrderByDescending(x => x.stat_date)
+                .ThenByDescending(x => x.deduct_qty)
+                .ThenBy(x => x.id)
+                .Select(x => new
+                {
+                    x.id,
+                    stat_date = x.stat_date.ToString("yyyy-MM-dd"),
+                    x.window_start,
+                    x.window_end,
+                    x.dish_code,
+                    x.dish_name,
+                    x.dish_tag,
+                    x.category_name,
+                    x.deduct_qty,
+                    x.return_qty,
+                    x.out_stock_count,
+                    x.captured_at,
+                    x.update_date
+                })
+                .ToList();
+            return Ok(new ApiResult<object?> { code = 0, message = "", data = list });
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<MeituanDishOutStockSyncService.SyncRealtimeResult?>>> SyncDishOutStockRealtime(
+            [FromBody] MeituanDishOutStockSyncService.SyncRealtimeRequest body)
+        {
+            if (!Authorized()) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            try
+            {
+                var res = await _dishOutStockSync.SyncRealtimeAsync(body, ct);
+                return Ok(new ApiResult<MeituanDishOutStockSyncService.SyncRealtimeResult?> { code = 0, message = "", data = res });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<MeituanDishOutStockSyncService.SyncRealtimeResult?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<MeituanDishStockService.DishStockSnapshotResponse?>>> DishStockSnapshot(
+            string? date = null,
+            string? time = null,
+            string? categories = null,
+            int? stocktakeId = null,
+            bool refresh = false,
+            string? sessionKey = null)
+        {
+            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+
+            DateTime? targetDate = null;
+            if (!string.IsNullOrWhiteSpace(date) && DateTime.TryParse(date.Trim(), out var parsedDate))
+                targetDate = parsedDate.Date;
+
+            TimeSpan? targetTime = null;
+            if (!string.IsNullOrWhiteSpace(time) && TimeSpan.TryParse(time.Trim(), out var parsedTime))
+                targetTime = parsedTime;
+
+            string? refreshWarning = null;
+            if (refresh && (!targetDate.HasValue || targetDate.Value == DateTime.Today))
+            {
+                var trig = await _trigger.TriggerDishOutStockSyncAsync(wait: true, ct: ct, timeout: TimeSpan.FromSeconds(40));
+                if (!trig.Ok)
+                    refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近同步数据";
+            }
+
+            var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct);
+            snapshot.refresh_warning = refreshWarning;
+            return Ok(new ApiResult<MeituanDishStockService.DishStockSnapshotResponse?> { code = 0, message = "", data = snapshot });
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<MeituanDishStockService.StocktakeBrief?>>> SaveDishStocktake(
+            [FromBody] MeituanDishStockService.SaveStocktakeRequest body,
+            string? sessionKey = null)
+        {
+            if (string.IsNullOrWhiteSpace(sessionKey)) return Unauthorized();
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey, "wechat_mini_openid");
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            try
+            {
+                var brief = await _dishStock.SaveStocktakeAsync(staff.id, staff.name ?? "", body, ct);
+                return Ok(new ApiResult<MeituanDishStockService.StocktakeBrief?> { code = 0, message = "", data = brief });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<MeituanDishStockService.StocktakeBrief?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<object?>>> DishStocktakeHistory(
+            string? startDate = null,
+            string? endDate = null,
+            string? sessionKey = null)
+        {
+            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            DateTime end = DateTime.TryParse(endDate?.Trim(), out var e) ? e.Date : DateTime.Today;
+            DateTime start = DateTime.TryParse(startDate?.Trim(), out var s) ? s.Date : end.AddDays(-30);
+            var list = await _dishStock.GetStocktakeHistoryAsync(start, end, ct);
+            return Ok(new ApiResult<object?> { code = 0, message = "", data = list });
         }
 
         [HttpGet]

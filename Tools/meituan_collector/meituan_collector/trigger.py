@@ -134,11 +134,20 @@ class TriggerServer:
         self.backfill_pending = 0
         self.last_round: dict[str, Any] | None = None
         self.last_trigger: dict[str, Any] | None = None
+        self.last_dish_out_stock: dict[str, Any] | None = None
+        self.last_dish_out_stock_realtime: dict[str, Any] | None = None
         self._pending = False
         self._pending_force = False
         self._pending_full_day = False
         self.last_popped_full_day = False
         self._waiters: list[asyncio.Future[dict[str, Any]]] = []
+        self._dish_pending = False
+        self._dish_force = False
+        self._dish_date: str | None = None
+        self._dish_waiters: list[asyncio.Future[dict[str, Any]]] = []
+        self._dish_rt_pending = False
+        self._dish_rt_days: int | None = None
+        self._dish_rt_waiters: list[asyncio.Future[dict[str, Any]]] = []
         self._server: asyncio.base_events.Server | None = None
 
     @property
@@ -148,7 +157,7 @@ class TriggerServer:
         return self.port
 
     def has_pending(self) -> bool:
-        return self._pending
+        return self._pending or self._dish_pending or self._dish_rt_pending
 
     def queue(self, force: bool = False, full_day: bool = False) -> asyncio.Future[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -180,6 +189,63 @@ class TriggerServer:
             if not fut.done():
                 fut.set_result(summary)
 
+    def queue_dish_out_stock(self, stat_date: str | None = None, force: bool = False) -> asyncio.Future[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._dish_pending = True
+        self._dish_force = self._dish_force or force
+        if stat_date:
+            self._dish_date = stat_date
+        self._dish_waiters.append(fut)
+        self.wakeup.set()
+        return fut
+
+    def pop_pending_dish_out_stock(self) -> tuple[bool, str | None, bool, list[asyncio.Future[dict[str, Any]]]]:
+        if not self._dish_pending:
+            return False, None, False, []
+        self.wakeup.clear()
+        stat_date = self._dish_date
+        force = self._dish_force
+        waiters = list(self._dish_waiters)
+        self._dish_pending = False
+        self._dish_force = False
+        self._dish_date = None
+        self._dish_waiters.clear()
+        return True, stat_date, force, waiters
+
+    def finish_dish_out_stock(self, waiters: list[asyncio.Future[dict[str, Any]]], summary: dict[str, Any]) -> None:
+        self.last_dish_out_stock = summary
+        for fut in waiters:
+            if not fut.done():
+                fut.set_result(summary)
+
+    def queue_dish_out_stock_realtime(self, days: int | None = None) -> asyncio.Future[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._dish_rt_pending = True
+        if days is not None:
+            self._dish_rt_days = days
+        self._dish_rt_waiters.append(fut)
+        self.wakeup.set()
+        return fut
+
+    def pop_pending_dish_out_stock_realtime(self) -> tuple[bool, int | None, list[asyncio.Future[dict[str, Any]]]]:
+        if not self._dish_rt_pending:
+            return False, None, []
+        self.wakeup.clear()
+        days = self._dish_rt_days
+        waiters = list(self._dish_rt_waiters)
+        self._dish_rt_pending = False
+        self._dish_rt_days = None
+        self._dish_rt_waiters.clear()
+        return True, days, waiters
+
+    def finish_dish_out_stock_realtime(self, waiters: list[asyncio.Future[dict[str, Any]]], summary: dict[str, Any]) -> None:
+        self.last_dish_out_stock_realtime = summary
+        for fut in waiters:
+            if not fut.done():
+                fut.set_result(summary)
+
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
         log.info("触发接口已监听 http://%s:%d（POST /trigger/today、GET /status）。", self.host, self.bound_port)
@@ -189,6 +255,14 @@ class TriggerServer:
             if not fut.done():
                 fut.set_result({"ok": False, "error": "server_stopped"})
         self._waiters.clear()
+        for fut in self._dish_waiters:
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "server_stopped"})
+        self._dish_waiters.clear()
+        for fut in self._dish_rt_waiters:
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "server_stopped"})
+        self._dish_rt_waiters.clear()
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -253,6 +327,8 @@ class TriggerServer:
                     "backfill_pending": self.backfill_pending,
                     "last_round": self.last_round,
                     "last_trigger": self.last_trigger,
+                    "last_dish_out_stock": self.last_dish_out_stock,
+                    "last_dish_out_stock_realtime": self.last_dish_out_stock_realtime,
                 })
                 return
 
@@ -305,6 +381,115 @@ class TriggerServer:
                         "ok": False,
                         "error": "timeout",
                         "message": "触发已入队或正在执行，等待结果超时。",
+                    })
+                    return
+                status = 503 if summary.get("error") == "need_login" else 200
+                await self._send_json(writer, status, summary)
+                return
+
+            if path == "/trigger/dish-out-stock-sync":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                if self.waiting_login:
+                    await self._send_json(writer, 503, {
+                        "ok": False,
+                        "error": "waiting_login",
+                        "message": "美团管家未登录，正在等待人工登录。",
+                    })
+                    return
+                wait = _truthy(query.get("wait", ["0"])[0])
+                days_raw = (query.get("days", [""])[0] or "").strip()
+                days_val = int(days_raw) if days_raw.isdigit() and int(days_raw) > 0 else None
+                fut = self.queue_dish_out_stock_realtime(days=days_val)
+                if not wait:
+                    await self._send_json(writer, 202, {
+                        "ok": True,
+                        "status": "queued",
+                        "days": days_val,
+                        "round_running": self.round_running,
+                    })
+                    return
+                try:
+                    summary = await asyncio.wait_for(asyncio.shield(fut), timeout=self.wait_timeout)
+                except TimeoutError:
+                    await self._send_json(writer, 504, {
+                        "ok": False,
+                        "error": "timeout",
+                        "message": "菜品沽清实时同步已入队或正在执行，等待结果超时。",
+                    })
+                    return
+                status = 503 if summary.get("error") == "need_login" else 200
+                await self._send_json(writer, status, summary)
+                return
+
+            if path == "/trigger/dish-out-stock":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                if self.waiting_login:
+                    await self._send_json(writer, 503, {
+                        "ok": False,
+                        "error": "waiting_login",
+                        "message": "美团管家未登录，正在等待人工登录。",
+                    })
+                    return
+                wait = _truthy(query.get("wait", ["0"])[0])
+                force = _truthy(query.get("force", ["0"])[0])
+                stat_date = (query.get("date", [""])[0] or "").strip() or None
+                fut = self.queue_dish_out_stock(stat_date=stat_date, force=force)
+                if not wait:
+                    await self._send_json(writer, 202, {
+                        "ok": True,
+                        "status": "queued",
+                        "date": stat_date,
+                        "force": force,
+                        "round_running": self.round_running,
+                    })
+                    return
+                try:
+                    summary = await asyncio.wait_for(asyncio.shield(fut), timeout=self.wait_timeout)
+                except TimeoutError:
+                    await self._send_json(writer, 504, {
+                        "ok": False,
+                        "error": "timeout",
+                        "message": "菜品沽清抓取已入队或正在执行，等待结果超时。",
+                    })
+                    return
+                status = 503 if summary.get("error") == "need_login" else 200
+                await self._send_json(writer, status, summary)
+                return
+
+            if path == "/trigger/dish-out-stock-sync":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                if self.waiting_login:
+                    await self._send_json(writer, 503, {
+                        "ok": False,
+                        "error": "waiting_login",
+                        "message": "美团管家未登录，正在等待人工登录。",
+                    })
+                    return
+                wait = _truthy(query.get("wait", ["0"])[0])
+                days_raw = (query.get("days", [""])[0] or "").strip()
+                days_val = int(days_raw) if days_raw.isdigit() and int(days_raw) > 0 else None
+                fut = self.queue_dish_out_stock_realtime(days=days_val)
+                if not wait:
+                    await self._send_json(writer, 202, {
+                        "ok": True,
+                        "status": "queued",
+                        "days": days_val,
+                        "round_running": self.round_running,
+                    })
+                    return
+                try:
+                    summary = await asyncio.wait_for(asyncio.shield(fut), timeout=self.wait_timeout)
+                except TimeoutError:
+                    await self._send_json(writer, 504, {
+                        "ok": False,
+                        "error": "timeout",
+                        "message": "菜品沽清实时同步已入队或正在执行，等待结果超时。",
                     })
                     return
                 status = 503 if summary.get("error") == "need_login" else 200
