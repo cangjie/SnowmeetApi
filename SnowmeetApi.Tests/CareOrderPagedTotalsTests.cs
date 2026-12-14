@@ -119,6 +119,41 @@ public class CareOrderPagedTotalsTests
     }
 
     [Fact]
+    public void ReceiptBreakdown_UsesNetDepositAndOtherReceiptsWithSameRefundRules()
+    {
+        var order = new Order { dealed = 1, payments = new()
+        {
+            new OrderPayment { pay_method = "储值支付", status = "支付成功", valid = 1, amount = 100,
+                refunds = new() { new OrderPaymentRefund { amount = 25, state = 1, refund_id = "" } } },
+            new OrderPayment { pay_method = "现金", status = "支付成功", valid = 1, amount = 50,
+                refunds = new() { new OrderPaymentRefund { amount = 10, state = 1, refund_id = "" } } },
+            new OrderPayment { pay_method = "储值支付", status = "待支付", valid = 1, amount = 999 },
+            new OrderPayment { pay_method = "储值支付", status = "支付成功", valid = 0, amount = 999 },
+        } };
+        var other = new Order { dealed = 0, payments = new()
+        {
+            new OrderPayment { pay_method = "储值支付", status = "支付成功", valid = 1, amount = 50,
+                refunds = new() { new OrderPaymentRefund { amount = 20, state = 0, refund_id = "pending", card_refund_batch_id = 1 } } },
+        } };
+        var fullyRefunded = new Order { dealed = 1, payments = new()
+        {
+            new OrderPayment { pay_method = "储值支付", status = "支付成功", valid = 1, amount = 30,
+                refunds = new() { new OrderPaymentRefund { amount = 30, state = 1, refund_id = "" } } },
+        } };
+        var orders = new[] { order, other, fullyRefunded };
+        Assert.Equal((125.0, 40.0), CareAmountRules.SummarizeReceiptBreakdown(orders));
+        Assert.Equal((75.0, 40.0), CareAmountRules.SummarizeReceiptBreakdown(orders, effectiveOnly: true));
+        var summary = CareAmountRules.SummarizeOrders(orders);
+        var breakdown = CareAmountRules.SummarizeReceiptBreakdown(orders);
+        Assert.Equal(summary.earn, breakdown.deposit + breakdown.actual);
+
+        // 普通退款已有渠道退款号时，沿用现有 refundAmount 口径（即使尚待回调）。
+        var pending = new Order { payments = new() { new OrderPayment { pay_method = "储值支付", status = "支付成功", valid = 1, amount = 40,
+            refunds = new() { new OrderPaymentRefund { amount = 10, state = 0, refund_id = "accepted" } } } } };
+        Assert.Equal((30.0, 0.0), CareAmountRules.SummarizeReceiptBreakdown(new[] { pending }));
+    }
+
+    [Fact]
     public async Task PagedCareList_ReturnsIdenticalFullResultSetTotalsOnEveryPage()
     {
         await using var f = await CoachFixture.Create();
@@ -130,7 +165,7 @@ public class CareOrderPagedTotalsTests
             type = "养护", shop = Wanlong, valid = 1, is_test = 0, dealed = 1, member_id = CoachFixture.StudentA,
             biz_date = now.AddHours(-4), create_date = now.AddHours(-4), pay_option = "普通", total_amount = 200,
             cares = new() { new Care { equipment = "双板", need_edge = 1, need_wax = 1, biz_type = "雪季养护", valid = 1, common_charge = 230, discount = 30, create_date = now.AddHours(-4) } },
-            payments = new() { new OrderPayment { pay_method = "微信支付", status = "支付成功", amount = 200, valid = 1,
+            payments = new() { new OrderPayment { pay_method = "储值支付", status = "支付成功", amount = 200, valid = 1,
                 refunds = new() { new OrderPaymentRefund { amount = 30, state = 1, refund_id = "rf-part" } } } }
         };
         var o2 = new Order
@@ -189,6 +224,8 @@ public class CareOrderPagedTotalsTests
             Assert.Equal(198.0, p.totalDiscountAmount); // 30 + 0 + 168
             Assert.Equal(180.0, p.totalRefundAmount);  // 部分退款 30 + 全额退款 150
             Assert.Equal(1970.0, p.totalEarnAmount);   // 200 - 30 + 1800 + 0 + (150 - 150)，不重复扣退款
+            Assert.Equal(170.0, p.totalDepositEarnAmount);
+            Assert.Equal(1800.0, p.totalActualEarnAmount);
             Assert.Equal(568.0, p.careChargeBeforeRefundAmount); // 原金额含全额退款 170
             Assert.Equal(1800.0, p.careCardBeforeRefundAmount);
             Assert.Equal(218.0, p.careDiscountBeforeRefundAmount); // 原减免含全额退款 20
@@ -200,9 +237,19 @@ public class CareOrderPagedTotalsTests
         Assert.Equal(new[] { o4.id, o3.id }, p1.items.Select(i => i.id).ToArray());
         Assert.Equal(new[] { o2.id, o1.id }, p2.items.Select(i => i.id).ToArray());
 
+        var depositRes = await ctl.GetOrdersByStaffPaged(null, null, "养护", null, now.AddDays(-1).Date, now.Date,
+            "session-7", null, pageIndex: 1, pageSize: 2, hasDeposit: true);
+        var depositPaged = ((ApiResult<OrderController.PagedOrderResult>)((OkObjectResult)depositRes.Result!).Value!).data!;
+        Assert.Equal(1, depositPaged.total);
+        Assert.Equal(170.0, depositPaged.totalEarnAmount);
+        Assert.Equal(170.0, depositPaged.totalDepositEarnAmount);
+        Assert.Equal(0.0, depositPaged.totalActualEarnAmount);
+
         var retailRes = await ctl.GetOrdersByStaffPaged(null, null, "零售", null, now.AddDays(-1).Date, now.Date, "session-7", null, pageIndex: 1, pageSize: 10);
         var retailPaged = ((ApiResult<OrderController.PagedOrderResult>)((OkObjectResult)retailRes.Result!).Value!).data!;
         Assert.Null(retailPaged.totalEarnAmount);
+        Assert.Null(retailPaged.totalDepositEarnAmount);
+        Assert.Null(retailPaged.totalActualEarnAmount);
         Assert.Null(retailPaged.totalChargeAmount);
         Assert.Null(retailPaged.totalCardAmount);
         Assert.Null(retailPaged.totalDiscountAmount);

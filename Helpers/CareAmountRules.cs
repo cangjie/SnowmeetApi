@@ -93,6 +93,27 @@ namespace SnowmeetApi.Helpers
             return (Cents(charge), Cents(card), Cents(discount), Cents(refund), Cents(earn));
         }
 
+        /// <summary>把净收款分为储值消费和其他支付；退款筛选与 Order.refundAmount 一致。</summary>
+        public static (double deposit, double actual) SummarizeReceiptBreakdown(IEnumerable<Order> orders, bool effectiveOnly = false)
+        {
+            IEnumerable<Order> source = effectiveOnly ? orders.Where(o => o.dealed == 1) : orders;
+            double deposit = 0, earn = 0;
+            foreach (Order order in source)
+            {
+                earn += order.totalEarnAmount;
+                foreach (OrderPayment payment in order.availablePayments.Where(p => p.pay_method == "储值支付"))
+                {
+                    double refunds = (payment.refunds ?? new List<OrderPaymentRefund>())
+                        .Where(r => r.refund_id != null && (r.state == 1 || !r.refund_id.Trim().Equals(""))
+                            && (r.card_refund_batch_id == null || r.state == 1))
+                        .Sum(r => r.amount);
+                    deposit += payment.amount - refunds;
+                }
+            }
+            double depositTotal = Cents(deposit);
+            return (depositTotal, Cents(Cents(earn) - depositTotal));
+        }
+
         private static double Cents(double value)
         {
             return Math.Round(value, 2, MidpointRounding.AwayFromZero);

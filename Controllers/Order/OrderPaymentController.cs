@@ -562,6 +562,16 @@ namespace SnowmeetApi.Controllers.Order
             {
                 return BadRequest();
             }
+            if (payment != null && await _context.order.AsNoTracking().AnyAsync(o => o.id == payment.order_id && o.valid == 1 && o.type == "养护")
+                && await _context.careRefundApproval.AsNoTracking().AnyAsync(a => a.order_id == payment.order_id
+                    && (a.status == "pending" || a.status == "processing" || a.status == "unknown")))
+                return BadRequest(new { code = 1, message = "已有待处理退款申请，请在授权页面处理" });
+            if (payment != null && await _context.order.AsNoTracking()
+                    .AnyAsync(o => o.id == payment.order_id && o.valid == 1 && o.type == "养护"))
+            {
+                if (await SnowmeetApi.Services.CareRefundApprovalService.RequiresApprovalAsync(_context, payment.order_id, staff.title_level))
+                    return BadRequest(new { code = 1, message = SnowmeetApi.Services.CareRefundApprovalService.ApprovalRequired });
+            }
             OrderPaymentRefund? refund = await RefundCore(payment, amount, reason, staff.id, "", skipassId);
             if (refund == null)
             {
@@ -588,6 +598,17 @@ namespace SnowmeetApi.Controllers.Order
                     .Where(SnowmeetApi.Helpers.RefundRequestRules.CountsAsRequested).SumAsync(r => (double?)r.amount) ?? 0;
                 if (!double.IsFinite(amount) || amount <= 0 || Math.Round(amount, 2) > Math.Round(quote.refundable, 2)
                     || Math.Round(requested + amount, 2) > Math.Round(payment.amount, 2)) return null;
+            }
+            bool isCare = await _context.order.AsNoTracking().AnyAsync(o => o.id == payment.order_id && o.valid == 1 && o.type == "养护");
+            await using var careTx = isCare && _context.Database.CurrentTransaction == null
+                ? await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            if (careTx != null) await SnowmeetApi.Services.CareCardSaleService.LockAsync(_context, "care-card-order:" + payment.order_id);
+            if (isCare && await _context.careRefundApproval.AsNoTracking().AnyAsync(a => a.order_id == payment.order_id
+                    && (a.status == "pending" || a.status == "processing" || a.status == "unknown"))) return null;
+            if (isCare && staffId != null)
+            {
+                int level = await _context.staff.AsNoTracking().Where(s => s.id == staffId).Select(s => s.title_level).FirstOrDefaultAsync();
+                if (await SnowmeetApi.Services.CareRefundApprovalService.RequiresApprovalAsync(_context, payment.order_id, level)) return null;
             }
             int paymentId = payment.id;
             if (!payment.status.Equals("支付成功"))
@@ -627,6 +648,7 @@ namespace SnowmeetApi.Controllers.Order
             };
             await _context.orderPaymentRefund.AddAsync(refund);
             await _context.SaveChangesAsync();
+            if (careTx != null) { await careTx.CommitAsync(); await careTx.DisposeAsync(); }
 
             switch(payment.pay_method.Trim())
             {

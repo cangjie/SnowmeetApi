@@ -22,10 +22,21 @@ public sealed class CardOrderRefundService(ApplicationDBContext db)
             && r.card_refund_state == "sending" && db.cardOrderRefundBatch.Any(b => b.id == r.card_refund_batch_id
                 && b.order_id == r.order_id && b.status == "processing"));
 
-    public async Task<Preparation> PrepareAsync(int orderId, int? staffId, string reason, List<OrderPaymentRefund> requested)
+    public async Task<Preparation> PrepareAsync(int orderId, int? staffId, string reason, List<OrderPaymentRefund> requested, bool approvedApplication = false)
     {
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         await CareCardSaleService.LockAsync(db, "care-card-order:" + orderId);
+
+        if (!approvedApplication && await db.careRefundApproval.AsNoTracking().AnyAsync(a => a.order_id == orderId
+                && (a.status == "pending" || a.status == "processing" || a.status == "unknown")))
+            return new Preparation(null, "已有待处理退款申请，请在授权页面处理");
+
+        if (staffId != null)
+        {
+            int level = await db.staff.AsNoTracking().Where(s => s.id == staffId).Select(s => s.title_level).FirstOrDefaultAsync();
+            if (await CareRefundApprovalService.RequiresApprovalAsync(db, orderId, level))
+                return new Preparation(null, CareRefundApprovalService.ApprovalRequired);
+        }
 
         var existing = await db.cardOrderRefundBatch.AsNoTracking().Where(b => b.order_id == orderId && b.status != "failed")
             .OrderByDescending(b => b.id).FirstOrDefaultAsync();

@@ -1277,6 +1277,8 @@ namespace SnowmeetApi.Controllers
             public List<SnowmeetApi.Models.Order> items { get; set; } = new();
             public int total { get; set; } = 0;
             public double? totalEarnAmount { get; set; }
+            public double? totalDepositEarnAmount { get; set; }
+            public double? totalActualEarnAmount { get; set; }
             public double? totalChargeAmount { get; set; }
             public double? totalCardAmount { get; set; }
             public double? totalDiscountAmount { get; set; }
@@ -1513,6 +1515,8 @@ namespace SnowmeetApi.Controllers
                 await FillCareCardAmountsAsync(amountOrders);
                 (result.totalChargeAmount, result.totalCardAmount, result.totalDiscountAmount, result.totalRefundAmount, result.totalEarnAmount) =
                     CareAmountRules.SummarizeOrders(filtered, effectiveOnly: isEntertain == true);
+                (result.totalDepositEarnAmount, result.totalActualEarnAmount) =
+                    CareAmountRules.SummarizeReceiptBreakdown(filtered, effectiveOnly: isEntertain == true);
                 (result.careChargeBeforeRefundAmount, result.careCardBeforeRefundAmount, result.careDiscountBeforeRefundAmount, _, _) =
                     CareAmountRules.SummarizeOrders(filtered, effectiveOnly: isEntertain == true, includeRefundedAmounts: true);
                 await CareEquipmentMergeService.ApplyAsync(_db, paged.Where(o => o.cares != null).SelectMany(o => o.cares!));
@@ -3640,7 +3644,7 @@ namespace SnowmeetApi.Controllers
         // 这类调用方应在传入的 refunds 上预填 oper_member_id，把"谁发起的"记在会员维度。
         [NonAction]
         public async Task<ApiResult<Models.Order?>> RefundCore(Models.Order order, Staff? staff, List<OrderPaymentRefund> refunds,
-            bool rentLockHeld = false)
+            bool rentLockHeld = false, bool approvedCareApplication = false)
         {
             if (order?.type == "租赁" && !rentLockHeld)
                 return await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, order.id, async () =>
@@ -3663,6 +3667,15 @@ namespace SnowmeetApi.Controllers
                         return new ApiResult<Models.Order?> { code = 1, message = "该笔支付的可退金额已变化，请刷新后重试" };
                 }
             }
+            await using var careTx = order?.type == "养护" && _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            if (careTx != null) await CareCardSaleService.LockAsync(_db, "care-card-order:" + order.id);
+            if (order?.type == "养护" && !approvedCareApplication && await _db.careRefundApproval.AsNoTracking().AnyAsync(a => a.order_id == order.id
+                    && (a.status == "pending" || a.status == "processing" || a.status == "unknown")))
+                return new ApiResult<Models.Order?> { code = 1, message = "已有待处理退款申请，请在授权页面处理" };
+            if (order?.type == "养护" && staff != null
+                && await CareRefundApprovalService.RequiresApprovalAsync(_db, order.id, staff.title_level))
+                return new ApiResult<Models.Order?> { code = 1, message = CareRefundApprovalService.ApprovalRequired };
             if (await CareCardSaleService.ContainsCardSaleAsync(_db, order.id))
                 return new ApiResult<Models.Order?> { code = 1, message = "含卡订单不允许退款，取消养护只返还次数", data = null };
             int orderId = order.id;
@@ -3704,6 +3717,7 @@ namespace SnowmeetApi.Controllers
                 return new ApiResult<Models.Order?>() { code = 1, message = message, data = null };
             }
             await _db.SaveChangesAsync();
+            if (careTx != null) { await careTx.CommitAsync(); await careTx.DisposeAsync(); }
             AliController? _aliHelper = null;
             TenpayController? _weHelper = null;
             for (int i = 0; i < refunds.Count; i++)
@@ -3801,6 +3815,11 @@ namespace SnowmeetApi.Controllers
         [HttpPost("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> Refund([FromRoute] int orderId,
         [FromBody] List<OrderPaymentRefund> refunds, [FromQuery] string sessionKey, [FromQuery] string sessionType = "wechat_mini_openid")
+            => await RefundInternal(orderId, refunds, sessionKey, sessionType, false);
+
+        [NonAction]
+        public async Task<ActionResult<ApiResult<Models.Order?>>> RefundInternal(int orderId,
+            List<OrderPaymentRefund> refunds, string sessionKey, string sessionType, bool approvedApplication)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff == null || staff.title_level < 100)
@@ -3811,6 +3830,15 @@ namespace SnowmeetApi.Controllers
                     message = "没有权限",
                     data = null
                 });
+            }
+            bool isCareRefund = await _db.order.AsNoTracking().AnyAsync(o => o.id == orderId && o.valid == 1 && o.type == "养护");
+            if (isCareRefund && !approvedApplication && await _db.careRefundApproval.AsNoTracking().AnyAsync(a => a.order_id == orderId
+                    && (a.status == "pending" || a.status == "processing" || a.status == "unknown")))
+                return Ok(new ApiResult<Models.Order?> { code = 1, message = "已有待处理退款申请，请在授权页面处理" });
+            if (isCareRefund && staff.title_level < 200)
+            {
+                if (await CareRefundApprovalService.RequiresApprovalAsync(_db, orderId, staff.title_level))
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = CareRefundApprovalService.ApprovalRequired });
             }
             if (await CareCardSaleService.ContainsCardSaleAsync(_db, orderId))
             {
@@ -3828,7 +3856,7 @@ namespace SnowmeetApi.Controllers
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = "请填写退款备注" });
                 if (reason.Length > 40)
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = "退款备注不能超过40个字符" });
-                var prepared = await service.PrepareAsync(orderId, staff.id, reason, refunds);
+                var prepared = await service.PrepareAsync(orderId, staff.id, reason, refunds, approvedApplication);
                 if (prepared.BatchId == null)
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = prepared.Error });
                 string status = await service.SubmitPreparedAsync(prepared.BatchId.Value, _config, _http);
@@ -3887,7 +3915,7 @@ namespace SnowmeetApi.Controllers
                 });
                 return Ok(restaurantResult);
             }
-            ApiResult<Models.Order?> result = await RefundCore(order, staff, refunds);
+            ApiResult<Models.Order?> result = await RefundCore(order, staff, refunds, approvedCareApplication: approvedApplication);
             return Ok(result);
         }
         [HttpGet("{tempOrderId}")]

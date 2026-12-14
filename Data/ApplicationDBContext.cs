@@ -221,6 +221,7 @@ namespace SnowmeetApi.Data
         public DbSet<Models.Rent.RentRewardRefund> rentRewardRefund { get; set; }
         public DbSet<Models.PunchCard> punchCard { get; set; }
         public DbSet<CardOrderRefundBatch> cardOrderRefundBatch { get; set; }
+        public DbSet<CareRefundApproval> careRefundApproval { get; set; }
         public DbSet<CardOrderRefundCard> cardOrderRefundCard { get; set; }
         public DbSet<Models.PunchCardUsed> punchCardUsed { get; set; }
         public DbSet<Models.MemberTag> memberTag { get; set; }
