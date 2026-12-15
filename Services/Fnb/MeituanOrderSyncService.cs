@@ -53,6 +53,7 @@ namespace SnowmeetApi.Services.Fnb
             public decimal discount { get; set; }
             public string? pay_type_names { get; set; }
             public string? on_account_name { get; set; }
+            public decimal? on_account_amount { get; set; }
             public string? comment { get; set; }
             public string? order_time { get; set; }
             public string? checkout_time { get; set; }
@@ -102,6 +103,7 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? BillAmount { get; init; }
             public decimal EffectiveAmount => BillAmount ?? RoAmount;
             public DateTime AnchorTime { get; init; }
+            public bool IsOnAccount { get; init; }
         }
 
         public sealed class MatchDecision
@@ -119,6 +121,64 @@ namespace SnowmeetApi.Services.Fnb
             return cleaned;
         }
 
+        public static readonly DateTime DefaultOnAccountAutoCreateSince = new(2026, 12, 1);
+        public DateTime OnAccountAutoCreateSince { get; set; } = DefaultOnAccountAutoCreateSince;
+
+        public static bool IsOnAccountOrder(SyncOrderItem item)
+        {
+            if (!string.Equals(item.kind?.Trim(), "店内", StringComparison.Ordinal)) return false;
+            if (item.status != 300) return false;
+            if ((item.on_account_amount ?? 0m) > 0m) return true;
+            return !string.IsNullOrWhiteSpace(item.pay_type_names) &&
+                   item.pay_type_names.Contains("挂账", StringComparison.Ordinal);
+        }
+
+        public static decimal ResolveOnAccountAmount(SyncOrderItem item)
+        {
+            if (item.on_account_amount.HasValue && item.on_account_amount.Value > 0m)
+                return decimal.Round(item.on_account_amount.Value, 2);
+
+            if (!string.IsNullOrWhiteSpace(item.latest_json))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(item.latest_json);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                        doc.RootElement.TryGetProperty("detail", out var detailEl) &&
+                        detailEl.ValueKind == JsonValueKind.Object &&
+                        detailEl.TryGetProperty("payList", out var payList) &&
+                        payList.ValueKind == JsonValueKind.Array)
+                    {
+                        decimal sumFen = 0m;
+                        foreach (var p in payList.EnumerateArray())
+                        {
+                            if (p.ValueKind != JsonValueKind.Object) continue;
+                            int st = p.TryGetProperty("status", out var stEl) && stEl.ValueKind == JsonValueKind.Number && stEl.TryGetInt32(out var stVal) ? stVal : 1;
+                            if (st != 1) continue;
+                            int payType = p.TryGetProperty("payType", out var ptEl) && ptEl.ValueKind == JsonValueKind.Number && ptEl.TryGetInt32(out var ptVal) ? ptVal : 0;
+                            string payName = p.TryGetProperty("payTypeName", out var pnEl) && pnEl.ValueKind == JsonValueKind.String ? (pnEl.GetString() ?? "") : "";
+                            if (payType == 21 || payName.Contains("挂账", StringComparison.Ordinal))
+                            {
+                                if (p.TryGetProperty("payed", out var pyEl) && pyEl.ValueKind == JsonValueKind.Number && pyEl.TryGetDecimal(out var pyFen))
+                                    sumFen += pyFen;
+                            }
+                        }
+                        if (sumFen > 0m) return decimal.Round(sumFen / 100m, 2);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.pay_type_names) &&
+                item.pay_type_names.Trim() == "挂账消费")
+            {
+                return item.payed > 0m ? decimal.Round(item.payed, 2) : decimal.Round(item.receivable, 2);
+            }
+            return 0m;
+        }
+
         public static bool IsEligibleForMatching(SyncOrderItem item)
         {
             if (!string.Equals(item.kind?.Trim(), "店内", StringComparison.Ordinal)) return false;
@@ -126,6 +186,7 @@ namespace SnowmeetApi.Services.Fnb
             if (item.status == 300 && !string.IsNullOrWhiteSpace(item.pay_type_names) &&
                 item.pay_type_names.Contains("小程序", StringComparison.Ordinal))
                 return true;
+            if (IsOnAccountOrder(item)) return true;
             return false;
         }
 
@@ -176,8 +237,53 @@ namespace SnowmeetApi.Services.Fnb
 
                 string normTable = NormalizeTableNo(item.raw_table_name);
                 int sameTableInWindow = CountOverlappingSameTable(item, normTable, unmatchedEligible, existingByNo);
-                var pool = candidates.Where(c => !usedRoIds.Contains(c.RestaurantOrderId)).ToList();
-                var (decision, failReason) = TryMatch(item, pool, sameTableInWindow);
+                bool isOnAcc = IsOnAccountOrder(item);
+                var pool = candidates
+                    .Where(c => !usedRoIds.Contains(c.RestaurantOrderId) && (isOnAcc || !c.IsOnAccount))
+                    .ToList();
+                var matchPool = isOnAcc ? pool.Where(c => c.IsOnAccount).ToList() : pool;
+                var (decision, failReason) = TryMatch(item, matchPool, sameTableInWindow);
+
+                if (decision == null && isOnAcc)
+                {
+                    decimal onAccAmount = ResolveOnAccountAmount(item);
+                    DateTime bizDate = ParseBusinessDate(item.business_date);
+                    if (onAccAmount > 0m)
+                    {
+                        if (bizDate < OnAccountAutoCreateSince)
+                        {
+                            summary.unmatched++;
+                            summary.results.Add(new SyncOrderResult
+                            {
+                                order_no = item.order_no,
+                                linked = false,
+                                match_reason = $"早于挂账自动建单起始日期({OnAccountAutoCreateSince:yyyy-MM-dd})"
+                            });
+                            continue;
+                        }
+                        var autoCreated = await AutoCreateOnAccountOrderAsync(item, onAccAmount, ct);
+                        existingByNo[item.order_no] = autoCreated;
+                        var firstLink = autoCreated.links.FirstOrDefault();
+                        if (firstLink != null) usedRoIds.Add(firstLink.restaurant_order_id);
+                        summary.matched_new++;
+                        summary.results.Add(new SyncOrderResult
+                        {
+                            order_no = item.order_no,
+                            linked = true,
+                            updated = true,
+                            db_id = autoCreated.id,
+                            synced_version = autoCreated.current_version,
+                            synced_hash = autoCreated.content_hash,
+                            match_tier = firstLink?.match_tier ?? "ON_ACCOUNT",
+                            match_reason = firstLink?.match_reason ?? "美团挂账单自动同步建单",
+                            amount_diff = 0m,
+                            order_ids = firstLink != null ? new List<int> { firstLink.order_id } : new List<int>(),
+                            restaurant_order_ids = firstLink != null ? new List<int> { firstLink.restaurant_order_id } : new List<int>()
+                        });
+                        continue;
+                    }
+                }
+
                 if (decision == null)
                 {
                     summary.unmatched++;
@@ -238,7 +344,8 @@ namespace SnowmeetApi.Services.Fnb
                     Entertain = r.entertain,
                     RoCheckout = r.checkout_time,
                     OrderCreate = o.create_date,
-                    OrderTotal = o.total_amount
+                    OrderTotal = o.total_amount,
+                    IsOnAccount = r.is_on_account || o.pay_option == "挂账"
                 }).ToListAsync(ct);
 
             var orderIds = roRows.Select(x => x.OrderId).Distinct().ToList();
@@ -266,7 +373,7 @@ namespace SnowmeetApi.Services.Fnb
                 bool hasSession = sessions.TryGetValue(row.OrderId, out var billAmount);
                 decimal roAmt = row.RoAmount ?? (decimal)row.OrderTotal;
                 bool isFreeConfirmed = !hasPaid && roAmt == 0m && row.Entertain != true && hasSession;
-                if (!hasPaid && !isFreeConfirmed) continue;
+                if (!hasPaid && !isFreeConfirmed && !row.IsOnAccount) continue;
 
                 decimal? effectiveBill = (hasSession && billAmount.HasValue && roCountByOrder[row.OrderId] == 1)
                     ? billAmount.Value
@@ -280,7 +387,8 @@ namespace SnowmeetApi.Services.Fnb
                     TableNo = NormalizeTableNo(row.TableNo),
                     RoAmount = roAmt,
                     BillAmount = effectiveBill,
-                    AnchorTime = hasPaid ? paidDate : (row.RoCheckout ?? row.OrderCreate)
+                    AnchorTime = hasPaid ? paidDate : (row.RoCheckout ?? row.OrderCreate),
+                    IsOnAccount = row.IsOnAccount
                 });
             }
             return result;
@@ -471,6 +579,7 @@ namespace SnowmeetApi.Services.Fnb
                 discount = item.discount,
                 pay_type_names = Trunc(item.pay_type_names, 255),
                 on_account_name = Trunc(item.on_account_name, 64),
+                on_account_amount = ResolveOnAccountAmount(item) is decimal oaAmt && oaAmt > 0m ? oaAmt : null,
                 comment = Trunc(item.comment, 500),
                 order_time = ParseBeijingTime(item.order_time),
                 checkout_time = ParseBeijingTime(item.checkout_time),
@@ -500,6 +609,136 @@ namespace SnowmeetApi.Services.Fnb
 
             _db.meituanOrder.Add(entity);
             await _db.SaveChangesAsync(ct);
+            return entity;
+        }
+
+        async Task<MeituanOrder> AutoCreateOnAccountOrderAsync(SyncOrderItem item, decimal onAccAmount, CancellationToken ct)
+        {
+            var now = DateTime.Now;
+            DateTime bizDate = ParseBusinessDate(item.business_date);
+            DateTime bizTime = ParseBeijingTime(item.checkout_time) ?? ParseBeijingTime(item.order_time) ?? bizDate.Date.AddHours(12);
+            string reqId = Trunc("mt:" + item.order_no, 36) ?? ("mt:" + item.order_no);
+            string normTable = NormalizeTableNo(item.raw_table_name);
+            if (string.IsNullOrWhiteSpace(normTable)) normTable = "未填";
+            bool isMixed = !string.IsNullOrWhiteSpace(item.pay_type_names) &&
+                           item.pay_type_names.Trim() != "挂账消费" &&
+                           Math.Abs(item.receivable - onAccAmount) > 0.01m;
+            string memo = isMixed
+                ? $"混合支付，原单应收 ¥{item.receivable:0.00}，其中挂账 ¥{onAccAmount:0.00}"
+                : "";
+
+            string prefix = "QJ_CY_" + bizTime.ToString("yyMMdd") + "_";
+            await using var tx = await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
+            await CareCardSaleService.LockAsync(_db, "restaurant-code:" + prefix);
+
+            var existingRo = await _db.restaurantOrder.AsNoTracking().FirstOrDefaultAsync(r => r.request_id == reqId && !r.deleted, ct);
+            Models.Order order;
+            RestaurantOrder ro;
+            if (existingRo != null)
+            {
+                ro = existingRo;
+                order = await _db.order.AsNoTracking().SingleAsync(o => o.id == existingRo.order_id, ct);
+            }
+            else
+            {
+                var codes = await _db.order.AsNoTracking()
+                    .Where(o => o.code != null && o.code.StartsWith(prefix))
+                    .Select(o => o.code!)
+                    .ToListAsync(ct);
+                int seq = codes.Select(c => int.TryParse(c.Substring(prefix.Length), out var n) ? n : 0).DefaultIfEmpty(0).Max() + 1;
+
+                order = new Models.Order
+                {
+                    shop = "多呆一会儿吧",
+                    type = "餐饮",
+                    code = prefix + seq.ToString("D5"),
+                    order_source = RestaurantOrder.OrderSource,
+                    source_order_no = reqId,
+                    pay_option = "挂账",
+                    member_id = null,
+                    staff_id = null,
+                    memo = memo,
+                    total_amount = (double)onAccAmount,
+                    paying_amount = (double)onAccAmount,
+                    entertain = 0,
+                    dealed = 0,
+                    valid = 1,
+                    closed = 0,
+                    is_test = 0,
+                    recepting = 0,
+                    biz_date = bizTime,
+                    create_date = now
+                };
+                _db.order.Add(order);
+                await _db.SaveChangesAsync(ct);
+
+                ro = new RestaurantOrder
+                {
+                    order_id = order.id,
+                    is_original = true,
+                    table_no = Trunc(normTable, 30) ?? "未填",
+                    amount = onAccAmount,
+                    discount_amount = 0m,
+                    entertain = false,
+                    memo = memo,
+                    staff_id = null,
+                    checkout_time = bizTime,
+                    request_id = reqId,
+                    is_on_account = true,
+                    on_account_confirm_status = "unconfirmed",
+                    on_account_name = Trunc(item.on_account_name, 64),
+                    create_date = now
+                };
+                _db.restaurantOrder.Add(ro);
+                _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog(
+                    "Order", "OrderState", order.id, "美团挂账自动建单", null, null, null, "挂账未结",
+                    $"美团单号 {item.order_no}，挂账人 {item.on_account_name ?? "未留"}，金额 ¥{onAccAmount:0.00}"));
+                await _db.SaveChangesAsync(ct);
+            }
+
+            var entity = new MeituanOrder
+            {
+                order_no = item.order_no,
+                meituan_order_id = item.meituan_order_id ?? "",
+                business_date = bizDate,
+                kind = item.kind ?? "店内",
+                source_name = Trunc(item.source_name, 64),
+                status = item.status,
+                status_name = Trunc(item.status_name, 32),
+                raw_table_name = Trunc(item.raw_table_name, 64),
+                table_no = Trunc(normTable, 32),
+                amount = item.amount,
+                receivable = item.receivable,
+                payed = item.payed,
+                income = item.income,
+                discount = item.discount,
+                pay_type_names = Trunc(item.pay_type_names, 255),
+                on_account_name = Trunc(item.on_account_name, 64),
+                on_account_amount = onAccAmount,
+                comment = Trunc(item.comment, 500),
+                order_time = ParseBeijingTime(item.order_time),
+                checkout_time = ParseBeijingTime(item.checkout_time),
+                current_version = Math.Max(1, item.version),
+                content_hash = Trunc(item.content_hash, 64) ?? "",
+                latest_json = string.IsNullOrWhiteSpace(item.latest_json) ? "{}" : item.latest_json,
+                create_date = now,
+                update_date = now
+            };
+            entity.links.Add(new MeituanOrderLink
+            {
+                meituan_order_no = item.order_no,
+                order_id = order.id,
+                restaurant_order_id = ro.id,
+                match_tier = "ON_ACCOUNT",
+                match_reason = "美团挂账单自动同步建单",
+                amount_diff = 0m,
+                active = true,
+                create_date = now
+            });
+            AppendModLogs(entity, item, previousVersion: 0, now);
+            _db.meituanOrder.Add(entity);
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
             return entity;
         }
 
@@ -551,6 +790,8 @@ namespace SnowmeetApi.Services.Fnb
             existing.discount = item.discount;
             existing.pay_type_names = Trunc(item.pay_type_names, 255);
             existing.on_account_name = Trunc(item.on_account_name, 64);
+            decimal newOnAcc = ResolveOnAccountAmount(item);
+            if (newOnAcc > 0m) existing.on_account_amount = newOnAcc;
             existing.comment = Trunc(item.comment, 500);
             existing.order_time = ParseBeijingTime(item.order_time) ?? existing.order_time;
             existing.checkout_time = ParseBeijingTime(item.checkout_time) ?? existing.checkout_time;
@@ -578,6 +819,47 @@ namespace SnowmeetApi.Services.Fnb
             }
 
             await _db.SaveChangesAsync(ct);
+
+            var autoLink = links.FirstOrDefault(l => l.match_tier == "ON_ACCOUNT");
+            if (autoLink != null)
+            {
+                var linkedOrder = await _db.order.AsTracking().FirstOrDefaultAsync(o => o.id == autoLink.order_id && o.valid == 1, ct);
+                var linkedRo = await _db.restaurantOrder.AsTracking().FirstOrDefaultAsync(r => r.id == autoLink.restaurant_order_id && !r.deleted, ct);
+                if (linkedOrder != null && linkedRo != null)
+                {
+                    decimal paidAmt = await _db.orderPayment.AsNoTracking()
+                        .Where(p => p.order_id == linkedOrder.id && p.valid == 1 && p.status == "支付成功")
+                        .SumAsync(p => (decimal)p.amount, ct);
+                    if (paidAmt == 0m)
+                    {
+                        if (newOnAcc <= 0m || item.status == 400)
+                        {
+                            linkedOrder.closed = 1;
+                            linkedOrder.paying_amount = null;
+                            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog(
+                                "Order", "OrderState", linkedOrder.id, "美团挂账单同步关闭", null, null, "挂账未结", "订单关闭",
+                                $"美团单 {existing.order_no} 状态={item.status} 挂账金额={newOnAcc:0.00}"));
+                        }
+                        else if (linkedRo.amount != newOnAcc)
+                        {
+                            linkedRo.amount = newOnAcc;
+                            linkedRo.on_account_name = Trunc(item.on_account_name, 64);
+                            linkedOrder.total_amount = (double)newOnAcc;
+                            linkedOrder.paying_amount = (double)newOnAcc;
+                        }
+                        await _db.SaveChangesAsync(ct);
+                    }
+                    else
+                    {
+                        var trackedLink = await _db.meituanOrderLink.AsTracking().FirstOrDefaultAsync(l => l.id == autoLink.id, ct);
+                        if (trackedLink != null)
+                        {
+                            trackedLink.amount_diff = decimal.Round((decimal)linkedOrder.total_amount - newOnAcc, 2);
+                            await _db.SaveChangesAsync(ct);
+                        }
+                    }
+                }
+            }
 
             return new SyncOrderResult
             {

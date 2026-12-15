@@ -35,6 +35,7 @@ namespace SnowmeetApi.Models
         public string? pay_type_names { get; set; }
         [MaxLength(64)]
         public string? on_account_name { get; set; }
+        public decimal? on_account_amount { get; set; }
         [MaxLength(500)]
         public string? comment { get; set; }
         public DateTime? order_time { get; set; }
@@ -104,5 +105,7 @@ namespace SnowmeetApi.Models
         public bool hasAmountDiff { get; set; }
         public bool hasGift { get; set; }
         public List<string> matchTiers { get; set; } = new();
+        public string? onAccountName { get; set; }
+        public decimal? onAccountAmount { get; set; }
     }
 }

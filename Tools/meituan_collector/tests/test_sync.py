@@ -122,3 +122,31 @@ class FieldLogAndSyncMarkTest(unittest.TestCase):
             self.assertEqual(updated_doc["sync"]["dbId"], 12)
             self.assertEqual(updated_doc["sync"]["matchTier"], "L1")
             self.assertFalse(sync.is_sync_candidate(updated_doc))
+
+    def test_on_account_order_eligibility_and_amount(self):
+        doc = {
+            "kind": "店内",
+            "version": 1,
+            "detail": {
+                "orderBase": {
+                    "orderNo": "170549072612140006",
+                    "status": 300,
+                    "statusName": "已结账",
+                    "businessTime": "2026/12/14",
+                    "tableName": "【厅5】",
+                    "amount": 26800,
+                    "receivable": 26800,
+                    "payed": 26800,
+                },
+                "payList": [
+                    {"payType": 21, "payTypeName": "挂账消费", "payed": 26800, "status": 1},
+                    {"payType": 21, "payTypeName": "挂账消费", "payed": 5000, "status": 2},
+                ],
+                "onAccount": {"name": "崔洋"},
+            },
+        }
+        self.assertTrue(sync.is_eligible_for_matching(doc))
+        item = sync.build_sync_item(doc, "2026-12-14")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["on_account_name"], "崔洋")
+        self.assertEqual(item["on_account_amount"], 268.0)

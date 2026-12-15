@@ -145,7 +145,7 @@ public class MeituanOrderSyncTests
                 MtItem("MT_L3", "【厅1】", 166m, 142m, 142m, new DateTime(2026, 12, 7, 18, 51, 46), new DateTime(2026, 12, 7, 21, 27, 15)),
                 MtItem("MT_L4", "【厅2】", 582m, 334m, 334m, new DateTime(2026, 12, 8, 18, 35, 55), new DateTime(2026, 12, 8, 21, 11, 38)),
                 MtItem("MT_L5", "【卡3】", 188m, 188m, 188m, new DateTime(2026, 12, 9, 19, 30, 0), new DateTime(2026, 12, 9, 20, 15, 0)),
-                MtItem("MT_GUA", "【厅3】", 258m, 258m, 258m, new DateTime(2026, 12, 9, 17, 31, 0), new DateTime(2026, 12, 9, 19, 34, 0), payTypes: "挂账消费"),
+                MtItem("MT_GUA", "【厅3】", 258m, 258m, 258m, new DateTime(2026, 12, 9, 17, 31, 0), new DateTime(2026, 12, 9, 19, 34, 0), payTypes: "现金"),
             }
         };
 

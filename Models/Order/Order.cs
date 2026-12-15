@@ -171,6 +171,11 @@ namespace SnowmeetApi.Models
         [NotMapped]
         public RestaurantOrder? restaurantInfo { get; set; }
         [NotMapped]
+        public bool isRestaurantOnAccount => type == "餐饮" && order_source == RestaurantOrder.OrderSource
+            && ((pay_option ?? "").Trim() == "挂账"
+                || (restaurantInfo?.is_on_account ?? false)
+                || (restaurantLines?.Any(r => r != null && !r.deleted && r.is_on_account) ?? false));
+        [NotMapped]
         public List<RestaurantOrder> restaurantLines { get; set; } = new();
         [NotMapped]
         public MeituanOrderListSummary? meituanSummary { get; set; }
@@ -850,6 +855,18 @@ namespace SnowmeetApi.Models
                             status = OrderStatus.挂账.ToString();
                         }
                     }
+                }
+                if (isRestaurantOnAccount)
+                {
+                    if (closed == 1) return OrderStatus.订单关闭.ToString();
+                    if (refundAmount > 0)
+                        return refundAmount < paidAmount ? OrderStatus.部分退款.ToString() : OrderStatus.全额退款.ToString();
+                    if ((paying_amount ?? 0) > 0)
+                        return paidAmount > 0 ? "挂账部分结" : "挂账未结";
+                    if (totalCharge > 0 && (paidAmount >= totalCharge || dealed == 1))
+                        return "挂账已结";
+                    if (totalCharge > 0 && paidAmount == 0)
+                        return "挂账未结";
                 }
                 if (type == "餐饮" && order_source == RestaurantOrder.OrderSource && paying_amount > 0 && paidAmount > 0)
                     status = OrderStatus.部分支付.ToString();

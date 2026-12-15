@@ -24,6 +24,26 @@ public class RestaurantOrder
     [NotMapped] public string payment_state { get; set; } = "";
     public DateTime? checkout_time { get; set; }
     [MaxLength(36)] public string request_id { get; set; } = "";
+    public bool is_on_account { get; set; } = false;
+    [MaxLength(16)] public string? on_account_confirm_status { get; set; }
+    [MaxLength(64)] public string? on_account_name { get; set; }
+    public DateTime? on_account_confirmed_at { get; set; }
+    public int? on_account_confirmed_member_id { get; set; }
+    public int? on_account_confirmed_staff_id { get; set; }
+    public DateTime create_date { get; set; } = DateTime.Now;
+}
+
+[Table("restaurant_on_account_confirm")]
+public class RestaurantOnAccountConfirm
+{
+    [Key] public int id { get; set; }
+    [MaxLength(64)] public string code { get; set; } = "";
+    public int order_id { get; set; }
+    public int staff_id { get; set; }
+    [MaxLength(16)] public string status { get; set; } = "pending";
+    public int? confirmed_member_id { get; set; }
+    public DateTime? confirmed_at { get; set; }
+    public DateTime expire_at { get; set; }
     public DateTime create_date { get; set; } = DateTime.Now;
 }
 

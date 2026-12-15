@@ -44,6 +44,24 @@ def _content_hash(doc: dict) -> str:
     return changes.full_digest(det, refunds)
 
 
+def _on_account_amount(doc: dict) -> float:
+    det = doc.get("detail") or {}
+    pays = det.get("payList") or (doc.get("list") or {}).get("payList") or []
+    total_fen = 0.0
+    for p in pays:
+        if not isinstance(p, dict):
+            continue
+        if p.get("status", 1) != 1:
+            continue
+        pay_type = p.get("payType")
+        pay_name = str(p.get("payTypeName") or "")
+        if pay_type == 21 or "挂账" in pay_name:
+            payed = p.get("payed")
+            if isinstance(payed, (int, float)):
+                total_fen += float(payed)
+    return round(total_fen / 100.0, 2)
+
+
 def is_eligible_for_matching(doc: dict) -> bool:
     if doc.get("kind") != "店内":
         return False
@@ -52,8 +70,10 @@ def is_eligible_for_matching(doc: dict) -> bool:
     status = ob.get("status")
     if status == 200:
         return True
-    if status == 300 and "小程序" in _pay_type_names(doc):
-        return True
+    if status == 300:
+        pay_names = _pay_type_names(doc)
+        if "小程序" in pay_names or "挂账" in pay_names or _on_account_amount(doc) > 0:
+            return True
     return False
 
 
@@ -74,7 +94,7 @@ def build_sync_item(doc: dict, business_date_fallback: str) -> dict[str, Any] | 
     if not order_no:
         return None
     biz = str(ob.get("businessTime") or business_date_fallback).replace("/", "-")
-    on_acc = det.get("onAccount") or {}
+    on_acc = det.get("onAccount") or (doc.get("list") or {}).get("onAccount") or {}
     latest_payload = json.dumps({"detail": det, "refunds": doc.get("refunds") or []}, ensure_ascii=False)
     return {
         "order_no": order_no,
@@ -92,6 +112,7 @@ def build_sync_item(doc: dict, business_date_fallback: str) -> dict[str, Any] | 
         "discount": _yuan(ob.get("discount")),
         "pay_type_names": _pay_type_names(doc),
         "on_account_name": on_acc.get("name"),
+        "on_account_amount": _on_account_amount(doc),
         "comment": ob.get("comment"),
         "order_time": _ts_str(ob.get("orderTime")),
         "checkout_time": _ts_str(ob.get("checkoutTime")),

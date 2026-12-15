@@ -1294,6 +1294,7 @@ namespace SnowmeetApi.Controllers
             public decimal? restaurantPaidAmount { get; set; }
             public decimal? restaurantRefundAmount { get; set; }
             public decimal? restaurantBalanceAmount { get; set; }
+            public decimal? restaurantOnAccountUnsettledAmount { get; set; }
             public bool? depositFilterApplied { get; set; }
 
             public static PagedOrderResult Create(List<SnowmeetApi.Models.Order> filtered, int pageIndex, int pageSize, bool includeEarnTotal)
@@ -1318,7 +1319,7 @@ namespace SnowmeetApi.Controllers
             bool? haveWarranty = null, string? retailType = null, string? keyword = null, bool? isSummerCare = null,
             int? rentCategoryId = null, string? rentItemName = null, bool? useCard = null, string? rentStatus = null,
             string? hasRetail = null, int pageIndex = 1, int pageSize = 10, bool crossShopOnly = false, int? brandId = null,
-            bool? hasDeposit = null, bool? hasMeituanGift = null, bool? hasVoucher = null, bool? hasGrantedCoupon = null)
+            bool? hasDeposit = null, bool? hasMeituanGift = null, bool? hasVoucher = null, bool? hasGrantedCoupon = null, string? onAccountStatus = null)
         {
             shop = shop == null ? null : Util.UrlDecode(shop);
             if (crossShopOnly && string.IsNullOrWhiteSpace(shop)) shop = null;
@@ -1423,12 +1424,24 @@ namespace SnowmeetApi.Controllers
                 filtered = filtered.Where(o =>
                     prefetchedGrantedCouponOrderIds.Contains(o.id) == hasGrantedCoupon.Value).ToList();
             }
+            if (type == "餐饮" && !string.IsNullOrWhiteSpace(onAccountStatus))
+            {
+                string oaFilter = onAccountStatus.Trim().ToLowerInvariant();
+                filtered = oaFilter switch
+                {
+                    "unsettled" => filtered.Where(o => (o.pay_option ?? "").Trim() == "挂账" && o.closed == 0 && (o.paying_amount ?? 0) > 0).ToList(),
+                    "settled" => filtered.Where(o => (o.pay_option ?? "").Trim() == "挂账" && o.closed == 0 && (o.paying_amount ?? 0) <= 0).ToList(),
+                    "on_account" => filtered.Where(o => (o.pay_option ?? "").Trim() == "挂账").ToList(),
+                    "normal" => filtered.Where(o => (o.pay_option ?? "").Trim() != "挂账").ToList(),
+                    _ => filtered
+                };
+            }
             PagedOrderResult result = PagedOrderResult.Create(filtered, pageIndex, pageSize, type == "养护");
             result.depositFilterApplied = hasDeposit != null ? true : null;
             if (type == "餐饮")
             {
                 static decimal Money(double value) => Math.Round((decimal)value, 2, MidpointRounding.AwayFromZero);
-                decimal total = 0, discount = 0, entertain = 0, paid = 0, refunded = 0;
+                decimal total = 0, discount = 0, entertain = 0, paid = 0, refunded = 0, onAccountUnsettled = 0;
                 foreach (var order in filtered)
                 {
                     decimal orderAmount = Money(order.total_amount);
@@ -1438,6 +1451,11 @@ namespace SnowmeetApi.Controllers
                     discount += orderDiscount;
                     paid += Money(order.paidAmount);
                     refunded += Money(order.refundAmount);
+                    if ((order.pay_option ?? "").Trim() == "挂账" && order.closed == 0)
+                    {
+                        decimal rem = Math.Max(0m, Money(order.totalCharge) - Money(order.surplusAmount));
+                        onAccountUnsettled += rem;
+                    }
                     if (order.entertain == 1)
                     {
                         var waivers = order.discounts.Where(d => d.valid == 1 && d.biz_type == RestaurantOrderAppendService.EntertainDiscountType).ToList();
@@ -1461,6 +1479,7 @@ namespace SnowmeetApi.Controllers
                 result.restaurantPaidAmount = paid;
                 result.restaurantRefundAmount = refunded;
                 result.restaurantBalanceAmount = paid - refunded;
+                result.restaurantOnAccountUnsettledAmount = onAccountUnsettled;
             }
             List<SnowmeetApi.Models.Order> paged = result.items;
             // 标记本页订单是否用过次卡（punch_card_used 有有效记录）→ 列表「卡」标签
@@ -2144,6 +2163,14 @@ namespace SnowmeetApi.Controllers
             if (order?.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource) return null;
             if (order.availablePayments.Any(p => p.refunds.Any(r => r.state != 1))) return "退款结果尚未确认，请先核查";
             if (order.paying_amount == null || order.paying_amount <= 0) return "本单无需在线支付";
+            if ((order.pay_option ?? "").Trim() == "挂账" && amount != null)
+            {
+                if (!double.IsFinite(amount.Value) || amount.Value <= 0
+                    || Math.Round(amount.Value, 2, MidpointRounding.AwayFromZero) != amount.Value
+                    || amount.Value > Math.Round(order.paying_amount.Value, 2, MidpointRounding.AwayFromZero) + 0.000001)
+                    return "付款金额需大于0且不超过待还金额";
+                return null;
+            }
             if (amount != null && (!double.IsFinite(amount.Value) || Math.Abs(amount.Value - order.paying_amount.Value) > 0.000001))
                 return "付款金额与实收金额不一致";
             return null;
@@ -2805,11 +2832,11 @@ namespace SnowmeetApi.Controllers
         }
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrder(int orderId,
-            string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType)));
+            string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid", double? amount = null)
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType, amount)));
 
         private async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrderCore(int orderId,
-            string? payMethod, bool payLater, string sessionKey, string sessionType)
+            string? payMethod, bool payLater, string sessionKey, string sessionType, double? amount = null)
         {
             StaffController _staffHelper = new StaffController(_db);
             Staff staff = await _staffHelper.GetStaffBySessionKey(sessionKey, sessionType);
@@ -2890,11 +2917,21 @@ namespace SnowmeetApi.Controllers
             }
             else if (payMethod != null && !payMethod.Trim().Equals("微信支付") && !payMethod.Trim().Equals("支付宝"))
             {
+                double payAmount = (double)(order.paying_amount ?? 0);
+                if (!payLater && order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource
+                    && (order.pay_option ?? "").Trim() == "挂账" && amount != null)
+                {
+                    if (!double.IsFinite(amount.Value) || amount.Value <= 0
+                        || Math.Round(amount.Value, 2, MidpointRounding.AwayFromZero) != amount.Value
+                        || amount.Value > Math.Round(payAmount, 2, MidpointRounding.AwayFromZero) + 0.000001)
+                        return Ok(new ApiResult<object?>() { code = 1, message = "付款金额需大于0且不超过待还金额", data = null });
+                    payAmount = amount.Value;
+                }
                 payment = new OrderPayment()
                 {
                     id = 0,
                     order_id = orderId,
-                    amount = (double)order.paying_amount,
+                    amount = payAmount,
                     pay_method = payMethod,
                     is_debt = 0,
                     status = OrderPayment.PaymentStatus.支付成功.ToString(),

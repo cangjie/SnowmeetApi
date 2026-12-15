@@ -246,7 +246,11 @@ namespace SnowmeetApi.Services.Fnb
                     totalAmountDiff = decimal.Round(totalDiff, 2),
                     hasAmountDiff = linkRows.Any(l => Math.Abs(l.amount_diff) > 0.01m),
                     hasGift = distinctOrders.Any(o => HasGiftInLatestJson(o.latest_json)),
-                    matchTiers = linkRows.Select(l => l.match_tier).Where(t => !string.IsNullOrWhiteSpace(t)).Distinct().ToList()
+                    matchTiers = linkRows.Select(l => l.match_tier).Where(t => !string.IsNullOrWhiteSpace(t)).Distinct().ToList(),
+                    onAccountName = distinctOrders.Select(o => o.on_account_name).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)),
+                    onAccountAmount = distinctOrders.Any(o => o.on_account_amount.HasValue)
+                        ? decimal.Round(distinctOrders.Sum(o => o.on_account_amount ?? 0m), 2)
+                        : null
                 };
             }
             return map;

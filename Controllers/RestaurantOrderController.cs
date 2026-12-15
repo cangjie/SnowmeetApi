@@ -148,4 +148,39 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
         try { return Ok(new ApiResult<Models.Order?> { code = 0, data = await new RestaurantOrderAppendService(db).DeleteLineAsync(orderId, lineId, staff.id, expected) }); }
         catch (InvalidOperationException ex) { return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message }); }
     }
+
+    [HttpPost("{orderId}")]
+    public async Task<ActionResult<ApiResult<RestaurantOnAccountService.CreateConfirmResult?>>> CreateOnAccountConfirm(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<RestaurantOnAccountService.CreateConfirmResult?> { code = 1, message = "没有权限" });
+        try { return Ok(new ApiResult<RestaurantOnAccountService.CreateConfirmResult?> { code = 0, data = await new RestaurantOnAccountService(db).CreateConfirmAsync(orderId, staff.id) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<RestaurantOnAccountService.CreateConfirmResult?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpGet("{orderId}")]
+    public async Task<ActionResult<ApiResult<RestaurantOnAccountService.ConfirmStatusResult?>>> GetOnAccountConfirmStatus(int orderId, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<RestaurantOnAccountService.ConfirmStatusResult?> { code = 1, message = "没有权限" });
+        try { return Ok(new ApiResult<RestaurantOnAccountService.ConfirmStatusResult?> { code = 0, data = await new RestaurantOnAccountService(db).GetStatusAsync(orderId) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<RestaurantOnAccountService.ConfirmStatusResult?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<ApiResult<RestaurantOnAccountService.CustomerConfirmView?>>> GetOnAccountConfirmByCustomer(string code, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var member = await new MemberController(db, null!).GetMemberBySessionKey(sessionKey, sessionType);
+        try { return Ok(new ApiResult<RestaurantOnAccountService.CustomerConfirmView?> { code = 0, data = await new RestaurantOnAccountService(db).GetCustomerViewAsync(code, member) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<RestaurantOnAccountService.CustomerConfirmView?> { code = 1, message = ex.Message }); }
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<RestaurantOnAccountService.CustomerConfirmView?>>> ConfirmOnAccountByCustomer(string code, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var member = await new MemberController(db, null!).GetMemberBySessionKey(sessionKey, sessionType);
+        if (member == null) return Ok(new ApiResult<RestaurantOnAccountService.CustomerConfirmView?> { code = 1, message = "请先登录后再确认" });
+        try { return Ok(new ApiResult<RestaurantOnAccountService.CustomerConfirmView?> { code = 0, data = await new RestaurantOnAccountService(db).ConfirmByCustomerAsync(code, member) }); }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<RestaurantOnAccountService.CustomerConfirmView?> { code = 1, message = ex.Message }); }
+    }
 }
