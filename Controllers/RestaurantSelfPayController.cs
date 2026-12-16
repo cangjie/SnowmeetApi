@@ -43,9 +43,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     private static bool IsLive(RestaurantSelfPaySession s) => !s.stopped && (s.scan_date.HasValue
         ? DateTime.Now < s.scan_date.Value.AddMinutes(ActiveMinutes) : DateTime.Now < s.expire_date);
     private static bool IsAlipayCode(string? code) => !string.IsNullOrEmpty(code) && code.StartsWith("rs_a", StringComparison.Ordinal);
-    private static bool IsOnAccountCode(string? code) => !string.IsNullOrEmpty(code) && code.StartsWith("rs_g", StringComparison.Ordinal);
-    private static bool IsParallelCode(string? code) => !string.IsNullOrEmpty(code) && (code.StartsWith("rs_v", StringComparison.Ordinal) || code.StartsWith("rs_a", StringComparison.Ordinal) || code.StartsWith("rs_g", StringComparison.Ordinal));
-    private static string PayChannel(RestaurantSelfPaySession s) => IsAlipayCode(s.code) ? "alipay" : IsOnAccountCode(s.code) ? "on_account" : "wechat";
+    private static bool IsParallelCode(string? code) => !string.IsNullOrEmpty(code) && (code.StartsWith("rs_v", StringComparison.Ordinal) || code.StartsWith("rs_a", StringComparison.Ordinal));
+    private static string PayChannel(RestaurantSelfPaySession s) => IsAlipayCode(s.code) ? "alipay" : "wechat";
     private static string QrTextFor(RestaurantSelfPaySession s) => IsAlipayCode(s.code)
         ? $"alipays://platformapi/startapp?appId={AliController.ALIPAY_MINI_APP_ID}&page={Uri.EscapeDataString("pages/restaurant_self_pay/index?code=" + s.code)}"
         : ReceptCheckinRules.QR_URL_PREFIX + s.code;
@@ -164,16 +163,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         bool paid = payment?.valid == 1 && payment.status == "支付成功";
         bool free = IsFree(s);
         bool orderReady = (paid || free) && s.order_id != null && await db.order.AsNoTracking().AnyAsync(o => o.id == s.order_id && o.valid == 1 && o.dealed == 1);
-        bool onAccount = IsOnAccountCode(s.code);
-        string stage = onAccount
-            ? (s.order_id != null ? "on_account_confirmed" : !IsLive(s) ? "expired" : s.scan_date == null ? "waiting_scan" : "scanned")
-            : (!IsLive(s) && s.order_id == null ? "expired" : s.scan_date == null ? "waiting_scan"
-                : free ? "free" : s.order_id != null && payment?.status == "支付成功" ? "paid" : s.payment_id != null ? "payment"
-                : tables.Length == 0 ? "waiting_tables" : "ready");
         return new { id = s.id, code = customer ? null : s.code, payChannel = PayChannel(s), billAmount = customer ? null : s.bill_amount,
             qrText = customer ? null : QrTextFor(s),
-            stage,
-            onAccountConfirmed = onAccount && s.order_id != null,
+            stage = !IsLive(s) && s.order_id == null ? "expired" : s.scan_date == null ? "waiting_scan"
+                : free ? "free" : s.order_id != null && payment?.status == "支付成功" ? "paid" : s.payment_id != null ? "payment"
+                : tables.Length == 0 ? "waiting_tables" : "ready",
             tables, hasMember = member != null, hasPhone = member != null && !string.IsNullOrWhiteSpace(member.cell),
             amounts = LegacyAmounts(s), totalAmount = total, tablesSelected = tables.Length > 0,
             allocationMode = DefaultAllocation(s) ? "first" : "manual",
@@ -230,18 +224,12 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 return Ok(Error("请填写正确的美团账单金额"));
         }
         var channel = (body?.payChannel ?? "wechat").Trim().ToLowerInvariant();
-        if (channel != "wechat" && channel != "alipay" && channel != "on_account") return Ok(Error("支付方式无效"));
-        if ((channel == "alipay" || channel == "on_account") && body?.flowVersion < 2) return Ok(Error("请更新小程序后重试"));
-        if (channel == "on_account")
-        {
-            if (selection == null) return Ok(Error("请先选择桌号"));
-            if (body?.billAmount is not decimal oaBill || oaBill <= 0m) return Ok(Error("挂账金额须大于0"));
-        }
+        if (channel != "wechat" && channel != "alipay") return Ok(Error("支付方式无效"));
+        if (channel == "alipay" && body?.flowVersion < 2) return Ok(Error("请更新小程序后重试"));
         // Older QR codes contain only hexadecimal characters after rs_. A non-hex marker
-        // identifies the parallel flow (rs_v=WeChat, rs_a=Alipay, rs_g=OnAccount) without changing the existing database schema.
+        // identifies the parallel flow (rs_v=WeChat, rs_a=Alipay) without changing the existing database schema.
         var token = Guid.NewGuid().ToString("N");
         var code = channel == "alipay" ? "rs_a" + token.Substring(0, 31)
-            : channel == "on_account" ? "rs_g" + token.Substring(0, 31)
             : body?.flowVersion >= 2 ? "rs_v" + token.Substring(0, 31) : "rs_" + token;
         var s = new RestaurantSelfPaySession { code = code, staff_id = staff.id, tables_json = selection,
             bill_amount = selection == null ? null : body!.billAmount,
@@ -254,7 +242,6 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public async Task<ActionResult<ApiResult<object?>>> Scan([FromBody] ScanBody body, string sessionKey)
     {
         var found = await FindCode(body?.code ?? "");
-        if (IsOnAccountCode(found?.code)) return Ok(Error("请通过挂账确认页面扫码确认"));
         bool alipay = IsAlipayCode(found?.code);
         var customer = await CustomerSession(sessionKey, alipay);
         var error = CustomerError(found, customer, alipay);
@@ -402,7 +389,6 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public async Task<ActionResult<ApiResult<object?>>> VerifyPhone([FromBody] PhoneBody body, string sessionKey)
     {
         var found = await FindCode(body?.code ?? "");
-        if (IsOnAccountCode(found?.code)) return Ok(Error("请通过挂账确认页面扫码确认"));
         bool alipay = IsAlipayCode(found?.code);
         var customer = await CustomerSession(sessionKey, alipay);
         var error = CustomerError(found, customer, alipay);
@@ -485,7 +471,6 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
                 var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
                 if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
-                if (IsOnAccountCode(s.code)) return Ok(Error("请通过挂账确认页面扫码确认"));
                 if (!IsFree(s))
                 {
                     if (s.payment_id != null || s.order_id != null || (s.submission_json != null && Total(s) != 0m))
@@ -609,7 +594,6 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
     public async Task<ActionResult<ApiResult<object?>>> Submit([FromBody] SubmitBody body, string sessionKey)
     {
         var found = await FindCode(body?.code ?? "");
-        if (IsOnAccountCode(found?.code)) return Ok(Error("请通过挂账确认页面扫码确认"));
         bool alipay = IsAlipayCode(found?.code);
         var customer = await CustomerSession(sessionKey, alipay);
         var error = CustomerError(found, customer, alipay);
