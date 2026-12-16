@@ -79,7 +79,7 @@ class FieldLogAndSyncMarkTest(unittest.TestCase):
             mini_file = day_dir / "店内_MT_MINI.json"
             mini_file.write_text(json.dumps(mini_doc, ensure_ascii=False), encoding="utf-8")
 
-            gua_doc = _sample_doc(order_no="MT_GUA", pay_name="挂账消费")
+            gua_doc = _sample_doc(order_no="MT_GUA", pay_name="现金")
             gua_doc["version"] = 1
             gua_doc["fullDigest"] = "hash-2"
             (day_dir / "店内_MT_GUA.json").write_text(json.dumps(gua_doc, ensure_ascii=False), encoding="utf-8")

@@ -156,4 +156,83 @@ public class RestaurantOnAccountTests
         Assert.Equal(member.id, updatedRo.on_account_confirmed_member_id);
         Assert.Equal(staff.id, updatedRo.on_account_confirmed_staff_id);
     }
+
+    [Fact]
+    public async Task SelfPayOnAccount_CreateScanConfirm_CreatesConfirmedOrder_AndMatchesLaterMeituanOrderWithoutDuplicate()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+
+        var staff = new Staff { id = 11, name = "收银员B", title_level = 100 };
+        var member = new Member { id = 201, real_name = "张三", cell = "13800002222", valid = 1 };
+        var otherMember = new Member { id = 202, real_name = "李四", cell = "13800003333", valid = 1 };
+        db.staff.Add(staff);
+        db.member.AddRange(member, otherMember);
+
+        var session = new RestaurantSelfPaySession
+        {
+            code = "rs_g" + Guid.NewGuid().ToString("N")[..31],
+            staff_id = staff.id,
+            tables_json = "{\"version\":2,\"tables\":[{\"tableNo\":\"包1\",\"amount\":null}],\"allocationMode\":\"first\"}",
+            bill_amount = 18m,
+            create_date = DateTime.Now,
+            expire_date = DateTime.Now.AddMinutes(5)
+        };
+        db.restaurantSelfPaySession.Add(session);
+        await db.SaveChangesAsync();
+
+        var oaSvc = new RestaurantOnAccountService(db);
+        var view = await oaSvc.GetCustomerViewAsync(session.code, member);
+        Assert.Equal("pending", view.status);
+        Assert.Equal("包1", view.tableNo);
+        Assert.Equal(18m, view.totalAmount);
+
+        var scannedSession = await db.restaurantSelfPaySession.AsNoTracking().SingleAsync(x => x.id == session.id);
+        Assert.NotNull(scannedSession.scan_date);
+
+        var confirmed = await oaSvc.ConfirmByCustomerAsync(session.code, member);
+        Assert.Equal("confirmed", confirmed.status);
+        Assert.True(confirmed.orderId > 0);
+
+        var order = await db.order.AsNoTracking().SingleAsync(o => o.id == confirmed.orderId);
+        Assert.Equal("挂账", order.pay_option);
+        Assert.Equal(member.id, order.member_id);
+        Assert.Equal(staff.id, order.staff_id);
+        Assert.Equal(18d, order.paying_amount);
+        Assert.Equal(0, order.dealed);
+
+        // Idempotent for same member, rejected for another member
+        var confirmedAgain = await oaSvc.ConfirmByCustomerAsync(session.code, member);
+        Assert.Equal(order.id, confirmedAgain.orderId);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => oaSvc.ConfirmByCustomerAsync(session.code, otherMember));
+
+        // Subsequent Meituan sync matches existing confirmed order instead of auto-creating a duplicate
+        var syncSvc = new MeituanOrderSyncService(db);
+        var syncRes = await syncSvc.MatchAndSyncAsync(new MeituanOrderSyncService.SyncBatchRequest
+        {
+            orders = new List<MeituanOrderSyncService.SyncOrderItem>
+            {
+                new()
+                {
+                    order_no = "170549072612160002",
+                    meituan_order_id = "2002",
+                    business_date = DateTime.Today.ToString("yyyy-MM-dd"),
+                    kind = "店内",
+                    status = 300,
+                    status_name = "已结账",
+                    raw_table_name = "【包1】",
+                    amount = 18m,
+                    receivable = 18m,
+                    payed = 18m,
+                    pay_type_names = "挂账消费",
+                    on_account_name = "张三",
+                    on_account_amount = 18m,
+                    checkout_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                }
+            }
+        });
+        Assert.Equal(1, syncRes.matched_new);
+        Assert.Equal(1, await db.order.CountAsync());
+        Assert.Single(syncRes.results[0].order_ids, order.id);
+    }
 }
