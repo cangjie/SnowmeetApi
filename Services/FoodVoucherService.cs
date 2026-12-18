@@ -19,6 +19,7 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
 {
     private const string MarkerTable = "food_voucher_event";
     private const string ActivationField = "activation";
+    private const string DepositActivationField = "deposit_activation";
     private static readonly string[] DistributorGrantChannels =
     {
         CoachPlatform.CoachCouponQuotaService.Channel,
@@ -307,19 +308,26 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
     }
 
-    public async Task<DateTime> ActivateAsync(DateTime startedAt)
+    public Task<DateTime> ActivateAsync(DateTime startedAt)
+        => ActivateMarkerAsync(ActivationField, "多呆餐券自动发放启用", "不补发启用前完成的业务", startedAt);
+
+    /// <summary>「押金支付后立即发券」的启用时间：只处理它之后付成功的押金，不回溯正在租的订单（那些仍在归还、退押金时判断）。</summary>
+    public Task<DateTime> ActivateDepositAsync(DateTime startedAt)
+        => ActivateMarkerAsync(DepositActivationField, "多呆餐券押金后发放启用", "不补发启用前已支付的押金", startedAt);
+
+    private async Task<DateTime> ActivateMarkerAsync(string field, string scene, string memo, DateTime startedAt)
     {
         await Gates[0].WaitAsync();
         try
         {
             await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-            await CareCardSaleService.LockAsync(db, "food-voucher:activation");
+            await CareCardSaleService.LockAsync(db, field == ActivationField ? "food-voucher:activation" : "food-voucher:" + field);
             var marker = await db.coreDataModLog.AsNoTracking().Where(x => x.table_name == MarkerTable
-                && x.field_name == ActivationField && x.key_value == FoodVoucherRules.TemplateId).OrderBy(x => x.id).FirstOrDefaultAsync();
+                && x.field_name == field && x.key_value == FoodVoucherRules.TemplateId).OrderBy(x => x.id).FirstOrDefaultAsync();
             if (marker == null)
             {
-                marker = CoreDataModLog.CreateManualLog(MarkerTable, ActivationField, FoodVoucherRules.TemplateId,
-                    "多呆餐券自动发放启用", null, null, null, null, "不补发启用前完成的业务");
+                marker = CoreDataModLog.CreateManualLog(MarkerTable, field, FoodVoucherRules.TemplateId,
+                    scene, null, null, null, null, memo);
                 marker.create_date = startedAt;
                 db.coreDataModLog.Add(marker); await db.SaveChangesAsync();
             }
@@ -329,7 +337,7 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         finally { Gates[0].Release(); }
     }
 
-    public async Task<int> SweepAsync(DateTime since)
+    public async Task<int> SweepAsync(DateTime since, DateTime? depositSince = null)
     {
         // 每种来源独立记录处理结果；下一轮只重试失败的事件。
         // 只处理新版养护生效事务写入的事件，不回溯旧订单或发板记录。
@@ -352,6 +360,18 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "return" && m.key_value == log.id)
             orderby log.id select log.id).Take(100).ToListAsync();
+        // 押金支付成功后立即判断（预计第一天租金）。事件按付款号记，一笔付款只处理一次；每笔付款可能对应多条押金，用 Distinct 去重。
+        var depositFrom = depositSince ?? since;
+        var deposits = await (from gp in db.guarantyPayment.AsNoTracking()
+            join g in db.guaranty.AsNoTracking() on gp.guaranty_id equals g.id
+            join p in db.orderPayment.AsNoTracking() on gp.payment_id equals p.id
+            join o in db.order.AsNoTracking() on g.order_id equals (int?)o.id
+            where gp.create_date >= depositFrom && g.valid == 1 && g.biz_type == "租赁"
+                && p.status == "支付成功" && p.valid == 1 && p.is_debt == 0
+                && o.type == "租赁" && o.valid == 1
+                && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店")
+                && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "deposit" && m.key_value == p.id)
+            select p.id).Distinct().OrderBy(id => id).Take(100).ToListAsync();
         var payments = await (from p in db.orderPayment.AsNoTracking() join o in db.order.AsNoTracking() on p.order_id equals o.id
             where o.type == "租赁" && o.valid == 1
                 && (o.shop == "万龙服务中心" || o.shop == "万龙体验中心" || o.shop == "崇礼旗舰店") && p.status == "支付成功" && p.paid_date >= since
@@ -380,12 +400,13 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                 && !db.coreDataModLog.Any(m => m.table_name == MarkerTable && m.field_name == "card_sale" && m.key_value == r.id)
             orderby r.id select r.id).Take(100).ToListAsync();
         int granted = 0;
-        foreach (var (kind, id) in care.Select(id => ("care_paid", id)).Concat(refunds.Select(id => ("refund", id)))
+        foreach (var (kind, id) in care.Select(id => ("care_paid", id)).Concat(deposits.Select(id => ("deposit", id)))
+            .Concat(refunds.Select(id => ("refund", id)))
             .Concat(returns.Select(id => ("return", id)))
             .Concat(payments.Select(id => ("payment", id))).Concat(benefits.Select(id => ("benefit", id)))
             .Concat(punches.Select(id => ("punch", id))).Concat(seasons.Select(id => ("season", id))).Concat(cardSales.Select(id => ("card_sale", id))))
         {
-            try { if (await ProcessAsync(kind, id, since)) granted++; }
+            try { if (await ProcessAsync(kind, id, kind == "deposit" ? depositFrom : since)) granted++; }
             catch (Exception ex) { db.ChangeTracker.Clear(); Console.Error.WriteLine($"多呆餐券处理失败 {kind}={id}：{ex.Message}"); }
         }
         return granted;
@@ -401,6 +422,12 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             "refund" => await db.orderPaymentRefund.AsNoTracking().Where(r => r.id == eventId
                 && (r.reason == "租赁退押金" || r.reason == "购买次卡多退") && r.state == 1
                 && (r.create_date >= since || (r.update_date != null && r.update_date >= since))).Select(r => (int?)r.order_id).FirstOrDefaultAsync(),
+            "deposit" => await (from gp in db.guarantyPayment.AsNoTracking()
+                join g in db.guaranty.AsNoTracking() on gp.guaranty_id equals g.id
+                join p in db.orderPayment.AsNoTracking() on gp.payment_id equals p.id
+                where p.id == eventId && gp.create_date >= since && g.valid == 1 && g.biz_type == "租赁"
+                    && p.status == "支付成功" && p.valid == 1 && p.is_debt == 0
+                select g.order_id).FirstOrDefaultAsync(),
             "payment" => await db.orderPayment.AsNoTracking().Where(p => p.id == eventId && p.status == "支付成功" && p.paid_date >= since)
                 .Select(p => (int?)p.order_id).FirstOrDefaultAsync(),
             "punch" => await db.punchCardUsed.AsNoTracking().Where(p => p.id == eventId && p.valid && p.biz_type == "租赁" && p.create_date >= since)
@@ -461,20 +488,32 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             else if (order != null && order.type == "租赁")
             {
                 var loaded = await new OrderController(db, config, http).GetOrder(orderId.Value);
-                var paidIds = loaded.availablePayments.Select(p => p.id).ToArray();
-                var confirmed = await db.orderPaymentRefund.AsNoTracking().Where(r => paidIds.Contains(r.payment_id) && r.state == 1)
-                    .Select(r => new { r.amount, r.create_date, r.update_date }).ToListAsync();
-                var prior = confirmed.Where(r => (r.update_date ?? r.create_date) < since).Sum(r => (decimal)r.amount);
-                var priorPaid = loaded.availablePayments.Where(p => p.is_debt == 0 && (p.paid_date ?? p.create_date) < since)
-                    .Sum(p => (decimal)p.amount);
-                var rentals = loaded.rentals.Where(r => r.valid == 1).ToArray();
-                var rentalIds = rentals.Select(r => r.id).ToArray();
-                var returnedBefore = await db.coreDataModLog.AsNoTracking().Where(l => l.table_name == "Rental" && l.field_name == "settled"
-                    && l.current_value == "1" && l.create_date < since && rentalIds.Contains(l.key_value))
-                    .Select(l => l.key_value).Distinct().ToListAsync();
-                bool allReturnedBefore = rentals.Length > 0 && rentals.All(r => r.settled == 1
-                    && (returnedBefore.Contains(r.id) || (r.update_date ?? r.create_date) < since));
-                eligible = FoodVoucherRules.IsEligibleRent(loaded, confirmed.Sum(x => (decimal)x.amount), prior, priorPaid, allReturnedBefore);
+                if (kind == "deposit")
+                {
+                    // 租金明细曾经生成、现在全部作废的租赁（次卡、季卡抵掉或人工免收），预计租金按 0，不退回按预设价。
+                    var loadedRentalIds = loaded.rentals.Where(r => r.valid == 1).Select(r => r.id).ToArray();
+                    var withRentRows = (await db.rentalDetail.AsNoTracking()
+                        .Where(d => loadedRentalIds.Contains(d.rental_id) && d.charge_type == "租金")
+                        .Select(d => d.rental_id).Distinct().ToListAsync()).ToHashSet();
+                    eligible = FoodVoucherRules.IsEligibleRentOnDeposit(loaded, withRentRows);
+                }
+                else
+                {
+                    var paidIds = loaded.availablePayments.Select(p => p.id).ToArray();
+                    var confirmed = await db.orderPaymentRefund.AsNoTracking().Where(r => paidIds.Contains(r.payment_id) && r.state == 1)
+                        .Select(r => new { r.amount, r.create_date, r.update_date }).ToListAsync();
+                    var prior = confirmed.Where(r => (r.update_date ?? r.create_date) < since).Sum(r => (decimal)r.amount);
+                    var priorPaid = loaded.availablePayments.Where(p => p.is_debt == 0 && (p.paid_date ?? p.create_date) < since)
+                        .Sum(p => (decimal)p.amount);
+                    var rentals = loaded.rentals.Where(r => r.valid == 1).ToArray();
+                    var rentalIds = rentals.Select(r => r.id).ToArray();
+                    var returnedBefore = await db.coreDataModLog.AsNoTracking().Where(l => l.table_name == "Rental" && l.field_name == "settled"
+                        && l.current_value == "1" && l.create_date < since && rentalIds.Contains(l.key_value))
+                        .Select(l => l.key_value).Distinct().ToListAsync();
+                    bool allReturnedBefore = rentals.Length > 0 && rentals.All(r => r.settled == 1
+                        && (returnedBefore.Contains(r.id) || (r.update_date ?? r.create_date) < since));
+                    eligible = FoodVoucherRules.IsEligibleRent(loaded, confirmed.Sum(x => (decimal)x.amount), prior, priorPaid, allReturnedBefore);
+                }
             }
             bool granted = false;
             if (eligible && order?.member_id != null && await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)

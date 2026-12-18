@@ -682,7 +682,7 @@ public class FoodVoucherTests
         db.orderPayment.Add(payment); await db.SaveChangesAsync();
         var guaranty = new Guaranty { order_id = order.id, valid = 1, amount = deposit, biz_type = "租赁" };
         db.guaranty.Add(guaranty); await db.SaveChangesAsync();
-        db.guarantyPayment.Add(new GuarantyPayment { guaranty_id = guaranty.id, payment_id = payment.id });
+        db.guarantyPayment.Add(new GuarantyPayment { guaranty_id = guaranty.id, payment_id = payment.id, create_date = payment.paid_date ?? DateTime.Now });
         var rental = new Rental { order_id = order.id, valid = 1, settled = 1, start_date = DateTime.Now.AddDays(-1) };
         db.rental.Add(rental); await db.SaveChangesAsync();
         db.rentalDetail.Add(new RentalDetail { rental_id = rental.id, charge_type = "租金", amount = rent, valid = 1, rental_date = DateTime.Today });
@@ -886,5 +886,205 @@ public class FoodVoucherTests
         }
         Assert.Equal(1, await Service(f).SweepAsync(since));
         Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24 && t.order_id == ids.orderId).ToListAsync());
+    }
+    // ───────── 押金支付后按「预计第一天租金」立即发券（2026-12-18 用户定）─────────
+
+    private static Order DepositOrder(string shop, double presetPrice, double presetDiscount = 0, bool entertain = false,
+        bool experience = false, string paymentStatus = "支付成功", int isDebt = 0, int? memberId = CoachFixture.StudentA, bool paidDeposit = true)
+    {
+        var payment = new OrderPayment { id = 10, status = paymentStatus, pay_method = "微信支付", amount = 500, valid = 1, is_debt = isDebt };
+        var rental = new Rental { id = 20, valid = 1, entertain = entertain, experience = experience,
+            pricePresets = new() { new RentalPricePreset { rental_id = 20, rent_date = DateTime.Today, price = presetPrice, discount = presetDiscount } } };
+        return new Order { type = "租赁", shop = shop, valid = 1, member_id = memberId, rentals = new() { rental },
+            guarantys = paidDeposit
+                ? new() { new Guaranty { valid = 1, amount = 500, biz_type = "租赁", guarantyPayments = new() { new GuarantyPayment { payment = payment } } } }
+                : new() };
+    }
+
+    [Theory]
+    [InlineData("万龙服务中心", 200, 0, false)]
+    [InlineData("万龙服务中心", 200.01, 0, true)]
+    [InlineData("万龙体验中心", 250, 40, true)]
+    [InlineData("万龙体验中心", 250, 60, false)]
+    [InlineData("崇礼旗舰店", 150, 0, false)]
+    [InlineData("崇礼旗舰店", 150.01, 0, true)]
+    [InlineData("南山", 900, 0, false)]
+    public void DepositRuleUsesFirstDayPresetRentAfterPresetDiscount(string shop, double price, double discount, bool expected)
+    {
+        var order = DepositOrder(shop, price, discount);
+        Assert.Equal(expected, FoodVoucherRules.IsEligibleRentOnDeposit(order));
+        Assert.Equal(decimal.Round((decimal)(price - discount), 2), FoodVoucherRules.ExpectedFirstDayRent(order));
+    }
+
+    [Fact]
+    public void DepositRuleSumsEveryRentalButOnlyItsFirstDayAndSkipsEntertainAndExperience()
+    {
+        var order = DepositOrder("万龙服务中心", 120);
+        var first = order.rentals[0];
+        first.pricePresets.Add(new RentalPricePreset { rental_id = 20, rent_date = DateTime.Today.AddDays(1), price = 900 });
+        order.rentals.Add(new Rental { id = 21, valid = 1, pricePresets = new() { new RentalPricePreset { rental_id = 21, rent_date = DateTime.Today, price = 100 } } });
+        order.rentals.Add(new Rental { id = 22, valid = 1, entertain = true, pricePresets = new() { new RentalPricePreset { rental_id = 22, rent_date = DateTime.Today, price = 500 } } });
+        order.rentals.Add(new Rental { id = 23, valid = 1, experience = true, pricePresets = new() { new RentalPricePreset { rental_id = 23, rent_date = DateTime.Today, price = 500 } } });
+        Assert.Equal(220m, FoodVoucherRules.ExpectedFirstDayRent(order));
+        Assert.True(FoodVoucherRules.IsEligibleRentOnDeposit(order));
+    }
+
+    [Fact]
+    public void DepositRulePrefersFirstDayRentRowsAndOnlyDeductsTheirOwnDiscounts()
+    {
+        var order = DepositOrder("万龙服务中心", 999);
+        var rental = order.rentals[0];
+        rental.details = new()
+        {
+            new RentalDetail { id = 30, rental_id = 20, valid = 1, charge_type = "租金", amount = 250, rental_date = DateTime.Today },
+            new RentalDetail { id = 31, rental_id = 20, valid = 1, charge_type = "租金", amount = 250, rental_date = DateTime.Today.AddDays(1) },
+            new RentalDetail { id = 32, rental_id = 20, valid = 1, charge_type = "赔偿金", amount = 80, rental_date = DateTime.Today }
+        };
+        rental.discounts = new()
+        {
+            new Discount { id = 40, biz_id = 20, sub_biz_id = 31, amount = 200, valid = 1 },
+            new Discount { id = 41, biz_id = 20, sub_biz_id = 32, amount = 80, valid = 1 }
+        };
+        Assert.Equal(250m, FoodVoucherRules.ExpectedFirstDayRent(order));
+        Assert.True(FoodVoucherRules.IsEligibleRentOnDeposit(order));
+        rental.discounts.Add(new Discount { id = 42, biz_id = 20, sub_biz_id = 30, amount = 60, valid = 1 });
+        Assert.Equal(190m, FoodVoucherRules.ExpectedFirstDayRent(order));
+        Assert.False(FoodVoucherRules.IsEligibleRentOnDeposit(order));
+    }
+
+    [Fact]
+    public void DepositRuleIgnoresPresetWhenEveryRentRowWasVoidedByACard()
+    {
+        var order = DepositOrder("万龙服务中心", 300);
+        Assert.True(FoodVoucherRules.IsEligibleRentOnDeposit(order));
+        Assert.False(FoodVoucherRules.IsEligibleRentOnDeposit(order, new HashSet<int> { 20 }));
+        Assert.Equal(0m, FoodVoucherRules.ExpectedFirstDayRent(order, new HashSet<int> { 20 }));
+    }
+
+    [Theory]
+    [InlineData("支付成功", 0, 1, true)]
+    [InlineData("未支付", 0, 1, true)]
+    [InlineData("支付成功", 1, 1, true)]
+    [InlineData("支付成功", 0, 0, true)]
+    [InlineData("支付成功", 0, 1, false)]
+    public void DepositRuleNeedsARealPaidNonDebtDepositAndAMember(string status, int isDebt, int hasMember, bool paidDeposit)
+    {
+        var order = DepositOrder("万龙服务中心", 300, paymentStatus: status, isDebt: isDebt,
+            memberId: hasMember == 1 ? CoachFixture.StudentA : null, paidDeposit: paidDeposit);
+        Assert.Equal(status == "支付成功" && isDebt == 0 && hasMember == 1 && paidDeposit, FoodVoucherRules.IsEligibleRentOnDeposit(order));
+    }
+
+    private static async Task<(int orderId, int paymentId, int rentalId)> SeedDeposit(CoachFixture f, double presetPrice, double deposit = 500,
+        double presetDiscount = 0, string shop = "万龙服务中心", int memberId = CoachFixture.StudentA, string status = "支付成功", DateTime? paidAt = null)
+    {
+        await using var db = f.NewContext();
+        var paid = paidAt ?? DateTime.Now;
+        var order = new Order { type = "租赁", shop = shop, valid = 1, member_id = memberId, dealed = 1 };
+        db.order.Add(order); await db.SaveChangesAsync();
+        var payment = new OrderPayment { order_id = order.id, status = status, pay_method = "微信支付", amount = deposit, valid = 1, paid_date = paid };
+        db.orderPayment.Add(payment); await db.SaveChangesAsync();
+        var guaranty = new Guaranty { order_id = order.id, valid = 1, amount = deposit, biz_type = "租赁" };
+        db.guaranty.Add(guaranty); await db.SaveChangesAsync();
+        db.guarantyPayment.Add(new GuarantyPayment { guaranty_id = guaranty.id, payment_id = payment.id, create_date = paid });
+        var rental = new Rental { order_id = order.id, valid = 1, settled = 0, start_date = paid };
+        db.rental.Add(rental); await db.SaveChangesAsync();
+        db.rentalPricePreset.Add(new RentalPricePreset { rental_id = rental.id, rent_date = paid.Date, price = presetPrice, discount = presetDiscount });
+        await db.SaveChangesAsync();
+        return (order.id, payment.id, rental.id);
+    }
+
+    [Fact]
+    public async Task PaidDepositWithEnoughFirstDayRentGrantsRightAwayAndOnlyOnce()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedDeposit(f, 250);
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        var ticket = Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+        Assert.Equal(ids.orderId, ticket.order_id);
+        Assert.Equal(CoachFixture.StudentA, ticket.member_id);
+        Assert.Equal("订单赠券", ticket.channel);
+        Assert.Equal(1, ticket.is_active);
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        // 之后归还、退押金不再补发第二张。
+        await using (var db = f.NewContext())
+        {
+            var rental = await db.rental.AsTracking().SingleAsync(r => r.id == ids.rentalId);
+            rental.settled = 1;
+            db.rentalDetail.Add(new RentalDetail { rental_id = rental.id, charge_type = "租金", amount = 250, valid = 1, rental_date = DateTime.Today });
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 250, state = 1, create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task DepositBelowThresholdWaitsAndReturnBackfillsWhenActualRentQualifies()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); var ids = await SeedDeposit(f, 150);
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+        await using (var db = f.NewContext())
+        {
+            var rental = await db.rental.AsTracking().SingleAsync(r => r.id == ids.rentalId);
+            rental.settled = 1;
+            db.rentalDetail.Add(new RentalDetail { rental_id = rental.id, charge_type = "租金", amount = 150, valid = 1, rental_date = DateTime.Today });
+            db.rentalDetail.Add(new RentalDetail { rental_id = rental.id, charge_type = "租金", amount = 150, valid = 1, rental_date = DateTime.Today.AddDays(1) });
+            db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = ids.orderId, payment_id = ids.paymentId,
+                reason = "租赁退押金", amount = 200, state = 1, create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(1, await Service(f).SweepAsync(since));
+        var ticket = Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+        Assert.Equal(ids.orderId, ticket.order_id);
+    }
+
+    [Fact]
+    public async Task DepositPaidBeforeDepositActivationIsNotBackfilled()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var since = DateTime.Now.AddMinutes(-1); await SeedDeposit(f, 250);
+        Assert.Equal(0, await Service(f).SweepAsync(since, DateTime.Now.AddMinutes(1)));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task MemberWhoAlreadyHasTheVoucherGetsNoSecondOneAtDeposit()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        await using (var db = f.NewContext())
+        {
+            db.ticket.Add(new Ticket { code = "OLD000001", template_id = 24, name = "多呆一会儿吧餐券", member_id = CoachFixture.StudentA,
+                biz_type = "餐饮", channel = "订单赠券", create_date = DateTime.Now.AddDays(-3), valid = 1, is_active = 1, used = 0 });
+            await db.SaveChangesAsync();
+        }
+        var since = DateTime.Now.AddMinutes(-1); await SeedDeposit(f, 250);
+        Assert.Equal(0, await Service(f).SweepAsync(since));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("未支付")]
+    [InlineData("支付失败")]
+    public async Task UnpaidDepositDoesNotGrant(string status)
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        await SeedDeposit(f, 250, status: status);
+        Assert.Equal(0, await Service(f).SweepAsync(DateTime.Now.AddMinutes(-1)));
+        Assert.Empty(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task DepositActivationMarkerKeepsItsFirstTimeAndIsSeparateFromTheSettlementOne()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var first = new DateTime(2026, 12, 18, 12, 0, 0);
+        Assert.Equal(first, await Service(f).ActivateDepositAsync(first));
+        Assert.Equal(first, await Service(f).ActivateDepositAsync(first.AddHours(5)));
+        var settlement = first.AddDays(-10);
+        Assert.Equal(settlement, await Service(f).ActivateAsync(settlement));
+        Assert.Equal(first, await Service(f).ActivateDepositAsync(first.AddDays(1)));
     }
 }
