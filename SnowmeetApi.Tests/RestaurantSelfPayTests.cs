@@ -362,11 +362,14 @@ public class RestaurantSelfPayTests
         var ownerAccess = await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-new");
         Assert.True(ownerAccess.allowed);
         Assert.False(ownerAccess.isProxy);
-        var proxyAccess = await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-3");
+        var replacement = new OrderPayment { order_id = order.id, amount = payment.amount, pay_method = "微信支付",
+            status = "待支付", valid = 1, create_date = DateTime.Now };
+        db.orderPayment.Add(replacement); await db.SaveChangesAsync();
+        var proxyAccess = await RestaurantSelfPayAccess.Check(f.NewContext(), replacement.id, "session-3");
         Assert.True(proxyAccess.allowed);
         Assert.True(proxyAccess.isProxy);
         var identity = new PaymentIdentityController(f.NewContext(), f.Config);
-        var checkedProxy = await identity.CheckPayerIdentity(payment.id, "wechat", "mini-new", "session-3");
+        var checkedProxy = await identity.CheckPayerIdentity(replacement.id, "wechat", "mini-new", "session-3");
         Assert.Equal(0, ((ApiResult<PaymentIdentityController.CheckPayerIdentityResult>)((OkObjectResult)checkedProxy.Result!).Value!).code);
         body.amounts = new() { 1m, 20m }; Assert.Equal(1, R(await C(f).Submit(body, "session-new")).code);
         Assert.Equal(1, R(await C(f).SelectTables(new() { id = s.id, tables = new() { new() { tableNo = "厅3" } } }, "session-1")).code);

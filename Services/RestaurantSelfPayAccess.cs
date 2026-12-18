@@ -12,10 +12,12 @@ public static class RestaurantSelfPayAccess
     public static async Task<(bool allowed, string? scanner, bool isProxy)> Check(ApplicationDBContext db, int paymentId, string sessionKey)
     {
         var source = await db.orderPayment.AsNoTracking().Where(p => p.id == paymentId)
-            .Select(p => new { p.order!.order_source, p.order.source_order_no }).FirstOrDefaultAsync();
+            .Select(p => new { orderId = p.order!.id, p.order.order_source, p.order.source_order_no }).FirstOrDefaultAsync();
         if (source?.order_source != Models.RestaurantOrder.OrderSource || source.source_order_no == null
             || !source.source_order_no.StartsWith("rs_", StringComparison.Ordinal)) return (true, null, false);
-        var handoff = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(s => s.payment_id == paymentId);
+        var handoff = await db.restaurantSelfPaySession.AsNoTracking().Where(s => s.order_id == source.orderId)
+            .OrderByDescending(s => s.id).FirstOrDefaultAsync()
+            ?? await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(s => s.payment_id == paymentId);
         if (handoff == null) return (false, null, false);
         var key = Util.UrlDecode(sessionKey ?? "").Trim();
         if (handoff.code.StartsWith("rs_a", StringComparison.Ordinal))
