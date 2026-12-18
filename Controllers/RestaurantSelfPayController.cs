@@ -17,6 +17,7 @@ using SnowmeetApi.Data;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Models;
 using SnowmeetApi.Services;
+using SnowmeetApi.Services.Fnb;
 using SnowmeetApi.Services.Rent;
 
 namespace SnowmeetApi.Controllers;
@@ -36,7 +37,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public class SubmitBody { public string code { get; set; } = ""; public List<decimal>? amounts { get; set; } public decimal? totalAmount { get; set; } }
     public class ScanBody { public string code { get; set; } = ""; public int flowVersion { get; set; } }
     // 先定桌号再出码时带 tables 和 billAmount；旧版小程序只带 flowVersion。
-    public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } public string? payChannel { get; set; } }
+    public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } public string? payChannel { get; set; } public string? meituanOrderNo { get; set; } }
     internal Func<string, string>? AlipayPhoneDecryptor { get; set; }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
@@ -104,6 +105,16 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     private static bool IndependentSubmission(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.submission_json) && s.submission_json.TrimStart().StartsWith("{");
     private static bool IndependentTables(RestaurantSelfPaySession s) => !string.IsNullOrEmpty(s.tables_json) && s.tables_json.TrimStart().StartsWith("{");
     private static bool DefaultTest(RestaurantSelfPaySession s) => s.staff_id == 28 || s.staff_id == 31 || s.staff_id == 34;
+    private static string? MatchedMeituanOrderNo(RestaurantSelfPaySession s) => MeituanOrderSyncService.ExtractPreMatchedMeituanOrderNo(s.tables_json);
+    private static string AttachMeituanOrderNo(string json, string? mtOrderNo)
+    {
+        var trimmed = (mtOrderNo ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed)) return json;
+        if (trimmed.Length > 64) trimmed = trimmed.Substring(0, 64);
+        var node = JsonNode.Parse(json)!.AsObject();
+        node["meituanOrderNo"] = trimmed;
+        return node.ToJsonString();
+    }
     private static bool? ChosenTest(RestaurantSelfPaySession s)
     {
         if (!IndependentTables(s)) return null;
@@ -173,6 +184,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             allocationMode = DefaultAllocation(s) ? "first" : "manual",
             isTest = TestOrder(s), testLocked = false,
             tablesApplied = applied, paymentSucceeded = paid, orderReady, free,
+            meituanOrderNo = customer ? null : MatchedMeituanOrderNo(s),
             allocationError = AllocationError(tables, total),
             orderId = s.order_id, paymentId = s.payment_id };
     }
@@ -219,7 +231,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             if (tableError != null) return Ok(Error(tableError));
             var (json, modeError) = IndependentSelection(tables, body.allocationMode);
             if (modeError != null) return Ok(Error(modeError));
-            selection = json;
+            selection = AttachMeituanOrderNo(json!, body.meituanOrderNo);
             if (body.billAmount is not decimal bill || bill < 0 || bill > 10000000m || decimal.Round(bill, 2) != bill)
                 return Ok(Error("请填写正确的美团账单金额"));
         }
@@ -306,6 +318,14 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             }
             catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
         }
+        if ((s.payment_id != null || IsFree(s)) && s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+        {
+            try
+            {
+                await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient());
+            }
+            catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
+        }
         return Ok(OkData(await View(s, false)));
     }
 
@@ -335,6 +355,13 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 if (ChosenTest(s) is bool chosenTest)
                 {
                     var node = JsonNode.Parse(selection)!.AsObject(); node["isTest"] = chosenTest; selection = node.ToJsonString();
+                }
+                if (MatchedMeituanOrderNo(s) is string mtNo)
+                {
+                    var oldFirst = Tables(s).FirstOrDefault()?.tableNo;
+                    var normOld = MeituanOrderSyncService.NormalizeTableNo(oldFirst);
+                    if (!string.IsNullOrEmpty(normOld) && tables.Any(t => MeituanOrderSyncService.NormalizeTableNo(t.tableNo) == normOld))
+                        selection = AttachMeituanOrderNo(selection!, mtNo);
                 }
                 if (await TablesApplied(s) && s.tables_json != selection) return Ok(Error("桌号已记入订单，不能重复修改"));
                 s.tables_json = selection;
@@ -505,6 +532,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     await db.SaveChangesAsync();
                 }
                 try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+                {
+                    try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
+                    catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
+                }
                 return Ok(OkData(await View(s, false)));
             });
         } catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
@@ -666,6 +698,8 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                                 {
                                     var node = JsonNode.Parse(normJson)!.AsObject(); node["isTest"] = chosenTest; normJson = node.ToJsonString();
                                 }
+                                if (MatchedMeituanOrderNo(s) is string mtNo)
+                                    normJson = AttachMeituanOrderNo(normJson, mtNo);
                                 s.tables_json = normJson;
                             }
                         }
@@ -685,11 +719,21 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                         return true;
                     });
                     try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+                {
+                    try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
+                    catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
+                }
                     return Ok(OkData(await View(s, true)));
                 }
                 if (independent && s.payment_id != null)
                 {
                     try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+                {
+                    try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
+                    catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
+                }
                     return Ok(OkData(await View(s, true)));
                 }
                 int? memberId = alipay
@@ -722,6 +766,11 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 await db.SaveChangesAsync();
                 if (independent)
                     try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+                {
+                    try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
+                    catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
+                }
                 return Ok(OkData(await View(s, true)));
             });
         } catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }

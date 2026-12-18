@@ -50,6 +50,19 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? saved_actual_qty { get; set; }
             public decimal? saved_diff_qty { get; set; }
             public string? saved_note { get; set; }
+            public int? sort_order { get; set; }
+        }
+
+        public sealed class SaveDishSortItem
+        {
+            public string dish_code { get; set; } = "";
+            public string? dish_tag { get; set; }
+            public int sort_order { get; set; }
+        }
+
+        public sealed class SaveDishSortRequest
+        {
+            public List<SaveDishSortItem> items { get; set; } = new();
         }
 
         public sealed class DishStockSnapshotResponse
@@ -297,8 +310,20 @@ namespace SnowmeetApi.Services.Fnb
                 });
             }
 
+            var sortRows = await _db.meituanDishStockSort.AsNoTracking().ToListAsync(ct);
+            var sortMap = new Dictionary<(string code, string tag), int>();
+            foreach (var s in sortRows)
+                sortMap[(s.dish_code ?? "", s.dish_tag ?? "")] = s.sort_order;
+            foreach (var it in items)
+            {
+                if (sortMap.TryGetValue((it.dish_code, it.dish_tag), out int order))
+                    it.sort_order = order;
+            }
+
             items = items
-                .OrderByDescending(x => x.tracked)
+                .OrderBy(x => x.sort_order.HasValue ? 0 : 1)
+                .ThenBy(x => x.sort_order ?? int.MaxValue)
+                .ThenByDescending(x => x.tracked)
                 .ThenBy(x => CategoryOrder(x.category_name))
                 .ThenBy(x => x.category_name, StringComparer.Ordinal)
                 .ThenBy(x => x.dish_name, StringComparer.Ordinal)
@@ -409,6 +434,93 @@ namespace SnowmeetApi.Services.Fnb
                     await tx.CommitAsync(ct);
 
                 return ToBrief(entity);
+            }
+            finally
+            {
+                if (tx != null)
+                    await tx.DisposeAsync();
+            }
+        }
+
+        public async Task<int> SaveSortAsync(
+            int staffId,
+            string staffName,
+            SaveDishSortRequest body,
+            CancellationToken ct = default)
+        {
+            var valid = (body?.items ?? new List<SaveDishSortItem>())
+                .Where(x => x != null && !string.IsNullOrWhiteSpace(x.dish_code) && x.sort_order > 0)
+                .ToList();
+            if (valid.Count == 0)
+                throw new ArgumentException("请至少提供一条有效排序记录", nameof(body));
+
+            var dedup = new Dictionary<(string code, string tag), (int SortOrder, int Index)>();
+            for (int i = 0; i < valid.Count; i++)
+            {
+                var x = valid[i];
+                dedup[(x.dish_code.Trim(), (x.dish_tag ?? "").Trim())] = (x.sort_order, i);
+            }
+
+            var submittedOrdered = dedup
+                .OrderBy(kv => kv.Value.SortOrder)
+                .ThenBy(kv => kv.Value.Index)
+                .Select(kv => kv.Key)
+                .ToList();
+            var submittedSet = new HashSet<(string code, string tag)>(submittedOrdered);
+
+            DateTime now = DateTime.Now;
+            string trimmedStaff = (staffName ?? "").Trim();
+            var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+            try
+            {
+                var existing = await _db.meituanDishStockSort.AsTracking()
+                    .OrderBy(x => x.sort_order)
+                    .ThenBy(x => x.id)
+                    .ToListAsync(ct);
+                var byKey = existing.ToDictionary(x => (x.dish_code ?? "", x.dish_tag ?? ""));
+
+                int nextOrder = 1;
+                foreach (var key in submittedOrdered)
+                {
+                    if (byKey.TryGetValue(key, out var row))
+                    {
+                        row.sort_order = nextOrder++;
+                        row.updated_staff_id = staffId;
+                        row.updated_staff_name = trimmedStaff;
+                        row.update_date = now;
+                    }
+                    else
+                    {
+                        _db.meituanDishStockSort.Add(new MeituanDishStockSort
+                        {
+                            dish_code = key.code,
+                            dish_tag = key.tag,
+                            sort_order = nextOrder++,
+                            updated_staff_id = staffId,
+                            updated_staff_name = trimmedStaff,
+                            update_date = now
+                        });
+                    }
+                }
+
+                foreach (var row in existing)
+                {
+                    var key = (row.dish_code ?? "", row.dish_tag ?? "");
+                    if (submittedSet.Contains(key))
+                        continue;
+
+                    if (row.sort_order != nextOrder)
+                    {
+                        row.sort_order = nextOrder;
+                        row.update_date = now;
+                    }
+                    nextOrder++;
+                }
+
+                await _db.SaveChangesAsync(ct);
+                if (tx != null)
+                    await tx.CommitAsync(ct);
+                return submittedOrdered.Count;
             }
             finally
             {

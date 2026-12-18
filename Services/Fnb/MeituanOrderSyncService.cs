@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -104,6 +105,28 @@ namespace SnowmeetApi.Services.Fnb
             public decimal EffectiveAmount => BillAmount ?? RoAmount;
             public DateTime AnchorTime { get; init; }
             public bool IsOnAccount { get; init; }
+            public string? PreMatchedMeituanOrderNo { get; init; }
+        }
+
+        public static string? ExtractPreMatchedMeituanOrderNo(string? tablesJson)
+        {
+            if (string.IsNullOrWhiteSpace(tablesJson) || !tablesJson.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                return null;
+            try
+            {
+                using var doc = JsonDocument.Parse(tablesJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("meituanOrderNo", out var el) &&
+                    el.ValueKind == JsonValueKind.String)
+                {
+                    var val = (el.GetString() ?? "").Trim();
+                    return string.IsNullOrEmpty(val) ? null : val;
+                }
+            }
+            catch
+            {
+            }
+            return null;
         }
 
         public sealed class MatchDecision
@@ -242,7 +265,35 @@ namespace SnowmeetApi.Services.Fnb
                     .Where(c => !usedRoIds.Contains(c.RestaurantOrderId) && (isOnAcc || !c.IsOnAccount))
                     .ToList();
                 var matchPool = isOnAcc ? pool.Where(c => c.IsOnAccount).ToList() : pool;
-                var (decision, failReason) = TryMatch(item, matchPool, sameTableInWindow);
+
+                // L0: Pre-matched via self-pay table selection
+                var preMatched = matchPool
+                    .Where(c => !string.IsNullOrEmpty(c.PreMatchedMeituanOrderNo) &&
+                                string.Equals(c.PreMatchedMeituanOrderNo, item.order_no, StringComparison.Ordinal))
+                    .ToList();
+
+                MatchDecision? decision;
+                string failReason;
+                if (preMatched.Count > 0)
+                {
+                    var chosen = preMatched.FirstOrDefault(c => c.TableNo == normTable) ?? preMatched[0];
+                    decimal mtPayable = item.status == 200
+                        ? item.receivable
+                        : (item.payed > 0m ? item.payed : item.receivable);
+                    decision = new MatchDecision
+                    {
+                        Tier = "PRE_MATCH",
+                        Reason = "自助收款开单预匹配固化（同步补写）",
+                        AmountDiff = chosen.RoAmount - mtPayable,
+                        Candidates = new List<CandidateMini> { chosen }
+                    };
+                    failReason = "";
+                }
+                else
+                {
+                    var fallbackPool = matchPool.Where(c => string.IsNullOrEmpty(c.PreMatchedMeituanOrderNo)).ToList();
+                    (decision, failReason) = TryMatch(item, fallbackPool, sameTableInWindow);
+                }
 
                 if (decision == null && isOnAcc)
                 {
@@ -360,8 +411,13 @@ namespace SnowmeetApi.Services.Fnb
             var sessions = await _db.restaurantSelfPaySession.AsNoTracking()
                 .Where(s => s.order_id != null && orderIds.Contains(s.order_id.Value))
                 .GroupBy(s => s.order_id!.Value)
-                .Select(g => new { OrderId = g.Key, BillAmount = g.OrderByDescending(x => x.id).Select(x => x.bill_amount).FirstOrDefault() })
-                .ToDictionaryAsync(x => x.OrderId, x => x.BillAmount, ct);
+                .Select(g => new
+                {
+                    OrderId = g.Key,
+                    BillAmount = g.OrderByDescending(x => x.id).Select(x => x.bill_amount).FirstOrDefault(),
+                    TablesJson = g.OrderByDescending(x => x.id).Select(x => x.tables_json).FirstOrDefault()
+                })
+                .ToDictionaryAsync(x => x.OrderId, x => new { x.BillAmount, x.TablesJson }, ct);
 
             var roCountByOrder = roRows.GroupBy(x => x.OrderId).ToDictionary(g => g.Key, g => g.Count());
 
@@ -370,13 +426,13 @@ namespace SnowmeetApi.Services.Fnb
             {
                 if (linkedSet.Contains(row.RoId)) continue;
                 bool hasPaid = paidPayments.TryGetValue(row.OrderId, out var paidDate);
-                bool hasSession = sessions.TryGetValue(row.OrderId, out var billAmount);
+                bool hasSession = sessions.TryGetValue(row.OrderId, out var sessionInfo);
                 decimal roAmt = row.RoAmount ?? (decimal)row.OrderTotal;
                 bool isFreeConfirmed = !hasPaid && roAmt == 0m && row.Entertain != true && hasSession;
                 if (!hasPaid && !isFreeConfirmed && !row.IsOnAccount) continue;
 
-                decimal? effectiveBill = (hasSession && billAmount.HasValue && roCountByOrder[row.OrderId] == 1)
-                    ? billAmount.Value
+                decimal? effectiveBill = (hasSession && sessionInfo!.BillAmount.HasValue && roCountByOrder[row.OrderId] == 1)
+                    ? sessionInfo.BillAmount.Value
                     : null;
 
                 result.Add(new CandidateMini
@@ -388,7 +444,8 @@ namespace SnowmeetApi.Services.Fnb
                     RoAmount = roAmt,
                     BillAmount = effectiveBill,
                     AnchorTime = hasPaid ? paidDate : (row.RoCheckout ?? row.OrderCreate),
-                    IsOnAccount = row.IsOnAccount
+                    IsOnAccount = row.IsOnAccount,
+                    PreMatchedMeituanOrderNo = hasSession ? ExtractPreMatchedMeituanOrderNo(sessionInfo!.TablesJson) : null
                 });
             }
             return result;
@@ -983,6 +1040,180 @@ namespace SnowmeetApi.Services.Fnb
         {
             if (s == null) return null;
             return s.Length <= maxLen ? s : s.Substring(0, maxLen);
+        }
+
+        public async Task<bool> SolidifyPreMatchedSelfPayAsync(
+            int orderId,
+            MeituanCollectorTriggerClient? trigger = null,
+            CancellationToken ct = default)
+        {
+            if (orderId <= 0) return false;
+
+            var order = await _db.order.AsNoTracking()
+                .FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1 && o.is_test == 0 &&
+                                          (o.type == "餐饮" || o.shop == "多呆一会儿吧"), ct);
+            if (order == null) return false;
+
+            bool hasPaid = await _db.orderPayment.AsNoTracking()
+                .AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功", ct);
+            if (order.dealed != 1 && !hasPaid && order.total_amount != 0)
+                return false;
+
+            var session = await _db.restaurantSelfPaySession.AsNoTracking()
+                .Where(s => s.order_id == orderId)
+                .OrderByDescending(s => s.id)
+                .FirstOrDefaultAsync(ct);
+            string? mtOrderNo = ExtractPreMatchedMeituanOrderNo(session?.tables_json);
+            if (string.IsNullOrEmpty(mtOrderNo)) return false;
+
+            var ro = await _db.restaurantOrder.AsNoTracking()
+                .Where(r => r.order_id == orderId && !r.deleted)
+                .OrderByDescending(r => r.is_original)
+                .ThenBy(r => r.id)
+                .FirstOrDefaultAsync(ct);
+            if (ro == null) return false;
+
+            var tx = _db.Database.IsRelational()
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct)
+                : null;
+            try
+            {
+                if (_db.Database.IsSqlServer())
+                    await CareCardSaleService.LockAsync(_db, "meituan-solidify:" + mtOrderNo);
+
+                if (await _db.meituanOrderLink.AsNoTracking().AnyAsync(l => l.active && l.restaurant_order_id == ro.id, ct))
+                {
+                    if (tx != null) await tx.CommitAsync(ct);
+                    return true;
+                }
+
+                bool mtLinkedElsewhere = await (
+                    from l in _db.meituanOrderLink.AsNoTracking()
+                    join o in _db.order.AsNoTracking() on l.order_id equals o.id
+                    where l.active && l.meituan_order_no == mtOrderNo && o.valid == 1 && o.is_test == 0
+                    select l.id).AnyAsync(ct);
+                if (mtLinkedElsewhere)
+                {
+                    if (tx != null) await tx.CommitAsync(ct);
+                    return false;
+                }
+
+                decimal roAmt = ro.amount ?? (decimal)order.total_amount;
+                var now = DateTime.Now;
+                var existingMt = await _db.meituanOrder.AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.order_no == mtOrderNo, ct);
+                if (existingMt != null)
+                {
+                    decimal mtAmt = existingMt.status == 200
+                        ? existingMt.receivable
+                        : (existingMt.payed > 0m ? existingMt.payed : existingMt.receivable);
+                    _db.meituanOrderLink.Add(new MeituanOrderLink
+                    {
+                        meituan_order_id = existingMt.id,
+                        meituan_order_no = mtOrderNo,
+                        order_id = order.id,
+                        restaurant_order_id = ro.id,
+                        match_tier = "PRE_MATCH",
+                        match_reason = "自助收款开单时预匹配固化",
+                        amount_diff = roAmt - mtAmt,
+                        active = true,
+                        create_date = now
+                    });
+                    await _db.SaveChangesAsync(ct);
+                    if (tx != null) await tx.CommitAsync(ct);
+                    return true;
+                }
+
+                if (!MeituanUnpaidSnapshotCache.TryGet(mtOrderNo, out var syncItem) &&
+                    trigger != null && !string.IsNullOrWhiteSpace(ro.table_no))
+                {
+                    var res = await trigger.GetUnpaidOrdersAsync(NormalizeTableNo(ro.table_no), ct);
+                    if (res.Ok && res.Data is JsonElement el)
+                    {
+                        var fetched = MeituanOrderViewService.ParseCollectorUnpaidSyncItems(el);
+                        MeituanUnpaidSnapshotCache.PutRange(fetched);
+                        MeituanUnpaidSnapshotCache.TryGet(mtOrderNo, out syncItem);
+                    }
+                }
+
+                if (syncItem == null)
+                {
+                    if (tx != null) await tx.CommitAsync(ct);
+                    return false;
+                }
+
+                decimal mtPayable = syncItem.status == 200
+                    ? syncItem.receivable
+                    : (syncItem.payed > 0m ? syncItem.payed : syncItem.receivable);
+                var decision = new MatchDecision
+                {
+                    Tier = "PRE_MATCH",
+                    Reason = "自助收款开单时预匹配固化",
+                    AmountDiff = roAmt - mtPayable,
+                    Candidates = new List<CandidateMini>
+                    {
+                        new()
+                        {
+                            OrderId = order.id,
+                            RestaurantOrderId = ro.id,
+                            OrderCode = order.code ?? "",
+                            TableNo = NormalizeTableNo(ro.table_no),
+                            RoAmount = roAmt,
+                            AnchorTime = now,
+                            PreMatchedMeituanOrderNo = mtOrderNo
+                        }
+                    }
+                };
+                await InsertMatchedOrderAsync(syncItem, decision, ct);
+                if (tx != null) await tx.CommitAsync(ct);
+                return true;
+            }
+            finally
+            {
+                if (tx != null) await tx.DisposeAsync();
+            }
+        }
+    }
+
+    public static class MeituanUnpaidSnapshotCache
+    {
+        static readonly ConcurrentDictionary<string, (MeituanOrderSyncService.SyncOrderItem Item, DateTime CachedUtc)> Cache =
+            new(StringComparer.Ordinal);
+        static readonly TimeSpan Ttl = TimeSpan.FromHours(6);
+
+        public static void PutRange(IEnumerable<MeituanOrderSyncService.SyncOrderItem> items)
+        {
+            var now = DateTime.UtcNow;
+            foreach (var it in items)
+            {
+                if (it == null || string.IsNullOrWhiteSpace(it.order_no)) continue;
+                Cache[it.order_no.Trim()] = (it, now);
+            }
+            if (Cache.Count > 500)
+            {
+                var cutoff = now - Ttl;
+                foreach (var kv in Cache)
+                {
+                    if (kv.Value.CachedUtc < cutoff)
+                        Cache.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        public static bool TryGet(string orderNo, out MeituanOrderSyncService.SyncOrderItem? item)
+        {
+            item = null;
+            if (string.IsNullOrWhiteSpace(orderNo)) return false;
+            if (Cache.TryGetValue(orderNo.Trim(), out var entry))
+            {
+                if (DateTime.UtcNow - entry.CachedUtc <= Ttl)
+                {
+                    item = entry.Item;
+                    return true;
+                }
+                Cache.TryRemove(orderNo.Trim(), out _);
+            }
+            return false;
         }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Security.Cryptography;
@@ -271,6 +272,113 @@ namespace SnowmeetApi.Controllers.Fnb
 
             var parsed = MeituanOrderViewService.ParseCollectorUnpaid(el);
             parsed.refreshWarning = refreshWarning;
+
+            var syncItems = MeituanOrderViewService.ParseCollectorUnpaidSyncItems(el);
+            MeituanUnpaidSnapshotCache.PutRange(syncItems);
+
+            if (_db != null)
+            {
+                var orderNos = parsed.orders
+                    .Select(o => o.orderNo)
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .Distinct()
+                    .ToList();
+
+                if (orderNos.Count > 0)
+                {
+                    var activeLinks = await (
+                        from l in _db.meituanOrderLink.AsNoTracking()
+                        join o in _db.order.AsNoTracking() on l.order_id equals o.id
+                        where l.active && o.valid == 1 && o.is_test == 0 && orderNos.Contains(l.meituan_order_no)
+                        orderby l.id descending
+                        select new
+                        {
+                            l.meituan_order_no,
+                            LinkId = l.id,
+                            MeituanId = l.meituan_order_id,
+                            OrderId = o.id,
+                            OrderCode = o.code ?? "",
+                            RestaurantOrderId = l.restaurant_order_id,
+                            l.match_tier,
+                            l.match_reason
+                        }).ToListAsync(ct);
+
+                    var linkMap = activeLinks
+                        .GroupBy(x => x.meituan_order_no, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+                    if (linkMap.Count > 0)
+                    {
+                        var unlinked = new List<MeituanOrderViewService.MeituanOrderDetailView>();
+                        foreach (var ord in parsed.orders)
+                        {
+                            if (linkMap.TryGetValue(ord.orderNo, out var lk))
+                            {
+                                ord.linkId = lk.LinkId;
+                                ord.meituanId = lk.MeituanId;
+                                ord.orderId = lk.OrderId;
+                                ord.orderCode = lk.OrderCode;
+                                ord.restaurantOrderId = lk.RestaurantOrderId;
+                                ord.matchTier = lk.match_tier;
+                                ord.matchReason = lk.match_reason;
+                                parsed.linkedOrders.Add(ord);
+                            }
+                            else
+                            {
+                                unlinked.Add(ord);
+                            }
+                        }
+                        parsed.orders = unlinked;
+                    }
+                }
+
+                parsed.matchedOrder = parsed.orders.FirstOrDefault();
+
+                if (parsed.orders.Count == 0 && parsed.linkedOrders.Count == 0)
+                {
+                    var sinceDate = DateTime.Today.AddDays(-1);
+                    var recent = await (
+                        from l in _db.meituanOrderLink.AsNoTracking()
+                        join mo in _db.meituanOrder.AsNoTracking() on l.meituan_order_id equals mo.id
+                        join o in _db.order.AsNoTracking() on l.order_id equals o.id
+                        where l.active && o.valid == 1 && o.is_test == 0
+                              && mo.table_no == normalizedTable && mo.business_date >= sinceDate
+                        orderby l.id descending
+                        select new
+                        {
+                            mo.order_no,
+                            mo.status,
+                            mo.status_name,
+                            mo.table_no,
+                            mo.receivable,
+                            mo.order_time,
+                            OrderId = o.id,
+                            OrderCode = o.code ?? "",
+                            l.restaurant_order_id
+                        }).FirstOrDefaultAsync(ct);
+
+                    if (recent != null)
+                    {
+                        parsed.recentLinkedOrder = new MeituanOrderViewService.MeituanOrderDetailView
+                        {
+                            orderNo = recent.order_no,
+                            status = recent.status,
+                            statusName = recent.status_name ?? (recent.status == 200 ? "未结账" : "已结账"),
+                            tableNo = recent.table_no ?? normalizedTable,
+                            receivable = decimal.Round(recent.receivable, 2),
+                            orderTime = recent.order_time?.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                            orderId = recent.OrderId,
+                            orderCode = recent.OrderCode,
+                            restaurantOrderId = recent.restaurant_order_id
+                        };
+                    }
+                }
+            }
+            else
+            {
+                parsed.matchedOrder = parsed.orders.FirstOrDefault();
+            }
+
             return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
             {
                 code = 0,
@@ -408,6 +516,26 @@ namespace SnowmeetApi.Controllers.Fnb
             catch (ArgumentException ex)
             {
                 return Ok(new ApiResult<MeituanDishStockService.StocktakeBrief?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> SaveDishStockSort(
+            [FromBody] MeituanDishStockService.SaveDishSortRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                int saved = await _dishStock.SaveSortAsync(staff.id, staff.name ?? "", body, ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
             }
         }
 

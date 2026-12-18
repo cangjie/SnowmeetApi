@@ -47,6 +47,7 @@ namespace SnowmeetApi.Services.Fnb
             public int? linkId { get; set; }
             public int? meituanId { get; set; }
             public int? orderId { get; set; }
+            public string orderCode { get; set; } = "";
             public int? restaurantOrderId { get; set; }
             public string matchTier { get; set; } = "";
             public string matchReason { get; set; } = "";
@@ -83,6 +84,9 @@ namespace SnowmeetApi.Services.Fnb
             public string? fetchedAt { get; set; }
             public string? message { get; set; }
             public string? refreshWarning { get; set; }
+            public MeituanOrderDetailView? matchedOrder { get; set; }
+            public List<MeituanOrderDetailView> linkedOrders { get; set; } = new();
+            public MeituanOrderDetailView? recentLinkedOrder { get; set; }
             public List<MeituanOrderDetailView> orders { get; set; } = new();
         }
 
@@ -395,6 +399,71 @@ namespace SnowmeetApi.Services.Fnb
             }
 
             return resp;
+        }
+
+        public static List<MeituanOrderSyncService.SyncOrderItem> ParseCollectorUnpaidSyncItems(JsonElement root)
+        {
+            var list = new List<MeituanOrderSyncService.SyncOrderItem>();
+            if (!root.TryGetProperty("orders", out var ordersEl) || ordersEl.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var item in ordersEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                item.TryGetProperty("detail", out var detailEl);
+                JsonElement ob = default;
+                bool hasOb = detailEl.ValueKind == JsonValueKind.Object &&
+                             detailEl.TryGetProperty("orderBase", out ob) &&
+                             ob.ValueKind == JsonValueKind.Object;
+
+                string orderNo = ReadString(item, "order_no").Trim();
+                if (string.IsNullOrEmpty(orderNo) && hasOb) orderNo = ReadString(ob, "orderNo").Trim();
+                if (string.IsNullOrEmpty(orderNo)) continue;
+
+                string mtId = hasOb && ob.TryGetProperty("id", out var idEl)
+                    ? (idEl.ValueKind == JsonValueKind.Number ? idEl.GetRawText() : (idEl.GetString() ?? ""))
+                    : "";
+                string rawTable = ReadString(item, "raw_table_name");
+                if (string.IsNullOrEmpty(rawTable) && hasOb) rawTable = ReadString(ob, "tableName");
+                decimal amount = hasOb ? FenToYuan(ReadDecimal(ob, "amount")) : 0m;
+                decimal? receivableNullable = hasOb ? ReadDecimalNullable(ob, "receivable") : null;
+                decimal receivable = receivableNullable.HasValue ? FenToYuan(receivableNullable.Value) : amount;
+                decimal discount = hasOb ? FenToYuan(ReadDecimal(ob, "discount")) : 0m;
+                decimal payed = hasOb ? FenToYuan(ReadDecimal(ob, "payed")) : 0m;
+                decimal income = hasOb ? FenToYuan(ReadDecimal(ob, "income")) : 0m;
+                int status = hasOb ? ReadInt(ob, "status") : 200;
+                if (status <= 0) status = 200;
+                string statusName = hasOb ? ReadString(ob, "statusName").Trim() : "";
+                if (string.IsNullOrEmpty(statusName)) statusName = status == 200 ? "未结账" : status.ToString(CultureInfo.InvariantCulture);
+
+                string latestJson = detailEl.ValueKind == JsonValueKind.Object
+                    ? JsonSerializer.Serialize(new { detail = detailEl, refunds = Array.Empty<object>() })
+                    : "{}";
+
+                list.Add(new MeituanOrderSyncService.SyncOrderItem
+                {
+                    order_no = orderNo,
+                    meituan_order_id = mtId,
+                    business_date = ReadString(item, "business_date"),
+                    kind = "店内",
+                    source_name = hasOb ? ReadNullableString(ob, "sourceName") : null,
+                    status = status,
+                    status_name = statusName,
+                    raw_table_name = rawTable,
+                    amount = amount,
+                    receivable = receivable,
+                    payed = payed,
+                    income = income,
+                    discount = discount,
+                    comment = hasOb ? ReadString(ob, "comment").Trim() : null,
+                    order_time = hasOb ? EpochMsToBeijingString(ReadLongNullable(ob, "orderTime")) : null,
+                    checkout_time = hasOb ? EpochMsToBeijingString(ReadLongNullable(ob, "checkoutTime")) : null,
+                    version = ReadInt(item, "version") is int v and > 0 ? v : 1,
+                    content_hash = "",
+                    latest_json = latestJson
+                });
+            }
+            return list;
         }
 
         static void ExtractGiftGoodsNos(string? detailJson, HashSet<string> giftItemNos)

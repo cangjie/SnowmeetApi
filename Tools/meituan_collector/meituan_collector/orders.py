@@ -58,10 +58,10 @@ CALENDAR_POPUP = ".ant-calendar-picker-container"
 TIME_PICKER = "input.ant-time-picker-input"
 TIME_PANEL = ".ant-time-picker-panel"
 TIME_COLUMN = ".ant-time-picker-panel-select"
-# 按下单时间从几点起算（时, 分）：营业时段 15:00 开始，14:00～15:00 下的单也算（用户 2026-12-12 定）。
-# 店内列表要从前一天查起时（过了零点、15:00 复查前一晚），开始时间框也设成前一天的这个时刻，
-# 不从 0:00 起把前一天上午、中午的单全查回来。
-ORDERS_FROM = (14, 0)
+# 按下单时间从几点起算（时, 分）：营业时段 10:00 开始。
+# 店内列表要从前一天查起时（过了零点、10:00 复查前一晚），开始时间框也设成前一天的这个时刻，
+# 不从 0:00 起把前一天凌晨的单全查回来。
+ORDERS_FROM = (10, 0)
 OFF_HOURS_FROM = (4, 0)
 
 # 列表页地址与它发出的列表接口（2026-10-03 勘察所得）。

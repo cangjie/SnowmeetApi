@@ -388,7 +388,20 @@ namespace SnowmeetApi.Controllers
             }
             if (haveDiscount != null)
             {
-                orderList = orderList.Where(o => o.haveDiscount == haveDiscount).ToList();
+                if (type == "餐饮")
+                {
+                    orderList = orderList.Where(o =>
+                        ((o.discounts ?? new List<Discount>()).Any(d =>
+                            d.valid == 1
+                            && d.amount > 0
+                            && (d.biz_type ?? "").Trim() != RestaurantOrderAppendService.EntertainDiscountType
+                            && (d.biz_type ?? "").Trim() != RestaurantVoucherService.DiscountType)) == haveDiscount.Value
+                    ).ToList();
+                }
+                else
+                {
+                    orderList = orderList.Where(o => o.haveDiscount == haveDiscount).ToList();
+                }
             }
             if (status != null)
             {
@@ -3186,6 +3199,17 @@ namespace SnowmeetApi.Controllers
                     catch
                     {
 
+                    }
+                    break;
+                case "餐饮":
+                    try
+                    {
+                        await new Services.Fnb.MeituanOrderSyncService(_db)
+                            .SolidifyPreMatchedSelfPayAsync(order.id, new Services.Fnb.MeituanCollectorTriggerClient());
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message);
                     }
                     break;
                 default:

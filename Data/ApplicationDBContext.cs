@@ -340,6 +340,7 @@ namespace SnowmeetApi.Data
         public DbSet<MeituanDishOutStockDelta> meituanDishOutStockDelta { get; set; }
         public DbSet<MeituanDishStocktake> meituanDishStocktake { get; set; }
         public DbSet<MeituanDishStocktakeLine> meituanDishStocktakeLine { get; set; }
+        public DbSet<MeituanDishStockSort> meituanDishStockSort { get; set; }
         public DbSet<RentalPricePreset> rentalPricePreset { get; set; }
         public DbSet<RentalBenefitPreference> rentalBenefitPreference { get; set; }
         public DbSet<RentalBenefitRentalPreference> rentalBenefitRentalPreference { get; set; }

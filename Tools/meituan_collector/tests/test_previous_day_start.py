@@ -19,9 +19,9 @@ YESTERDAY = TODAY - timedelta(days=1)
 
 
 class QueryStartTimeTest(unittest.TestCase):
-    def test_instore_from_previous_day_starts_at_14(self):
-        self.assertEqual(ORDERS_FROM, (14, 0))
-        self.assertEqual(query_start_time(INSTORE_KIND, True, YESTERDAY, TODAY), (14, 0))
+    def test_instore_from_previous_day_starts_at_10(self):
+        self.assertEqual(ORDERS_FROM, (10, 0))
+        self.assertEqual(query_start_time(INSTORE_KIND, True, YESTERDAY, TODAY), (10, 0))
 
     def test_today_only_keeps_page_default(self):
         self.assertIsNone(query_start_time(INSTORE_KIND, True, TODAY, TODAY))
@@ -35,16 +35,15 @@ class QueryStartTimeTest(unittest.TestCase):
 
 
 class RangeStartMsTest(unittest.TestCase):
-    def test_start_ms_is_previous_day_14_00(self):
-        want = int(datetime(2026, 12, 11, 14, 0, tzinfo=BEIJING).timestamp() * 1000)
-        self.assertEqual(range_start_ms(YESTERDAY, (14, 0)), want)
+    def test_start_ms_is_previous_day_10_00(self):
+        want = int(datetime(2026, 12, 11, 10, 0, tzinfo=BEIJING).timestamp() * 1000)
+        self.assertEqual(range_start_ms(YESTERDAY, (10, 0)), want)
 
     def test_without_time_is_midnight(self):
         self.assertEqual(range_start_ms(YESTERDAY, None), day_start_ms(YESTERDAY))
 
     def test_matches_what_the_page_sends(self):
-        # 2026-12-12 采集机实测：日期 12-11～12-12、开始时间框 14:00，请求里 startDate 就是 12-11 14:00:00.000
-        sent = int(datetime(2026, 12, 11, 14, 0, tzinfo=BEIJING).timestamp() * 1000)
+        sent = int(datetime(2026, 12, 11, 10, 0, tzinfo=BEIJING).timestamp() * 1000)
         c = Captured(at=datetime.now(), method="POST", url="https://pos.meituan.com/x", status=200, body={},
                      post_data=json.dumps({"queryTimeType": "1", "startDate": sent, "beginTime": sent}))
         self.assertEqual(request_start_ms(c), range_start_ms(YESTERDAY, ORDERS_FROM))

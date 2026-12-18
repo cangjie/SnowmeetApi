@@ -145,4 +145,20 @@ namespace SnowmeetApi.Models
         [ForeignKey("stocktake_id")]
         public MeituanDishStocktake? stocktake { get; set; }
     }
+
+    [Table("meituan_dish_stock_sort")]
+    public class MeituanDishStockSort
+    {
+        [Key]
+        public int id { get; set; }
+        [MaxLength(64)]
+        public string dish_code { get; set; } = "";
+        [MaxLength(128)]
+        public string dish_tag { get; set; } = "";
+        public int sort_order { get; set; }
+        public int? updated_staff_id { get; set; }
+        [MaxLength(64)]
+        public string? updated_staff_name { get; set; }
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
 }

@@ -108,28 +108,28 @@ public class MeituanOffHoursSyncTests
         }
 
         // 1. No orders -> 0 triggers
-        var utc1405 = new DateTime(2026, 12, 13, 6, 5, 0, DateTimeKind.Utc); // 14:05 Beijing
-        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc1405));
+        var utc0805 = new DateTime(2026, 12, 13, 0, 5, 0, DateTimeKind.Utc); // 08:05 Beijing (off-hours: 04:00-10:00)
+        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc0805));
         Assert.Equal(0, triggers);
 
         // 2. Test order or business-hours order (18:30) -> 0 triggers
-        await SeedPaidRestaurantOrderAsync(f, new DateTime(2026, 12, 13, 14, 1, 0), isTest: 1);
+        await SeedPaidRestaurantOrderAsync(f, new DateTime(2026, 12, 13, 8, 1, 0), isTest: 1);
         await SeedPaidRestaurantOrderAsync(f, new DateTime(2026, 12, 13, 18, 30, 0), isTest: 0);
-        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc1405));
+        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc0805));
         Assert.Equal(0, triggers);
 
-        // 3. Real off-hours order at 14:01 -> triggers on 1st tick
-        var (orderId, roId) = await SeedPaidRestaurantOrderAsync(f, new DateTime(2026, 12, 13, 14, 1, 0));
-        Assert.True(await coord.TickAsync(f.NewContext(), Trigger, utc1405));
+        // 3. Real off-hours order at 08:01 -> triggers on 1st tick
+        var (orderId, roId) = await SeedPaidRestaurantOrderAsync(f, new DateTime(2026, 12, 13, 8, 1, 0));
+        Assert.True(await coord.TickAsync(f.NewContext(), Trigger, utc0805));
         Assert.Equal(1, triggers);
 
         // 4. Within 90s cooldown -> skipped
-        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc1405.AddSeconds(30)));
+        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc0805.AddSeconds(30)));
         Assert.Equal(1, triggers);
 
         // 5. After 90s cooldown but before 2m backoff -> skipped; at +2m -> triggers 2nd time
-        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc1405.AddSeconds(95)));
-        Assert.True(await coord.TickAsync(f.NewContext(), Trigger, utc1405.AddMinutes(2)));
+        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc0805.AddSeconds(95)));
+        Assert.True(await coord.TickAsync(f.NewContext(), Trigger, utc0805.AddMinutes(2)));
         Assert.Equal(2, triggers);
 
         // 6. Once linked in meituan_order_link -> stops immediately
@@ -158,7 +158,7 @@ public class MeituanOffHoursSyncTests
         });
         await db.SaveChangesAsync();
 
-        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc1405.AddMinutes(10)));
+        Assert.False(await coord.TickAsync(f.NewContext(), Trigger, utc0805.AddMinutes(10)));
         Assert.Equal(2, triggers);
     }
 }

@@ -12,9 +12,9 @@
   "direct_interface": null,
   // 调试用代理，例如 socks5://127.0.0.1:1080（和 direct_interface 二选一）
   "proxy": null,
-  // 只在抓取时段内每 interval_minutes 分钟抓一轮「最近一个开始时刻（如 15:00）起下的单」，其余时间不抓
+  // 只在抓取时段内每 interval_minutes 分钟抓一轮「最近一个开始时刻（如 10:00）起下的单」，其余时间不抓
   "interval_minutes": 1,
-  "active_hours": "15:00-04:00",
+  "active_hours": "10:00-04:00",
   // 每隔多久不看指纹、把窗口内所有订单的详情重抓一遍兜底
   "full_refresh_minutes": 120,
   "login_wait_minutes": 10,

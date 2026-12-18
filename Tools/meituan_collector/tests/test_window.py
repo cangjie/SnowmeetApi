@@ -97,7 +97,7 @@ class CheckWindowTest(unittest.IsolatedAsyncioTestCase):
     async def test_evening_queries_today_and_keeps_orders_placed_since_15(self):
         with tempfile.TemporaryDirectory() as d:
             f = FakeCollector(d, {"店内": [
-                _item("lunch", datetime(2026, 12, 11, 13, 30)),
+                _item("lunch", datetime(2026, 12, 11, 9, 30)),
                 _item("dinner", datetime(2026, 12, 11, 18, 5)),
             ]})
             now = datetime(2026, 12, 11, 20, 0)
@@ -114,7 +114,7 @@ class CheckWindowTest(unittest.IsolatedAsyncioTestCase):
     async def test_after_midnight_queries_yesterday_to_today_in_one_range(self):
         with tempfile.TemporaryDirectory() as d:
             f = FakeCollector(d, {"店内": [
-                _item("noon-yesterday", datetime(2026, 12, 11, 13, 0)),
+                _item("noon-yesterday", datetime(2026, 12, 11, 9, 0)),
                 _item("evening", datetime(2026, 12, 11, 21, 0)),
                 _item("after-midnight", datetime(2026, 12, 12, 0, 40), business="2026/12/12"),
             ]})

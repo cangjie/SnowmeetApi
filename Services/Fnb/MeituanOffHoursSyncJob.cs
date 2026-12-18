@@ -14,8 +14,8 @@ using SnowmeetApi.Models;
 namespace SnowmeetApi.Services.Fnb
 {
     /// <summary>
-    /// 餐厅非营业时段（北京时间 04:00～15:00）下单/结账的餐饮订单，异步触发美团采集机按全天（04:00 起）抓取一次并带退避重试，
-    /// 避免常态 14:00 起窗口漏掉临时午间/非营业时段开台的订单。
+    /// 餐厅非营业时段（北京时间 04:00～10:00）下单/结账的餐饮订单，异步触发美团采集机按全天（04:00 起）抓取一次并带退避重试，
+    /// 避免常态 10:00 起窗口漏掉非营业时段的临时订单。
     /// </summary>
     public sealed class MeituanOffHoursSyncCoordinator
     {
@@ -42,7 +42,7 @@ namespace SnowmeetApi.Services.Fnb
         public static bool IsOffHours(DateTime beijingNow)
         {
             int hour = beijingNow.Hour;
-            return hour >= 4 && hour < 15;
+            return hour >= 4 && hour < 10;
         }
 
         public async Task<bool> TickAsync(
@@ -53,7 +53,7 @@ namespace SnowmeetApi.Services.Fnb
         {
             DateTime bjNow = utcNow.AddHours(8);
             DateTime bjTodayStart = bjNow.Date.AddHours(4);
-            DateTime bjTodayEnd = bjNow.Date.AddHours(15);
+            DateTime bjTodayEnd = bjNow.Date.AddHours(10);
             DateTime bjLookback = bjNow - LookbackWindow;
             DateTime minAnchor = bjLookback > bjTodayStart ? bjLookback : bjTodayStart;
 
