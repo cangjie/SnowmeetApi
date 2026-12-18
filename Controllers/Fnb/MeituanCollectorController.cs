@@ -231,12 +231,13 @@ namespace SnowmeetApi.Controllers.Fnb
         public async Task<ActionResult<ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>>> TableUnpaidOrders(
             string? tableNo = null,
             string? sessionKey = null,
-            bool refresh = false)
+            bool refresh = false,
+            bool all = false)
         {
             if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             string normalizedTable = MeituanOrderSyncService.NormalizeTableNo(tableNo);
-            if (string.IsNullOrEmpty(normalizedTable))
+            if (!all && string.IsNullOrEmpty(normalizedTable))
             {
                 return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
                 {
@@ -254,7 +255,7 @@ namespace SnowmeetApi.Controllers.Fnb
                     refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近缓存";
             }
 
-            var res = await _trigger.GetUnpaidOrdersAsync(normalizedTable, ct);
+            var res = await _trigger.GetAllUnpaidOrdersCachedAsync(bypassCache: refresh, ct);
             if (!res.Ok || res.Data is not System.Text.Json.JsonElement el)
             {
                 return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
@@ -275,6 +276,13 @@ namespace SnowmeetApi.Controllers.Fnb
 
             var syncItems = MeituanOrderViewService.ParseCollectorUnpaidSyncItems(el);
             MeituanUnpaidSnapshotCache.PutRange(syncItems);
+
+            if (!all)
+            {
+                parsed.orders = parsed.orders
+                    .Where(o => MeituanOrderSyncService.NormalizeTableNo(o.tableNo) == normalizedTable)
+                    .ToList();
+            }
 
             if (_db != null)
             {
@@ -332,9 +340,9 @@ namespace SnowmeetApi.Controllers.Fnb
                     }
                 }
 
-                parsed.matchedOrder = parsed.orders.FirstOrDefault();
+                parsed.matchedOrder = all ? null : parsed.orders.FirstOrDefault();
 
-                if (parsed.orders.Count == 0 && parsed.linkedOrders.Count == 0)
+                if (!all && parsed.orders.Count == 0 && parsed.linkedOrders.Count == 0)
                 {
                     var sinceDate = DateTime.Today.AddDays(-1);
                     var recent = await (
@@ -376,7 +384,7 @@ namespace SnowmeetApi.Controllers.Fnb
             }
             else
             {
-                parsed.matchedOrder = parsed.orders.FirstOrDefault();
+                parsed.matchedOrder = all ? null : parsed.orders.FirstOrDefault();
             }
 
             return Ok(new ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>
@@ -393,6 +401,7 @@ namespace SnowmeetApi.Controllers.Fnb
             if (!Authorized()) return Unauthorized();
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var res = await _sync.MatchAndSyncAsync(body, ct);
+            _trigger.InvalidateUnpaidCache();
             return Ok(new ApiResult<MeituanOrderSyncService.SyncBatchResult> { code = 0, message = "", data = res });
         }
 

@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,6 +150,7 @@ class TriggerServer:
         self._dish_rt_days: int | None = None
         self._dish_rt_waiters: list[asyncio.Future[dict[str, Any]]] = []
         self._server: asyncio.base_events.Server | None = None
+        self._unpaid_cache: tuple[float, str | None, list[dict[str, Any]]] | None = None
 
     @property
     def bound_port(self) -> int:
@@ -183,7 +185,22 @@ class TriggerServer:
         self._waiters.clear()
         return True, force, waiters
 
+    async def _get_unpaid_orders_cached(self, table_filter: str) -> list[dict[str, Any]]:
+        cur_round_at = (self.last_round or {}).get("at")
+        now = time.monotonic()
+        cached = self._unpaid_cache
+        if cached is not None and (now - cached[0]) < 5.0 and cached[1] == cur_round_at:
+            all_orders = cached[2]
+        else:
+            all_orders = await asyncio.to_thread(_load_unpaid_orders, self.out_dir, "")
+            self._unpaid_cache = (time.monotonic(), cur_round_at, all_orders)
+        norm_filter = _normalize_table(table_filter)
+        if not norm_filter:
+            return list(all_orders)
+        return [o for o in all_orders if _normalize_table(o.get("table_no") or "") == norm_filter]
+
     def finish(self, waiters: list[asyncio.Future[dict[str, Any]]], summary: dict[str, Any]) -> None:
+        self._unpaid_cache = None
         self.last_trigger = summary
         for fut in waiters:
             if not fut.done():
@@ -337,7 +354,7 @@ class TriggerServer:
                     await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
                     return
                 table_raw = (query.get("table", [""])[0] or "").strip()
-                orders = await asyncio.to_thread(_load_unpaid_orders, self.out_dir, table_raw)
+                orders = await self._get_unpaid_orders_cached(table_raw)
                 await self._send_json(writer, 200, {
                     "ok": True,
                     "table": table_raw,

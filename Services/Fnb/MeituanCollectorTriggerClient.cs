@@ -30,6 +30,10 @@ namespace SnowmeetApi.Services.Fnb
         static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
         readonly HttpClient _http;
         readonly Func<TriggerConfig?> _configProvider;
+        readonly SemaphoreSlim _unpaidCacheLock = new(1, 1);
+        TriggerResult? _cachedAllUnpaid;
+        DateTime _cachedAllUnpaidUtc = DateTime.MinValue;
+        static readonly TimeSpan UnpaidCacheTtl = TimeSpan.FromSeconds(8);
 
         public MeituanCollectorTriggerClient() : this(SharedHttp, ReadConfig) { }
 
@@ -57,11 +61,13 @@ namespace SnowmeetApi.Services.Fnb
             }
         }
 
-        public Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default, TimeSpan? timeout = null, bool fullDay = false)
+        public async Task<TriggerResult> TriggerTodayAsync(bool force = false, bool wait = false, CancellationToken ct = default, TimeSpan? timeout = null, bool fullDay = false)
         {
             string qs = $"wait={(wait ? "1" : "0")}&force={(force ? "1" : "0")}" + (fullDay ? "&full_day=1" : "");
             TimeSpan actualTimeout = timeout ?? (wait ? TimeSpan.FromSeconds(250) : TimeSpan.FromSeconds(15));
-            return SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", actualTimeout, ct);
+            var res = await SendAsync(HttpMethod.Post, $"/trigger/today?{qs}", actualTimeout, ct);
+            if (wait) InvalidateUnpaidCache();
+            return res;
         }
 
         public Task<TriggerResult> GetStatusAsync(CancellationToken ct = default)
@@ -73,6 +79,43 @@ namespace SnowmeetApi.Services.Fnb
         {
             string qs = Uri.EscapeDataString(tableNo ?? "");
             return SendAsync(HttpMethod.Get, $"/unpaid?table={qs}", TimeSpan.FromSeconds(8), ct);
+        }
+
+        public void InvalidateUnpaidCache()
+        {
+            _cachedAllUnpaid = null;
+            _cachedAllUnpaidUtc = DateTime.MinValue;
+        }
+
+        public async Task<TriggerResult> GetAllUnpaidOrdersCachedAsync(bool bypassCache = false, CancellationToken ct = default)
+        {
+            if (!bypassCache && _cachedAllUnpaid is { Ok: true } fastCached &&
+                (DateTime.UtcNow - _cachedAllUnpaidUtc) < UnpaidCacheTtl)
+            {
+                return fastCached;
+            }
+
+            await _unpaidCacheLock.WaitAsync(ct);
+            try
+            {
+                if (!bypassCache && _cachedAllUnpaid is { Ok: true } cached &&
+                    (DateTime.UtcNow - _cachedAllUnpaidUtc) < UnpaidCacheTtl)
+                {
+                    return cached;
+                }
+
+                var res = await GetUnpaidOrdersAsync("", ct);
+                if (res.Ok)
+                {
+                    _cachedAllUnpaid = res;
+                    _cachedAllUnpaidUtc = DateTime.UtcNow;
+                }
+                return res;
+            }
+            finally
+            {
+                _unpaidCacheLock.Release();
+            }
         }
 
         public Task<TriggerResult> TriggerDishOutStockSyncAsync(bool wait = true, CancellationToken ct = default, TimeSpan? timeout = null)
