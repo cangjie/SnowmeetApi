@@ -818,12 +818,7 @@ namespace SnowmeetApi.Services.Fnb
 
             if (!hashChanged && !versionAhead)
             {
-                foreach (var linkedOrderId in links.Select(l => l.order_id).Distinct())
-            {
-                await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, existing, ct);
-            }
-
-            return new SyncOrderResult
+                return new SyncOrderResult
                 {
                     order_no = existing.order_no,
                     linked = true,

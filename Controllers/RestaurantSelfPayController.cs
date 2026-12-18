@@ -719,9 +719,9 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                         if (!closedOld)
                             throw new InvalidOperationException("原支付单关闭失败，请稍后重试或联系店员");
                         var prevTotal = (decimal)order.total_amount;
-                        var miniSelfPayDiscountSum = await db.discount.AsNoTracking()
+                        var miniSelfPayDiscountSum = Math.Round((decimal)(await db.discount.AsNoTracking()
                             .Where(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType)
-                            .SumAsync(d => (decimal?)d.amount) ?? 0m;
+                            .SumAsync(d => (double?)d.amount) ?? 0.0), 2, MidpointRounding.AwayFromZero);
                         order.total_amount = (double)(total + miniSelfPayDiscountSum);
                         order.paying_amount = (double)total;
                         order.update_date = DateTime.Now;

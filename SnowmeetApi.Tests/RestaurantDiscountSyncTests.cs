@@ -158,4 +158,43 @@ public sealed class RestaurantDiscountSyncTests
         Assert.Equal(RestaurantDiscountService.MiniSelfPaySubBizType, validDiscounts[0].sub_biz_type);
         Assert.Equal(20.0, validDiscounts[0].amount);
     }
+
+    [Fact]
+    public async Task SyncMeituanDiscountsToOrderAsync_IsIdempotentWhenDiscountsUnchanged()
+    {
+        await using var fixture = await CoachFixture.Create();
+        var order = new Order
+        {
+            type = "餐饮",
+            total_amount = 100.0,
+            paying_amount = 100.0,
+            valid = 1,
+            closed = 0,
+            create_date = DateTime.Now,
+            update_date = DateTime.Now
+        };
+        fixture.Db.order.Add(order);
+        await fixture.Db.SaveChangesAsync();
+
+        var mtOrder = new MeituanOrder
+        {
+            order_no = "MT_TEST_IDEM",
+            latest_json = """
+            {
+              "detail": {
+                "orderBase": { "oddment": 500 },
+                "discountList": [ { "type": 1, "discountAmount": 2000, "discountInfo": "赠菜" } ]
+              }
+            }
+            """
+        };
+
+        var svc = new RestaurantDiscountService(fixture.Db);
+        Assert.True(await svc.SyncMeituanDiscountsToOrderAsync(order.id, mtOrder));
+        Assert.False(await svc.SyncMeituanDiscountsToOrderAsync(order.id, mtOrder));
+
+        var allDiscounts = await fixture.Db.discount.Where(d => d.order_id == order.id).ToListAsync();
+        Assert.Equal(2, allDiscounts.Count);
+        Assert.All(allDiscounts, d => Assert.Equal(1, d.valid));
+    }
 }

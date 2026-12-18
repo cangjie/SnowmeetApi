@@ -166,6 +166,24 @@ public sealed class RestaurantDiscountService
             return false;
         }
 
+        var existingSyncKey = existingValid
+            .Where(d => d.sub_biz_type == MeituanSyncSubBizType)
+            .Select(d => (Type: (d.biz_type ?? "").Trim(), Amount: Math.Round((decimal)d.amount, 2, MidpointRounding.AwayFromZero), Reason: (d.memo ?? "").Trim()))
+            .OrderBy(x => x.Type, StringComparer.Ordinal)
+            .ThenBy(x => x.Amount)
+            .ThenBy(x => x.Reason, StringComparer.Ordinal)
+            .ToList();
+        var extractedKey = extracted
+            .Select(x => (Type: x.Type.Trim(), Amount: Math.Round(x.Amount, 2, MidpointRounding.AwayFromZero), Reason: (x.Reason ?? "").Trim()))
+            .OrderBy(x => x.Type, StringComparer.Ordinal)
+            .ThenBy(x => x.Amount)
+            .ThenBy(x => x.Reason, StringComparer.Ordinal)
+            .ToList();
+        if (existingSyncKey.Count == extractedKey.Count && existingSyncKey.SequenceEqual(extractedKey))
+        {
+            return false;
+        }
+
         var now = DateTime.Now;
 
         foreach (var d in existingValid.Where(d => d.sub_biz_type == MeituanSyncSubBizType))
