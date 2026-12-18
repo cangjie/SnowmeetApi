@@ -3681,11 +3681,11 @@ namespace SnowmeetApi.Controllers
         // 这类调用方应在传入的 refunds 上预填 oper_member_id，把"谁发起的"记在会员维度。
         [NonAction]
         public async Task<ApiResult<Models.Order?>> RefundCore(Models.Order order, Staff? staff, List<OrderPaymentRefund> refunds,
-            bool rentLockHeld = false, bool approvedCareApplication = false)
+            bool rentLockHeld = false, bool approvedCareApplication = false, bool approvedRentalCardDeposit = false)
         {
             if (order?.type == "租赁" && !rentLockHeld)
                 return await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, order.id, async () =>
-                    await RefundCore(await GetOrder(order.id), staff, refunds, true));
+                    await RefundCore(await GetOrder(order.id), staff, refunds, true, approvedCareApplication, approvedRentalCardDeposit));
             // 押金已转用于新租赁时，不能把占用中的部分再次退款；包括尚未完成的退款申请。
             if (order?.type == "租赁" && await _db.guarantyTransfer.AsNoTracking().AnyAsync(t => t.order_id == order.id && t.valid == 1))
             {
@@ -3713,7 +3713,8 @@ namespace SnowmeetApi.Controllers
             if (order?.type == "养护" && staff != null
                 && await CareRefundApprovalService.RequiresApprovalAsync(_db, order.id, staff.title_level))
                 return new ApiResult<Models.Order?> { code = 1, message = CareRefundApprovalService.ApprovalRequired };
-            if (await CareCardSaleService.ContainsCardSaleAsync(_db, order.id))
+            if (await CareCardSaleService.ContainsCardSaleAsync(_db, order.id)
+                && !(order.type == "租赁" && approvedRentalCardDeposit))
                 return new ApiResult<Models.Order?> { code = 1, message = "含卡订单不允许退款，取消养护只返还次数", data = null };
             int orderId = order.id;
             string message = "";
@@ -3765,11 +3766,11 @@ namespace SnowmeetApi.Controllers
                 {
                     case "支付宝":
                         _aliHelper ??= new AliController(_db, _config, _http);
-                        refund = await _aliHelper.Refund(refund.id);
+                        refund = await _aliHelper.Refund(refund.id, approvedRentalCardDeposit);
                         break;
                     case "微信支付":
                         _weHelper ??= new TenpayController(_db, _config, _http);
-                        refund = await _weHelper.Refund(refund.id);
+                        refund = await _weHelper.Refund(refund.id, approvedRentalCardDeposit);
                         break;
                     default:
                         break;
@@ -3877,9 +3878,11 @@ namespace SnowmeetApi.Controllers
                 if (await CareRefundApprovalService.RequiresApprovalAsync(_db, orderId, staff.title_level))
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = CareRefundApprovalService.ApprovalRequired });
             }
-            if (await CareCardSaleService.ContainsCardSaleAsync(_db, orderId))
+            var refundOrder = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId);
+            bool containsCardSale = await CareCardSaleService.ContainsCardSaleAsync(_db, orderId);
+            bool rentalCardSale = refundOrder?.type == "租赁" && containsCardSale;
+            if (!rentalCardSale && containsCardSale)
             {
-                var refundOrder = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId);
                 string orderType = refundOrder?.type;
                 if (orderType != "养护" && orderType != "零售")
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = "此类型的含卡订单暂不支持整单退款" });
@@ -3903,16 +3906,35 @@ namespace SnowmeetApi.Controllers
                     message = status == "succeeded" ? "退款成功" : "退款处理中，请稍后查询结果",
                     data = await GetOrder(orderId) });
             }
-            if (await _db.rentalBenefitSettlement.AsNoTracking().AnyAsync(s => s.order_id == orderId))
+            if (rentalCardSale || await _db.rentalBenefitSettlement.AsNoTracking().AnyAsync(s => s.order_id == orderId))
             {
-                var checkedResult = await SnowmeetApi.Services.Rent.RentalBenefitRefundLock.Run(_db, async () =>
+                var checkedResult = await SnowmeetApi.Services.Rent.RentalBenefitRefundLock.Run(_db, () =>
+                    SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, orderId, async () =>
                 {
                     Models.Order lockedOrder = await GetOrder(orderId);
-                    if (lockedOrder == null || lockedOrder.type != "租赁") return new ApiResult<Models.Order?> { code = 1, message = "未找到租赁订单" };
+                    if (lockedOrder == null || lockedOrder.valid != 1 || lockedOrder.type != "租赁") return new ApiResult<Models.Order?> { code = 1, message = "未找到租赁订单" };
+                    if (rentalCardSale != await CareCardSaleService.ContainsCardSaleAsync(_db, orderId))
+                        return new ApiResult<Models.Order?> { code = 1, message = "订单卡销售状态已变化，请刷新后重试" };
+                    if (rentalCardSale && lockedOrder.closed == 1)
+                        return new ApiResult<Models.Order?> { code = 1, message = "订单已关闭，无法退款" };
                     // Include pending refund requests, so a retry cannot refund them twice.
-                    if (refunds == null || refunds.Count == 0 || refunds.Any(r => !double.IsFinite(r.amount) || r.amount <= 0)
+                    if (refunds == null || refunds.Count == 0 || refunds.Any(r => r == null || !double.IsFinite(r.amount) || r.amount <= 0 || Math.Abs(r.amount * 100 - Math.Round(r.amount * 100)) > 0.000001)
                         || refunds.Select(r => r.payment_id).Distinct().Count() != refunds.Count)
                         return new ApiResult<Models.Order?> { code = 1, message = "退款金额无效" };
+                    if (rentalCardSale && (await _db.rental.AsNoTracking().AnyAsync(r => r.order_id == orderId && r.valid == 1 && r.settled != 1)
+                        || await _db.orderPaymentRefund.AsNoTracking().AnyAsync(r => r.order_id == orderId && r.state != 1)))
+                        return new ApiResult<Models.Order?> { code = 1, message = "租赁未全部归还或退款结果待核查" };
+                    if (rentalCardSale)
+                    {
+                        foreach (var refund in refunds)
+                        {
+                            var payment = lockedOrder.availablePayments.FirstOrDefault(p => p.id == refund.payment_id && p.status == "支付成功" && p.pay_method != "储值支付");
+                            double requested = await _db.orderPaymentRefund.AsNoTracking().Where(r => r.payment_id == refund.payment_id)
+                                .Where(RefundRequestRules.CountsAsRequested).SumAsync(r => (double?)r.amount) ?? 0;
+                            if (payment == null || Math.Round(requested + refund.amount, 2) > Math.Round(payment.amount, 2))
+                                return new ApiResult<Models.Order?> { code = 1, message = "该笔支付的可退金额已变化，请刷新后重试" };
+                        }
+                    }
                     double sale = lockedOrder.retails.Where(r => r.valid == 1 && r.product_id != null && !(r.memo ?? "").Contains("补差价"))
                         .Sum(r => r.deal_price);
                     double alreadyRequested = await _db.orderPaymentRefund.Where(r => r.order_id == orderId)
@@ -3921,8 +3943,8 @@ namespace SnowmeetApi.Controllers
                         - (lockedOrder.totalRentSummaryAmount ?? 0) + lockedOrder.depositPaidAmount - sale - alreadyRequested, 2);
                     if (Math.Round(refunds.Sum(r => r.amount), 2) > Math.Max(0, allowed))
                         return new ApiResult<Models.Order?> { code = 1, message = "退款金额已变化，请刷新后重试" };
-                    return await RefundCore(lockedOrder, staff, refunds);
-                });
+                    return await RefundCore(lockedOrder, staff, refunds, rentLockHeld: true, approvedRentalCardDeposit: rentalCardSale);
+                }));
                 return Ok(checkedResult);
             }
             Models.Order order = await GetOrder(orderId);

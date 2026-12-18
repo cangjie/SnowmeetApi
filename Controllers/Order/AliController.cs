@@ -871,7 +871,7 @@ namespace SnowmeetApi.Controllers
         }
 
         [NonAction]
-        public async Task<OrderPaymentRefund> Refund(int refundId)
+        public async Task<OrderPaymentRefund> Refund(int refundId, bool approvedRentalCardDeposit = false)
         {
             OrderPaymentRefund refund = await _db.orderPaymentRefund.FindAsync(refundId);
             if (refund == null)
@@ -888,7 +888,7 @@ namespace SnowmeetApi.Controllers
                 .AsNoTracking().ToListAsync();
             try
             {
-                AlipayTradeRefundResponse res = await Refund(payment.out_trade_no.Trim(), refund.out_refund_no.Trim(), refund.amount, refund.reason.Trim());
+                AlipayTradeRefundResponse res = await RefundChannel(payment.out_trade_no.Trim(), refund.out_refund_no.Trim(), refund.amount, refund.reason.Trim(), approvedRentalCardDeposit);
                 if (res.FundChange != null && res.FundChange.ToUpper() == "Y")
                 {
                     refund.state = 1;
@@ -967,9 +967,13 @@ namespace SnowmeetApi.Controllers
 
         [HttpGet]
         public async Task<AlipayTradeRefundResponse> Refund(string outTradeNo, string outRefundNo, double amount, string reason = "")
+            => await RefundChannel(outTradeNo, outRefundNo, amount, reason, false);
+
+        [NonAction]
+        private async Task<AlipayTradeRefundResponse> RefundChannel(string outTradeNo, string outRefundNo, double amount, string reason, bool approvedRentalCardDeposit)
         {
             var payment = await _db.OrderPayment.AsNoTracking().FirstOrDefaultAsync(p => p.out_trade_no == outTradeNo);
-            if (payment != null && await SnowmeetApi.Services.CareCardSaleService.ContainsCardSaleAsync(_db, payment.order_id))
+            if (!approvedRentalCardDeposit && payment != null && await SnowmeetApi.Services.CareCardSaleService.ContainsCardSaleAsync(_db, payment.order_id))
             {
                 int? refundId = await _db.orderPaymentRefund.AsNoTracking()
                     .Where(r => r.payment_id == payment.id && r.out_refund_no == outRefundNo)

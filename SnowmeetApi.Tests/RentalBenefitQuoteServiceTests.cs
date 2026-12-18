@@ -433,6 +433,50 @@ public class RentalBenefitQuoteServiceTests
         return Assert.IsType<ApiResult<Order?>>(Assert.IsType<OkObjectResult>(result.Result).Value);
     }
 
+    private static async Task<(int orderId, int paymentId)> SeedRentalCardDeposit(CoachFixture f)
+    {
+        var (orderId, rentalId) = await Seed(f, false);
+        var db = f.NewContext();
+        await db.rentalDetail.Where(d => d.rental_id == rentalId).ExecuteUpdateAsync(s => s.SetProperty(d => d.valid, 0));
+        var payment = new OrderPayment { order_id = orderId, amount = 5000, status = "支付成功", pay_method = "现金", valid = 1, out_trade_no = "rent-card" };
+        var guaranty = new Guaranty { order_id = orderId, biz_type = "租赁", biz_id = rentalId, amount = 5000, valid = 1 };
+        var card = new PunchCard { member_id = CoachFixture.StudentA, biz_type = "租赁", card_name = "租赁10次卡", total = 10, punches = 10 };
+        db.product.Add(new Product { id = 716, name = "租赁10次卡", sale_price = 1500, punch_total = 10, valid = 1 });
+        db.orderPayment.Add(payment); db.guaranty.Add(guaranty); db.punchCard.Add(card);
+        await db.SaveChangesAsync();
+        db.guarantyPayment.Add(new GuarantyPayment { guaranty_id = guaranty.id, payment_id = payment.id });
+        db.retail.Add(new Retail { order_id = orderId, product_id = 716, punch_card_id = card.id,
+            deal_price = 1500, sale_price = 1500, valid = 1, order_type = "租赁附加", retail_type = "租赁卡类", memo = "卡款从押金扣除" });
+        await db.SaveChangesAsync();
+        return (orderId, payment.id);
+    }
+
+    [Fact]
+    public async Task RentalCardDepositRefundIsLimitedToDepositAfterCardCost()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var (orderId, paymentId) = await SeedRentalCardDeposit(f);
+        Assert.Equal(1, (await RefundAsStaff(f, orderId, paymentId, 3500.01)).code);
+        Assert.Empty(await f.NewContext().orderPaymentRefund.Where(r => r.order_id == orderId).ToListAsync());
+        Assert.Equal(0, (await RefundAsStaff(f, orderId, paymentId, 3500)).code);
+        Assert.Equal(1, (await RefundAsStaff(f, orderId, paymentId, 3500)).code);
+        Assert.Equal(3500, (await f.NewContext().orderPaymentRefund.SingleAsync(r => r.order_id == orderId)).amount);
+        Assert.Equal(10, (await f.NewContext().punchCard.SingleAsync(c => c.member_id == CoachFixture.StudentA)).punches);
+    }
+
+    [Fact]
+    public async Task RentalCardDepositRefundBlocksUnknownChannelResult()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var (orderId, paymentId) = await SeedRentalCardDeposit(f);
+        var db = f.NewContext();
+        db.orderPaymentRefund.Add(new OrderPaymentRefund { order_id = orderId, payment_id = paymentId, amount = 3500,
+            state = 0, refund_id = "", reason = "租赁退押金", out_refund_no = "rent-card_TK_01" });
+        await db.SaveChangesAsync();
+        Assert.Equal(1, (await RefundAsStaff(f, orderId, paymentId, 3500)).code);
+        Assert.Single(await f.NewContext().orderPaymentRefund.Where(r => r.order_id == orderId).ToListAsync());
+    }
+
     // 渠道拒绝的退款（微信「基本账户余额不足」）：行留在 state=0、没有退款单号，钱从未动过。
     // 它不能算「已申请」，否则租金结算后的订单每次重试都被「退款金额已变化」拦死。
     // （订单 WT_ZL_261125_00002，2026-11-25 一天内被拦 15 次）

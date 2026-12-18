@@ -482,12 +482,13 @@ namespace SnowmeetApi.Controllers
             return StatusCode(401, "{ \r\n \"code\": \"FAIL\", \r\n \"message\": \"验签失败\" \r\n}");
         }
         [NonAction]
-        public async Task<OrderPaymentRefund> Refund(int refundId)
+        public async Task<OrderPaymentRefund> Refund(int refundId, bool approvedRentalCardDeposit = false)
         {
             OrderPaymentRefund refund = await _db.orderPaymentRefund.FindAsync(refundId);
             OrderPayment payment = await _db.OrderPayment.FindAsync(refund.payment_id);
             if (refund.card_refund_batch_id != null && refund.state == 1) return refund;
             if (await SnowmeetApi.Services.CareCardSaleService.ContainsCardSaleAsync(_db, payment.order_id)
+                && !approvedRentalCardDeposit
                 && !await SnowmeetApi.Services.CardOrderRefundService.IsApprovedChannelRequestAsync(_db, refund.id))
             {
                 refund.memo = "含卡订单不允许退款，取消养护只返还次数";
