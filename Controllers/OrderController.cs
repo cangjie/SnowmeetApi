@@ -1427,7 +1427,9 @@ namespace SnowmeetApi.Controllers
                 prefetchedMeituanSummaries = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(_db)
                     .GetListSummariesAsync(filtered.Select(o => o.id));
                 filtered = filtered.Where(o =>
-                    (prefetchedMeituanSummaries.TryGetValue(o.id, out var ms) && ms.hasGift) == hasMeituanGift.Value).ToList();
+                    ((prefetchedMeituanSummaries.TryGetValue(o.id, out var ms) && ms.hasGift)
+                     || (o.discounts ?? new List<Discount>()).Any(d => d.valid == 1 && (d.biz_type ?? "").Trim() == SnowmeetApi.Services.Fnb.RestaurantDiscountService.GiftBizType))
+                    == hasMeituanGift.Value).ToList();
             }
             HashSet<int>? prefetchedGrantedCouponOrderIds = null;
             if ((type == "养护" || type == "租赁") && hasGrantedCoupon != null && filtered.Count > 0)

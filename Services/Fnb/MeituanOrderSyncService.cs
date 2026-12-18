@@ -666,6 +666,10 @@ namespace SnowmeetApi.Services.Fnb
 
             _db.meituanOrder.Add(entity);
             await _db.SaveChangesAsync(ct);
+            foreach (var linkedOrderId in decision.Candidates.Select(c => c.OrderId).Distinct())
+            {
+                await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, entity, ct);
+            }
             return entity;
         }
 
@@ -814,7 +818,12 @@ namespace SnowmeetApi.Services.Fnb
 
             if (!hashChanged && !versionAhead)
             {
-                return new SyncOrderResult
+                foreach (var linkedOrderId in links.Select(l => l.order_id).Distinct())
+            {
+                await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, existing, ct);
+            }
+
+            return new SyncOrderResult
                 {
                     order_no = existing.order_no,
                     linked = true,
@@ -916,6 +925,11 @@ namespace SnowmeetApi.Services.Fnb
                         }
                     }
                 }
+            }
+
+            foreach (var linkedOrderId in links.Select(l => l.order_id).Distinct())
+            {
+                await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, existing, ct);
             }
 
             return new SyncOrderResult

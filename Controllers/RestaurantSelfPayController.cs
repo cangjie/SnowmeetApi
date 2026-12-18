@@ -37,7 +37,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public class SubmitBody { public string code { get; set; } = ""; public List<decimal>? amounts { get; set; } public decimal? totalAmount { get; set; } }
     public class ScanBody { public string code { get; set; } = ""; public int flowVersion { get; set; } }
     // 先定桌号再出码时带 tables 和 billAmount；旧版小程序只带 flowVersion。
-    public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } public string? payChannel { get; set; } public string? meituanOrderNo { get; set; } }
+    public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } public string? payChannel { get; set; } public string? meituanOrderNo { get; set; } public List<SelfPayDiscountItem>? discounts { get; set; } }
     internal Func<string, string>? AlipayPhoneDecryptor { get; set; }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
@@ -115,6 +115,27 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         node["meituanOrderNo"] = trimmed;
         return node.ToJsonString();
     }
+    private static string AttachDiscounts(string json, IReadOnlyList<SelfPayDiscountItem>? discounts)
+    {
+        if (discounts == null || discounts.Count == 0) return json;
+        var node = JsonNode.Parse(json)!.AsObject();
+        node["discounts"] = JsonSerializer.SerializeToNode(discounts);
+        return node.ToJsonString();
+    }
+    private static List<SelfPayDiscountItem> ExtractDiscounts(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new List<SelfPayDiscountItem>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("discounts", out var el) && el.ValueKind == JsonValueKind.Array)
+            {
+                return JsonSerializer.Deserialize<List<SelfPayDiscountItem>>(el.GetRawText()) ?? new List<SelfPayDiscountItem>();
+            }
+        }
+        catch { }
+        return new List<SelfPayDiscountItem>();
+    }
     private static bool? ChosenTest(RestaurantSelfPaySession s)
     {
         if (!IndependentTables(s)) return null;
@@ -185,6 +206,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             isTest = TestOrder(s), testLocked = false,
             tablesApplied = applied, paymentSucceeded = paid, orderReady, free,
             meituanOrderNo = customer ? null : MatchedMeituanOrderNo(s),
+            discounts = customer ? null : ExtractDiscounts(s.tables_json),
             allocationError = AllocationError(tables, total),
             orderId = s.order_id, paymentId = s.payment_id };
     }
@@ -232,6 +254,15 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var (json, modeError) = IndependentSelection(tables, body.allocationMode);
             if (modeError != null) return Ok(Error(modeError));
             selection = AttachMeituanOrderNo(json!, body.meituanOrderNo);
+            try
+            {
+                var normalizedDiscounts = RestaurantDiscountService.ValidateAndNormalize(body.discounts);
+                selection = AttachDiscounts(selection, normalizedDiscounts);
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(Error(ex.Message));
+            }
             if (body.billAmount is not decimal bill || bill < 0 || bill > 10000000m || decimal.Round(bill, 2) != bill)
                 return Ok(Error("请填写正确的美团账单金额"));
         }
@@ -363,6 +394,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     if (!string.IsNullOrEmpty(normOld) && tables.Any(t => MeituanOrderSyncService.NormalizeTableNo(t.tableNo) == normOld))
                         selection = AttachMeituanOrderNo(selection!, mtNo);
                 }
+                var existingDiscounts = ExtractDiscounts(s.tables_json);
+                if (existingDiscounts.Count > 0)
+                    selection = AttachDiscounts(selection!, existingDiscounts);
                 if (await TablesApplied(s) && s.tables_json != selection) return Ok(Error("桌号已记入订单，不能重复修改"));
                 s.tables_json = selection;
             }
@@ -532,6 +566,14 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     await db.SaveChangesAsync();
                 }
                 try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                if (s.order_id != null)
+                {
+                    var selfPayDiscounts = ExtractDiscounts(s.tables_json);
+                    if (selfPayDiscounts.Count > 0)
+                    {
+                        await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(s.order_id.Value, 0m, selfPayDiscounts, s.staff_id);
+                    }
+                }
                 if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
                 {
                     try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
@@ -559,9 +601,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         await RentAppendOrderLock.Run(db, orderId, async () => {
             await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             if (await TablesApplied(s)) { await tx.CommitAsync(); return true; }
-            var order = await db.order.AsNoTracking().SingleOrDefaultAsync(o => o.id == orderId && o.valid == 1
+            var order = await db.order.AsNoTracking().Include(o => o.discounts).SingleOrDefaultAsync(o => o.id == orderId && o.valid == 1
                 && o.closed == 0 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.source_order_no == s.code);
-            if (order == null || decimal.Round((decimal)order.total_amount, 2) != total.Value)
+            if (order == null || decimal.Round((decimal)order.totalCharge, 2) != total.Value)
                 throw new InvalidOperationException("订单状态或金额已变化，请核查订单");
             var lines = await db.restaurantOrder.AsTracking().Where(x => x.order_id == orderId && !x.deleted).ToListAsync();
             var first = lines.SingleOrDefault(x => x.is_original);
@@ -671,13 +713,16 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                             throw new InvalidOperationException("订单已支付或状态已变化，请联系店员处理");
                         if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功"))
                             throw new InvalidOperationException("订单已支付，不能修改金额");
-                        if (await db.discount.AnyAsync(d => d.order_id == orderId && d.valid == 1))
+                        if (await db.discount.AnyAsync(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type != RestaurantDiscountService.MiniSelfPaySubBizType))
                             throw new InvalidOperationException("订单已有优惠或核销，请联系店员处理");
                         bool closedOld = await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮自助收款修改金额");
                         if (!closedOld)
                             throw new InvalidOperationException("原支付单关闭失败，请稍后重试或联系店员");
                         var prevTotal = (decimal)order.total_amount;
-                        order.total_amount = (double)total;
+                        var miniSelfPayDiscountSum = await db.discount.AsNoTracking()
+                            .Where(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType)
+                            .SumAsync(d => (decimal?)d.amount) ?? 0m;
+                        order.total_amount = (double)(total + miniSelfPayDiscountSum);
                         order.paying_amount = (double)total;
                         order.update_date = DateTime.Now;
                         db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "total_amount", orderId, "餐饮自助收款修改金额",
@@ -700,6 +745,9 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                                 }
                                 if (MatchedMeituanOrderNo(s) is string mtNo)
                                     normJson = AttachMeituanOrderNo(normJson, mtNo);
+                                var existingDiscounts = ExtractDiscounts(s.tables_json);
+                                if (existingDiscounts.Count > 0)
+                                    normJson = AttachDiscounts(normJson, existingDiscounts);
                                 s.tables_json = normJson;
                             }
                         }
@@ -766,6 +814,11 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 await db.SaveChangesAsync();
                 if (independent)
                     try { await ApplySelection(s); } catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
+                var selfPayDiscounts = ExtractDiscounts(s.tables_json);
+                if (selfPayDiscounts.Count > 0)
+                {
+                    await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(order.id, total, selfPayDiscounts, s.staff_id);
+                }
                 if (s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
                 {
                     try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(s.order_id.Value, new MeituanCollectorTriggerClient()); }
