@@ -41,6 +41,14 @@ public class ManualCloseRentOrderTests
     }
 
     [Fact]
+    public async Task 全部归还且所收款项刚好抵租金_夜间自动关单()
+    {
+        await using var f = await Fixture.Create(paid: 180, refunded: 0, rent: 180);
+        await new RentController(f.Db, Config, Http).CloseOrder();
+        Assert.Equal(1, (await f.Db.order.AsNoTracking().SingleAsync(o => o.id == 1)).closed);
+    }
+
+    [Fact]
     public async Task 全部归还但押金还没退_不能关单()
     {
         await using var f = await Fixture.Create(paid: 500, refunded: 0, rent: 70);
