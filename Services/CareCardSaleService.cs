@@ -640,7 +640,16 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
             await LockAsync(db, "care-card-order:" + linkedCare.id);
             var order = await db.order.AsTracking().FirstAsync(o => o.id == retailOrderId);
             await db.Entry(order).ReloadAsync();
-            if (order.dealed == 1) return true;
+            if (order.dealed == 1)
+            {
+                if (tx != null)
+                {
+                    await tx.CommitAsync();
+                    await tx.DisposeAsync();
+                    await new FoodVoucherService(db, config, http).DispatchAsync("care_paid", linkedCare.id);
+                }
+                return true;
+            }
             var paid = await db.orderPayment.AsNoTracking().Where(p => p.order_id == retailOrderId && p.valid == 1
                 && p.status == "支付成功" && p.is_debt == 0).ToListAsync();
             if (paid.Count == 0 || paid.Sum(p => Math.Round((decimal)p.amount, 2)) < Math.Round((decimal)order.total_amount, 2))
@@ -696,7 +705,12 @@ IF @result < 0 THROW 51010, N'操作繁忙，请稍后重试', 1;");
             foreach (var row in rows) { row.memo = ""; row.update_date = DateTime.Now; }
             await db.SaveChangesAsync();
             await new OrderController(db, config, http).SupplementMemberProfileFromOrder(order);
-            if (tx != null) await tx.CommitAsync();
+            if (tx != null)
+            {
+                await tx.CommitAsync();
+                await tx.DisposeAsync();
+                await new FoodVoucherService(db, config, http).DispatchAsync("care_paid", careOrder.id);
+            }
             return true;
         }
         catch

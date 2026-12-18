@@ -669,7 +669,12 @@ namespace SnowmeetApi.Controllers.Order
                     break;
             }
             if (refund.state == 1)
+            {
                 await new SnowmeetApi.Services.CareRefundClosureService(_context).TryApplyAsync(payment.order_id, staffId);
+                if (await _context.order.AsNoTracking().AnyAsync(o => o.id == payment.order_id && o.type == "租赁"))
+                    await new SnowmeetApi.Services.FoodVoucherService(_context, _originConfig, _httpContextAccessor)
+                        .DispatchAsync("refund", refund.id);
+            }
             //refund.oper = "";
             return refund;
 

@@ -2142,7 +2142,7 @@ namespace SnowmeetApi.Controllers
             return restaurant ? await SnowmeetApi.Services.Rent.RentAppendOrderLock.Run(_db, orderId, action) : await action();
         }
 
-        private async Task<T> WithCarePaymentLock<T>(int orderId, Func<Task<T>> action)
+        private async Task<T> WithCarePaymentLock<T>(int orderId, Func<Task<T>> action, bool dispatchVoucher = false)
         {
             var identity = await _db.order.AsNoTracking().Where(o => o.id == orderId)
                 .Select(o => new { o.type, o.order_source, o.source_order_no }).FirstOrDefaultAsync();
@@ -2156,7 +2156,14 @@ namespace SnowmeetApi.Controllers
             {
                 await CareCardSaleService.LockAsync(_db, "care-card-order:" + careId);
                 var result = await action();
-                if (tx != null) await tx.CommitAsync();
+                if (tx != null)
+                {
+                    await tx.CommitAsync();
+                    await tx.DisposeAsync();
+                    if (dispatchVoucher && result is ActionResult<ApiResult<Models.Order?>> response
+                        && response.Result is OkObjectResult { Value: ApiResult<Models.Order> outcome } && outcome.code == 0)
+                        await new FoodVoucherService(_db, _config, _http).DispatchAsync("care_paid", careId);
+                }
                 return result;
             }
             catch
@@ -2856,7 +2863,7 @@ namespace SnowmeetApi.Controllers
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrder(int orderId,
             string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid", double? amount = null)
-            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType, amount)));
+            => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType, amount), dispatchVoucher: true));
 
         private async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrderCore(int orderId,
             string? payMethod, bool payLater, string sessionKey, string sessionType, double? amount = null)
@@ -3096,6 +3103,15 @@ namespace SnowmeetApi.Controllers
             {
                 if (careTransaction != null) { await careTransaction.RollbackAsync(); _db.ChangeTracker.Clear(); }
                 throw;
+            }
+            if (careTransaction != null) await careTransaction.DisposeAsync();
+            if (_db.Database.CurrentTransaction == null)
+            {
+                var voucherService = new FoodVoucherService(_db, _config, _http);
+                if (order.type == "养护")
+                    await voucherService.DispatchAsync("care_paid", order.id);
+                else if (order.type == "租赁" && paymentId.HasValue)
+                    await voucherService.DispatchAsync("deposit", paymentId.Value);
             }
         }
 
@@ -3857,6 +3873,41 @@ namespace SnowmeetApi.Controllers
             if (order.type == "养护" && await new CareRefundClosureService(_db).TryApplyAsync(orderId, staff?.id))
                 order = await GetOrder(orderId);
             return new ApiResult<Models.Order?>() { code = 0, message = "", data = order };
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<bool>>> RetryFoodVoucher(string kind, int id, string sessionKey,
+            string sessionType = "wechat_mini_openid")
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100)
+                return Ok(new ApiResult<bool> { code = 1, message = "没有权限", data = false });
+
+            var service = new FoodVoucherService(_db, _config, _http);
+            bool granted;
+            switch (kind)
+            {
+                case "care_paid":
+                    if (!await _db.coreDataModLog.AsNoTracking().AnyAsync(x =>
+                        x.table_name == "food_voucher_care_payment" && x.field_name == "ready" && x.key_value == id))
+                        return Ok(new ApiResult<bool> { code = 1, message = "未找到养护支付事件", data = false });
+                    granted = await service.TryGrantForCareAsync(id);
+                    break;
+                case "deposit":
+                    if (!await _db.guarantyPayment.AsNoTracking().AnyAsync(x => x.payment_id == id))
+                        return Ok(new ApiResult<bool> { code = 1, message = "未找到押金支付记录", data = false });
+                    granted = await service.TryGrantForDepositAsync(id);
+                    break;
+                case "refund":
+                    var refund = await _db.orderPaymentRefund.AsNoTracking().FirstOrDefaultAsync(x => x.id == id);
+                    if (refund == null)
+                        return Ok(new ApiResult<bool> { code = 1, message = "未找到退款记录", data = false });
+                    granted = await service.TryGrantForRefundAsync(id, refund.create_date);
+                    break;
+                default:
+                    return Ok(new ApiResult<bool> { code = 1, message = "不支持的餐券事件类型", data = false });
+            }
+            return Ok(new ApiResult<bool> { code = 0, message = granted ? "餐券已发放" : "未发放：已处理、已有餐券或不符合条件", data = granted });
         }
 
         // 共享：把一笔待退款金额，按顺序贪心分摊到订单当前可退的支付记录上（排除储值支付——
@@ -4755,7 +4806,12 @@ namespace SnowmeetApi.Controllers
                 await _db.SaveChangesAsync();
                 await SupplementMemberProfileFromOrder(dealOrder);
                 var result = await GetOrder(orderId);
-                if (writeoffTransaction != null) await writeoffTransaction.CommitAsync();
+                if (writeoffTransaction != null)
+                {
+                    await writeoffTransaction.CommitAsync();
+                    await writeoffTransaction.DisposeAsync();
+                    await new FoodVoucherService(_db, _config, _http).DispatchAsync("care_paid", orderId);
+                }
                 return Ok(new ApiResult<Models.Order?>() { code = 0, message = "", data = result });
             }
             catch (Exception e)

@@ -1001,6 +1001,11 @@ namespace SnowmeetApi.Controllers
                 }
                 throw;
             }
+            if (transaction != null)
+            {
+                await transaction.DisposeAsync();
+                await new FoodVoucherService(_db, _config, _http).DispatchAsync("care_paid", orderId);
+            }
         }
 
         private async Task EffectCareOrderCore(int orderId)
@@ -1020,7 +1025,7 @@ namespace SnowmeetApi.Controllers
                 return;
             }
             if (order.closed == 1) throw new InvalidOperationException("订单已关闭，不能核销养护");
-            // 与养护生效同一事务写入事件，提交后后台发券；历史发板事件不会触发补发。
+            // 与养护生效同一事务写入事件，提交后立即发券。
             bool newlyActivated = order.type == "养护" && order.shop?.Trim() == "万龙服务中心"
                 && (order.cares ?? new List<Care>()).Any(c => c.valid == 1 && !c.is_cancel && c.task_flow_code == null);
             await ValidateCardBalances(order.cares ?? new List<Care>(), lockCards: true);

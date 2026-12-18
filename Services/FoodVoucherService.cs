@@ -20,18 +20,78 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     private const string MarkerTable = "food_voucher_event";
     private const string ActivationField = "activation";
     private const string DepositActivationField = "deposit_activation";
-    private static readonly string[] DistributorGrantChannels =
-    {
-        CoachPlatform.CoachCouponQuotaService.Channel,
-        CoachPlatform.CoachCouponMakerService.Channel,
-        CoachPlatform.CoachAdminService.CouponChannel
-    };
     private static readonly SemaphoreSlim[] Gates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
     public async Task<bool> TryGrantForRefundAsync(int refundId, DateTime eventTime)
     {
         var since = await ActivateAsync(eventTime);
         return await ProcessAsync("refund", refundId, since);
+    }
+
+    public async Task<bool> TryGrantForCareAsync(int orderId)
+    {
+        var evt = await db.coreDataModLog.AsNoTracking()
+            .Where(x => x.table_name == "food_voucher_care_payment" && x.field_name == "ready" && x.key_value == orderId)
+            .OrderByDescending(x => x.id).Select(x => new { x.id, x.create_date }).FirstOrDefaultAsync();
+        return evt != null && await ProcessAsync("care_paid", evt.id, evt.create_date, reevaluateIneligible: true);
+    }
+
+    public async Task<bool> TryGrantForDepositAsync(int paymentId)
+    {
+        var created = await db.guarantyPayment.AsNoTracking().Where(x => x.payment_id == paymentId)
+            .OrderBy(x => x.create_date).Select(x => (DateTime?)x.create_date).FirstOrDefaultAsync();
+        return created.HasValue && await ProcessAsync("deposit", paymentId, created.Value);
+    }
+
+    public async Task<bool> GrantForOrderAsync(int orderId)
+    {
+        var memberId = await db.order.AsNoTracking().Where(o => o.id == orderId && o.valid == 1)
+            .Select(o => o.member_id).FirstOrDefaultAsync();
+        if (memberId == null) return false;
+        var gate = Gates[(int)((uint)memberId.Value % (uint)Gates.Length)];
+        await gate.WaitAsync();
+        try
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            await CareCardSaleService.LockAsync(db, "food-voucher:order:" + orderId);
+            var order = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1);
+            if (order == null || order.member_id != memberId)
+                throw new InvalidOperationException("订单会员已变更，请重试餐券发放");
+            await CareCardSaleService.LockAsync(db, "food-voucher:member:" + memberId.Value);
+            bool granted = await GrantToMemberAsync(order);
+            if (granted)
+                db.coreDataModLog.Add(CoreDataModLog.CreateManualLog(MarkerTable, "manual_grant", orderId,
+                    "多呆餐券发放", memberId, null, null, "已发券", "订单 " + orderId));
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
+            return granted;
+        }
+        finally { gate.Release(); }
+    }
+
+    // Payment has already completed; voucher errors must not make it appear to have failed.
+    public async Task DispatchAsync(string kind, int id)
+    {
+        if (kind != "care_paid" && kind != "deposit" && kind != "refund")
+            throw new ArgumentOutOfRangeException(nameof(kind));
+        try
+        {
+            switch (kind)
+            {
+                case "care_paid": await TryGrantForCareAsync(id); break;
+                case "deposit": await TryGrantForDepositAsync(id); break;
+                case "refund":
+                    var refund = await db.orderPaymentRefund.AsNoTracking().FirstOrDefaultAsync(r => r.id == id);
+                    if (refund == null) throw new InvalidOperationException("未找到退款记录");
+                    await TryGrantForRefundAsync(id, refund.create_date);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            db.ChangeTracker.Clear();
+            Console.Error.WriteLine($"餐券即时发放失败 kind={kind} id={id}：{ex}");
+        }
     }
 
     public async Task<FoodVoucherSummary?> GetOrderFoodVoucherAsync(int orderId)
@@ -253,11 +313,6 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
             granted.coupons = coupons;
             return granted;
         }
-        // 会员以前已获赠过餐券（不含分销商发放）时，本订单不会再发券，也不应显示等待发券。
-        if (order.member_id != null && await db.ticket.AsNoTracking().AnyAsync(t =>
-            t.template_id == FoodVoucherRules.TemplateId && t.member_id == order.member_id
-            && (t.channel == null || !DistributorGrantChannels.Contains(t.channel))))
-            return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
         if (order.type == "租赁" && order.valid == 1 && order.member_id != null)
         {
             var paidIds = order.availablePayments.Select(p => p.id).ToArray();
@@ -271,6 +326,8 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                     .Sum(r => (decimal)r.amount);
                 if (pendingSubmitted > 0m)
                 {
+                    if (await HasReceivedVoucherAsync(order.member_id.Value))
+                        return new FoodVoucherSummary { granted = false, pending = false, coupons = coupons };
                     var since = await db.coreDataModLog.AsNoTracking()
                         .Where(x => x.table_name == MarkerTable && x.field_name == ActivationField && x.key_value == FoodVoucherRules.TemplateId)
                         .OrderBy(x => x.id)
@@ -412,7 +469,7 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         return granted;
     }
 
-    public async Task<bool> ProcessAsync(string kind, int eventId, DateTime since)
+    public async Task<bool> ProcessAsync(string kind, int eventId, DateTime since, bool reevaluateIneligible = false)
     {
         int? orderId = kind switch {
             "care_paid" => await db.coreDataModLog.AsNoTracking()
@@ -454,7 +511,9 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         {
             await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             await CareCardSaleService.LockAsync(db, "food-voucher:order:" + orderId.Value);
-            if (await db.coreDataModLog.AnyAsync(m => m.table_name == MarkerTable && m.field_name == kind && m.key_value == eventId))
+            var marker = await db.coreDataModLog.AsTracking().FirstOrDefaultAsync(m =>
+                m.table_name == MarkerTable && m.field_name == kind && m.key_value == eventId);
+            if (marker != null && !(reevaluateIneligible && kind == "care_paid" && marker.current_value == "未达到条件"))
             { await tx.CommitAsync(); return false; }
             var order = await db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == orderId);
             if (order != null && order.member_id != memberId)
@@ -515,37 +574,61 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
                     eligible = FoodVoucherRules.IsEligibleRent(loaded, confirmed.Sum(x => (decimal)x.amount), prior, priorPaid, allReturnedBefore);
                 }
             }
-            bool granted = false;
-            if (eligible && order?.member_id != null && await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)
-                && !await db.ticket.AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId
-                    && (t.order_id == orderId || (t.member_id == order.member_id
-                        && (t.channel == null || !DistributorGrantChannels.Contains(t.channel))))))
-            {
-                var template = await db.ticketTemplate.AsNoTracking().SingleOrDefaultAsync(t => t.id == FoodVoucherRules.TemplateId && t.valid == 1);
-                if (template == null || template.name.Trim() != "多呆一会儿吧餐券" || (template.biz_type ?? "").Trim() != "餐饮")
-                    throw new InvalidOperationException("餐券模板不可用");
-                var now = DateTime.Now;
-                var expiry = TicketTemplateRules.ResolveTicketExpireDate(template, now);
-                if (expiry.Date < now.Date) throw new InvalidOperationException("餐券模板已过期");
-                string? code = null;
-                for (int i = 0; i < 100; i++)
-                {
-                    var candidate = Util.GetRandomCode(9);
-                    if (!await db.ticket.AnyAsync(t => t.code == candidate) && !await db.card.AnyAsync(c => c.card_no == candidate)) { code = candidate; break; }
-                }
-                if (code == null) throw new InvalidOperationException("券码生成失败");
-                var openId = await db.memberSocialAccount.AsNoTracking().Where(m => m.member_id == order.member_id && m.valid == 1
-                    && m.type == MemberSocialAccount.TYPE_WECHAT_MINI_OPENID).OrderByDescending(m => m.id).Select(m => m.num).FirstOrDefaultAsync();
-                db.ticket.Add(new Ticket { code = code, template_id = template.id, name = template.name.Trim(), memo = (template.memo ?? "").Trim(),
-                    member_id = order.member_id, order_id = orderId, open_id = (openId ?? "").Trim(), biz_type = "餐饮", channel = "订单赠券",
-                    create_memo = "多呆餐券自动赠送", miniapp_recept_path = (template.miniapp_recept_path ?? "").Trim(),
-                    create_date = now, accepted_time = now, start_date = now, expire_date = expiry, valid = 1, is_active = 1, used = 0, shared = 0 });
-                granted = true;
-            }
-            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog(MarkerTable, kind, eventId, "多呆餐券自动发放",
-                order?.member_id, null, null, granted ? "已发券" : eligible ? "已有券或无有效会员" : "未达到条件", "订单 " + orderId));
+            bool granted = eligible && order != null && await GrantToMemberAsync(order);
+            string result = granted ? "已发券" : eligible ? "已有券或无有效会员" : "未达到条件";
+            if (marker == null)
+                db.coreDataModLog.Add(CoreDataModLog.CreateManualLog(MarkerTable, kind, eventId, "多呆餐券自动发放",
+                    order?.member_id, null, null, result, "订单 " + orderId));
+            else
+                marker.current_value = result;
             await db.SaveChangesAsync(); await tx.CommitAsync(); return granted;
         }
         finally { gate.Release(); }
+    }
+
+    private async Task<bool> GrantToMemberAsync(Models.Order order)
+    {
+        if (order.member_id == null || !await db.member.AnyAsync(m => m.id == order.member_id && m.valid == 1 && m.merge_id == null)
+            || await db.ticket.AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId && t.order_id == order.id)
+            || await HasReceivedVoucherAsync(order.member_id.Value))
+            return false;
+
+        var template = await db.ticketTemplate.AsNoTracking().SingleOrDefaultAsync(t => t.id == FoodVoucherRules.TemplateId && t.valid == 1);
+        if (template == null || template.name.Trim() != "多呆一会儿吧餐券" || (template.biz_type ?? "").Trim() != "餐饮")
+            throw new InvalidOperationException("餐券模板不可用");
+        var now = DateTime.Now;
+        var expiry = TicketTemplateRules.ResolveTicketExpireDate(template, now);
+        if (expiry.Date < now.Date) throw new InvalidOperationException("餐券模板已过期");
+        string? code = null;
+        for (int i = 0; i < 100; i++)
+        {
+            var candidate = Util.GetRandomCode(9);
+            if (!await db.ticket.AnyAsync(t => t.code == candidate) && !await db.card.AnyAsync(c => c.card_no == candidate)) { code = candidate; break; }
+        }
+        if (code == null) throw new InvalidOperationException("券码生成失败");
+        var openId = await db.memberSocialAccount.AsNoTracking().Where(m => m.member_id == order.member_id && m.valid == 1
+            && m.type == MemberSocialAccount.TYPE_WECHAT_MINI_OPENID).OrderByDescending(m => m.id).Select(m => m.num).FirstOrDefaultAsync();
+        db.ticket.Add(new Ticket { code = code, template_id = template.id, name = template.name.Trim(), memo = (template.memo ?? "").Trim(),
+            member_id = order.member_id, order_id = order.id, open_id = (openId ?? "").Trim(), biz_type = "餐饮", channel = "订单赠券",
+            create_memo = "多呆餐券自动赠送", miniapp_recept_path = (template.miniapp_recept_path ?? "").Trim(),
+            create_date = now, accepted_time = now, start_date = now, expire_date = expiry, valid = 1, is_active = 1, used = 0, shared = 0 });
+        return true;
+    }
+
+    private async Task<bool> HasReceivedVoucherAsync(int memberId)
+    {
+        if (await db.ticket.AsNoTracking().AnyAsync(t => t.template_id == FoodVoucherRules.TemplateId && t.member_id == memberId)
+            || await db.coreDataModLog.AsNoTracking().AnyAsync(m => m.table_name == MarkerTable
+                && m.member_id == memberId && m.current_value == "已发券"))
+            return true;
+        var openIds = await db.memberSocialAccount.AsNoTracking()
+            .Where(a => a.member_id == memberId && a.type == MemberSocialAccount.TYPE_WECHAT_MINI_OPENID
+                && a.num != null && a.num != "")
+            .Select(a => a.num.Trim()).Distinct().ToListAsync();
+        return openIds.Count > 0 && await (from log in db.ticketLog.AsNoTracking()
+            join ticket in db.ticket.AsNoTracking() on log.code equals ticket.code
+            where ticket.template_id == FoodVoucherRules.TemplateId && openIds.Contains(log.sender_open_id)
+                && log.accepter_open_id != null && log.accepter_open_id != ""
+            select log.id).AnyAsync();
     }
 }
