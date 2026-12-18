@@ -15,6 +15,30 @@ using SnowmeetApi.Services.Fnb;
 
 namespace SnowmeetApi.Controllers.Fnb
 {
+    public sealed class FlexibleBoolModelBinder : Microsoft.AspNetCore.Mvc.ModelBinding.IModelBinder
+    {
+        public Task BindModelAsync(Microsoft.AspNetCore.Mvc.ModelBinding.ModelBindingContext bindingContext)
+        {
+            var valueProviderResult = bindingContext.ValueProvider.GetValue(bindingContext.ModelName);
+            if (valueProviderResult == Microsoft.AspNetCore.Mvc.ModelBinding.ValueProviderResult.None)
+                return Task.CompletedTask;
+
+            var raw = (valueProviderResult.FirstValue ?? "").Trim().ToLowerInvariant();
+            if (raw is "" or "0" or "false" or "no" or "off")
+            {
+                bindingContext.Result = Microsoft.AspNetCore.Mvc.ModelBinding.ModelBindingResult.Success(false);
+                return Task.CompletedTask;
+            }
+            if (raw is "1" or "true" or "yes" or "on")
+            {
+                bindingContext.Result = Microsoft.AspNetCore.Mvc.ModelBinding.ModelBindingResult.Success(true);
+                return Task.CompletedTask;
+            }
+            bindingContext.ModelState.TryAddModelError(bindingContext.ModelName, $"The value '{valueProviderResult.FirstValue}' is not valid.");
+            return Task.CompletedTask;
+        }
+    }
+
     /// <summary>
     /// 美团管家采集程序（Tools/meituan_collector）心跳接收、内网触发及订单匹配入库入口。
     /// 鉴权：请求头 X-Collector-Token，与服务器工作目录 config.meituanCollectorToken 的内容一致才接受；
@@ -231,8 +255,8 @@ namespace SnowmeetApi.Controllers.Fnb
         public async Task<ActionResult<ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>>> TableUnpaidOrders(
             string? tableNo = null,
             string? sessionKey = null,
-            bool refresh = false,
-            bool all = false)
+            [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool refresh = false,
+            [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool all = false)
         {
             if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
