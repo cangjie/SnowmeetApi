@@ -359,11 +359,15 @@ public class RestaurantSelfPayTests
         Assert.Equal(2, lines.Count); Assert.Equal(12.5m, lines[0].amount); Assert.Equal(20m, lines[1].amount);
         var payment = Assert.Single(await db.orderPayment.Where(x => x.order_id == order.id).ToListAsync());
         Assert.Equal(32.5, payment.amount); Assert.Equal(15, payment.mch_id); Assert.Equal(order.member_id, payment.member_id);
-        Assert.True((await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-new")).allowed);
-        Assert.False((await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-3")).allowed);
+        var ownerAccess = await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-new");
+        Assert.True(ownerAccess.allowed);
+        Assert.False(ownerAccess.isProxy);
+        var proxyAccess = await RestaurantSelfPayAccess.Check(f.NewContext(), payment.id, "session-3");
+        Assert.True(proxyAccess.allowed);
+        Assert.True(proxyAccess.isProxy);
         var identity = new PaymentIdentityController(f.NewContext(), f.Config);
-        var denied = await identity.CheckPayerIdentity(payment.id, "wechat", "mini-new", "session-3");
-        Assert.Equal(1, ((ApiResult<PaymentIdentityController.CheckPayerIdentityResult>)((OkObjectResult)denied.Result!).Value!).code);
+        var checkedProxy = await identity.CheckPayerIdentity(payment.id, "wechat", "mini-new", "session-3");
+        Assert.Equal(0, ((ApiResult<PaymentIdentityController.CheckPayerIdentityResult>)((OkObjectResult)checkedProxy.Result!).Value!).code);
         body.amounts = new() { 1m, 20m }; Assert.Equal(1, R(await C(f).Submit(body, "session-new")).code);
         Assert.Equal(1, R(await C(f).SelectTables(new() { id = s.id, tables = new() { new() { tableNo = "厅3" } } }, "session-1")).code);
     }

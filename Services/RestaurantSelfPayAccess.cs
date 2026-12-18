@@ -8,15 +8,15 @@ namespace SnowmeetApi.Services;
 
 public static class RestaurantSelfPayAccess
 {
-    // Existing payments keep their established behavior; self-pay is bound to the scanner's WeChat or Alipay session.
-    public static async Task<(bool allowed, string? scanner)> Check(ApplicationDBContext db, int paymentId, string sessionKey)
+    // Existing payments keep their established behavior; self-pay WeChat can be paid by another logged-in user.
+    public static async Task<(bool allowed, string? scanner, bool isProxy)> Check(ApplicationDBContext db, int paymentId, string sessionKey)
     {
         var source = await db.orderPayment.AsNoTracking().Where(p => p.id == paymentId)
             .Select(p => new { p.order!.order_source, p.order.source_order_no }).FirstOrDefaultAsync();
         if (source?.order_source != Models.RestaurantOrder.OrderSource || source.source_order_no == null
-            || !source.source_order_no.StartsWith("rs_", StringComparison.Ordinal)) return (true, null);
+            || !source.source_order_no.StartsWith("rs_", StringComparison.Ordinal)) return (true, null, false);
         var handoff = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(s => s.payment_id == paymentId);
-        if (handoff == null) return (false, null);
+        if (handoff == null) return (false, null, false);
         var key = Util.UrlDecode(sessionKey ?? "").Trim();
         if (handoff.code.StartsWith("rs_a", StringComparison.Ordinal))
         {
@@ -24,12 +24,13 @@ public static class RestaurantSelfPayAccess
                 && s.session_type.Trim() == "alipay_payerid" && s.valid == 1 && s.expire_date >= DateTime.Now)
                 .OrderByDescending(s => s.expire_date).FirstOrDefaultAsync();
             var aliOpenId = aliSession?.alipay_openid?.Trim();
-            return (!string.IsNullOrEmpty(aliOpenId) && aliOpenId == handoff.open_id, aliOpenId);
+            return (!string.IsNullOrEmpty(aliOpenId) && aliOpenId == handoff.open_id, aliOpenId, false);
         }
         var session = await db.miniSession.AsNoTracking().Where(s => s.session_key.Trim() == key
             && s.session_type.Trim() == "wechat_mini_openid" && s.valid == 1 && s.expire_date >= DateTime.Now)
             .OrderByDescending(s => s.expire_date).FirstOrDefaultAsync();
         var openId = session?.wechat_openid?.Trim();
-        return (!string.IsNullOrEmpty(openId) && openId == handoff.open_id, openId);
+        return (!string.IsNullOrEmpty(openId), openId,
+            !string.IsNullOrEmpty(openId) && openId != handoff.open_id);
     }
 }

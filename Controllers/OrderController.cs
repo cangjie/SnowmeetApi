@@ -2378,7 +2378,8 @@ namespace SnowmeetApi.Controllers
         private async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPaymentCore(int paymentId,
             string sessionKey, string sessionType)
         {
-            if (!(await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey)).allowed)
+            var selfPayAccess = await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey);
+            if (!selfPayAccess.allowed)
                 return Ok(new ApiResult<OrderPayment?> { code = 1, message = "请使用扫码的微信支付" });
             MemberController _memberHelper = new MemberController(_db, _config);
             var (member, payerOpenId) = await _memberHelper.GetWechatPayerBySessionKey(sessionKey, sessionType);
@@ -2513,6 +2514,13 @@ namespace SnowmeetApi.Controllers
                 payment.sign = null;
                 payment.update_date = DateTime.Now;
                 _db.orderPayment.Entry(payment).State = EntityState.Modified;
+                await _db.SaveChangesAsync();
+            }
+
+            if (selfPayAccess.isProxy && !payment.is_proxy_pay)
+            {
+                payment.is_proxy_pay = true;
+                _db.orderPayment.Entry(payment).Property(p => p.is_proxy_pay).IsModified = true;
                 await _db.SaveChangesAsync();
             }
 
