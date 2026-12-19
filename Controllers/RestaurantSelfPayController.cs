@@ -806,6 +806,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     order.pay_option = "挂账";
                     order.dealed = 0;
                     order.paying_amount = (double)due;
+                    order.source_order_no = "oa_selfpay:" + order.id;
                     order.update_date = DateTime.Now;
                     var nameTrimmed = string.IsNullOrWhiteSpace(body.onAccountName) ? null : body.onAccountName.Trim();
                     var memoTrimmed = string.IsNullOrWhiteSpace(body.memo) ? null : body.memo.Trim();
