@@ -663,9 +663,16 @@ namespace SnowmeetApi.Controllers.Order
                     break;
                 
                 default:
-                    refund.state = 1;
-                    _context.orderPaymentRefund.Entry(refund).State = EntityState.Modified;
-                    await _context.SaveChangesAsync();
+                    // 养护混合支付订单里的储值退款：退款确认和退回储值账户放在同一个事务里
+                    await using (var depositTx = isCare && _context.Database.CurrentTransaction == null
+                        ? await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null)
+                    {
+                        refund.state = 1;
+                        _context.orderPaymentRefund.Entry(refund).State = EntityState.Modified;
+                        await _context.SaveChangesAsync();
+                        if (isCare) await SnowmeetApi.Services.CareDepositPartService.CreditBackRefundAsync(_context, refund, staffId);
+                        if (depositTx != null) await depositTx.CommitAsync();
+                    }
                     break;
             }
             if (refund.state == 1)

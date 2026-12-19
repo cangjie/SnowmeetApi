@@ -3131,6 +3131,15 @@ namespace SnowmeetApi.Controllers
                     order.pay_flow_status = Models.Order.PayFlowStatus.待支付.ToString();
                 }
             }
+            // 养护混合支付（储值先抵扣一部分）：已付 + 挂账没达到订单总额之前不生效，应付改为还差的金额。
+            // 订单没有储值抵扣时返回 null，保持原来「一次付清即生效」的行为。
+            double? careOutstanding = await CareDepositPartService.OutstandingAsync(_db, order);
+            if (careOutstanding > 0)
+            {
+                order.dealed = 0;
+                order.paying_amount = careOutstanding;
+                order.pay_flow_status = Models.Order.PayFlowStatus.待支付.ToString();
+            }
             // PaymentIdentity 决策时机：用户在 payment_entry 选完后仅暂存到 OrderPayment（member_id/is_proxy_pay），
             // Order.member_id 与 wechat_unverified 在此处支付真正成功后才同步，避免中途放弃导致归属错乱。
             if (paymentId != null)
@@ -3192,6 +3201,7 @@ namespace SnowmeetApi.Controllers
                     await _rentHelper.EffectRentOrder(order.id, (int)paymentId);
                     break;
                 case "养护":
+                    if (careOutstanding > 0) break;   // 混合支付还没付清，先不生效
                     CoreDataModLog orderCareLog = CoreDataModLog.CreateManualLog("Order", "", order.id, "租赁支付回调", null, null, null,
                         paymentId.ToString(), "支付成功，开始生效养护订单");
                     await _db.coreDataModLog.AddAsync(orderCareLog);
@@ -3805,6 +3815,9 @@ namespace SnowmeetApi.Controllers
                 return new ApiResult<Models.Order?>() { code = 1, message = message, data = null };
             }
             await _db.SaveChangesAsync();
+            // 养护混合支付订单：储值部分的退款在同一个事务里自动退回储值账户。
+            if (order.type == "养护")
+                await CareDepositPartService.CreditBackRefundsAsync(_db, refunds, staff?.id);
             if (careTx != null) { await careTx.CommitAsync(); await careTx.DisposeAsync(); }
             AliController? _aliHelper = null;
             TenpayController? _weHelper = null;
@@ -4738,6 +4751,138 @@ namespace SnowmeetApi.Controllers
                 data = order
             });
         }
+        // 养护混合支付：储值先抵扣一部分（amount），剩余应付走微信/支付宝/现金等原有收款。
+        // 订单会员本人核验后才能抵扣；抵扣后订单仍未生效，付清（已付 + 挂账 ≥ 订单总额）才生效。
+        // 储值足够付整单时请走 PayWithDeposit。
+        [HttpGet("{orderId}")]
+        public async Task<ActionResult<ApiResult<Models.Order?>>> PayCareDepositPart(int orderId, double amount,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithCarePaymentLock(orderId, () => PayCareDepositPartCore(orderId, amount, sessionKey, sessionType));
+
+        private ActionResult<ApiResult<Models.Order?>> CareDepositPartError(string message)
+            => Ok(new ApiResult<Models.Order?> { code = 1, message = message, data = null });
+
+        private async Task<ActionResult<ApiResult<Models.Order?>>> PayCareDepositPartCore(int orderId, double amount,
+            string sessionKey, string sessionType)
+        {
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100) return CareDepositPartError("没有权限");
+            Models.Order order = await GetOrder(orderId);
+            if (order == null || (order.type ?? "").Trim() != "养护" || order.paying_amount == null)
+                return CareDepositPartError("未找到养护订单");
+            var stateError = CareOrderPaymentStateError(order);
+            if (stateError != null) return CareDepositPartError(stateError);
+            var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, order.paying_amount, CareDepositPartService.DepositPayMethod);
+            if (cardError != null) return CareDepositPartError(cardError);
+            if (order.dealed != 0 || (order.cares ?? new List<Care>()).Any(c => c.task_flow_code != null))
+                return CareDepositPartError("订单已生效");
+            if (!order.wechat_unverified) return CareDepositPartError("请先完成微信身份核验");
+            if (order.member_id == null) return CareDepositPartError("未找到会员，无法用储值支付");
+            if (!double.IsFinite(amount) || amount <= 0 || Math.Round(amount, 2, MidpointRounding.AwayFromZero) != amount)
+                return CareDepositPartError("储值抵扣金额不正确");
+            double payingAmount = Math.Round(order.paying_amount.Value, 2, MidpointRounding.AwayFromZero);
+            if (amount >= payingAmount) return CareDepositPartError("储值足够支付整单，请使用储值扣款");
+            if (Math.Round(order.total_amount, 2, MidpointRounding.AwayFromZero) != payingAmount
+                || order.paidAmount > 0 || await CareDepositPartService.HasOtherPaymentAsync(_db, order.id)
+                || (await CareDepositPartService.GetDepositPaymentsAsync(_db, order.id)).Count > 0)
+                return CareDepositPartError("订单已有收款或储值抵扣，请先撤销后再操作");
+            MemberController memberHelper = new MemberController(_db, _config);
+            Member member = await memberHelper.GetWholeMemberById(order.member_id.Value);
+            if (member == null) return CareDepositPartError("未找到会员信息");
+            if (amount > Math.Round(member.availableDeposit, 2)) return CareDepositPartError("储值余额不足");
+            // 订单应付金额变了，之前出过的微信/支付宝收款单不能再付（否则会多收），先作废。
+            if (!await InvalidatePendingOrderPayments(order, staff.id, "储值部分抵扣"))
+                return CareDepositPartError("原支付方式撤回失败,请重试");
+            await _db.SaveChangesAsync();
+            OrderPayment payment = new OrderPayment()
+            {
+                id = 0,
+                order_id = order.id,
+                pay_method = CareDepositPartService.DepositPayMethod,
+                staff_id = staff.id,
+                member_id = order.member_id,
+                amount = amount,
+                status = OrderPayment.PaymentStatus.待支付.ToString(),
+                deposit_type = "服务储值",
+                create_date = DateTime.Now
+            };
+            await _db.orderPayment.AddAsync(payment);
+            await _db.SaveChangesAsync();
+            List<DepositBalance> balances = await new DepositController(_db, _config).ConsumeDeposit(payment);
+            if (balances == null)
+            {
+                payment.valid = 0;
+                _db.orderPayment.Entry(payment).State = EntityState.Modified;
+                await _db.SaveChangesAsync();
+                return CareDepositPartError("储值扣款失败");
+            }
+            double remain = Math.Round(payingAmount - amount, 2, MidpointRounding.AwayFromZero);
+            await _db.order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s
+                .SetProperty(o => o.paying_amount, (double?)remain)
+                .SetProperty(o => o.pay_with_deposit, false)
+                .SetProperty(o => o.update_date, (DateTime?)DateTime.Now));
+            await _db.coreDataModLog.AddAsync(new CoreDataModLog
+            {
+                table_name = "Order", field_name = "paying_amount", key_value = order.id,
+                prev_value = payingAmount.ToString("0.00"), current_value = remain.ToString("0.00"),
+                staff_id = staff.id, is_manual = 1, scene = CareDepositPartService.PartScene,
+                manual_memo = "储值抵扣 " + amount.ToString("0.00") + "，剩余 " + remain.ToString("0.00"),
+                create_date = DateTime.Now
+            });
+            await _db.SaveChangesAsync();
+            return Ok(new ApiResult<Models.Order?> { code = 0, message = "", data = await GetOrder(order.id) });
+        }
+
+        // 撤销储值抵扣：订单还没生效、也没有其它收款时，把抵扣的储值退回储值账户，订单回到全额待付。
+        [HttpGet("{orderId}")]
+        public async Task<ActionResult<ApiResult<Models.Order?>>> UndoCareDepositPart(int orderId,
+            string sessionKey, string sessionType = "wechat_mini_openid")
+            => await WithCarePaymentLock(orderId, () => UndoCareDepositPartCore(orderId, sessionKey, sessionType));
+
+        private async Task<ActionResult<ApiResult<Models.Order?>>> UndoCareDepositPartCore(int orderId,
+            string sessionKey, string sessionType)
+        {
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100) return CareDepositPartError("没有权限");
+            Models.Order order = await GetOrder(orderId);
+            if (order == null || (order.type ?? "").Trim() != "养护") return CareDepositPartError("未找到养护订单");
+            if (order.closed == 1) return CareDepositPartError("订单已关闭");
+            if (order.dealed != 0 || (order.cares ?? new List<Care>()).Any(c => c.task_flow_code != null))
+                return CareDepositPartError("订单已生效，不能撤销储值抵扣");
+            var deposits = await CareDepositPartService.GetDepositPaymentsAsync(_db, order.id);
+            if (deposits.Count == 0) return CareDepositPartError("订单没有可撤销的储值抵扣");
+            if (await CareDepositPartService.HasOtherPaymentAsync(_db, order.id))
+                return CareDepositPartError("订单已有其它收款，不能撤销储值抵扣");
+            if (!await InvalidatePendingOrderPayments(order, staff.id, "撤销储值抵扣"))
+                return CareDepositPartError("原支付方式撤回失败,请重试");
+            await _db.SaveChangesAsync();
+            double back = 0;
+            foreach (var deposit in deposits)
+            {
+                await CareDepositPartService.CreditBackAsync(_db, deposit, deposit.amount, CareDepositPartService.UndoBizType,
+                    deposit.id.ToString(), "撤销储值抵扣退回", staff.id);
+                await _db.orderPayment.Where(p => p.id == deposit.id).ExecuteUpdateAsync(s => s
+                    .SetProperty(p => p.valid, 0).SetProperty(p => p.update_date, (DateTime?)DateTime.Now));
+                back += deposit.amount;
+            }
+            back = Math.Round(back, 2, MidpointRounding.AwayFromZero);
+            double before = Math.Round(order.paying_amount ?? 0, 2, MidpointRounding.AwayFromZero);
+            double full = Math.Round(before + back, 2, MidpointRounding.AwayFromZero);
+            await _db.order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s
+                .SetProperty(o => o.paying_amount, (double?)full)
+                .SetProperty(o => o.pay_with_deposit, true)
+                .SetProperty(o => o.update_date, (DateTime?)DateTime.Now));
+            await _db.coreDataModLog.AddAsync(new CoreDataModLog
+            {
+                table_name = "Order", field_name = "paying_amount", key_value = order.id,
+                prev_value = before.ToString("0.00"), current_value = full.ToString("0.00"),
+                staff_id = staff.id, is_manual = 1, scene = CareDepositPartService.UndoScene,
+                manual_memo = "撤销储值抵扣 " + back.ToString("0.00"), create_date = DateTime.Now
+            });
+            await _db.SaveChangesAsync();
+            return Ok(new ApiResult<Models.Order?> { code = 0, message = "", data = await GetOrder(order.id) });
+        }
+
         // 养护 0 元单 / 储值全额覆盖单：微信核验会员本人（wechat_unverified==1）后核销并生效。
         // 储值实扣走 PayWithDeposit（内含 EffectCareOrder）；纯券/卡 0 元单直接 EffectCareOrder（券/卡核销在其内完成）。
         [HttpGet("{orderId}")]
