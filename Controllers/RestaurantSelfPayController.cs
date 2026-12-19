@@ -434,6 +434,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 {
                     latestSession.tables_json = fullSelection;
                     await db.SaveChangesAsync();
+                    await LinkMeituan(existingOrder.id);
                     return Ok(OkData(await View(latestSession, false)));
                 }
 
@@ -458,6 +459,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 existingOrder.source_order_no = newCode;
                 db.restaurantSelfPaySession.Add(newSession);
                 await db.SaveChangesAsync();
+                await LinkMeituan(existingOrder.id);
                 return Ok(OkData(await View(newSession, false)));
             }
 
@@ -498,9 +500,15 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             db.restaurantSelfPaySession.Add(preSession);
             await db.SaveChangesAsync();
 
-            try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(createdOrder.id, new MeituanCollectorTriggerClient(), allowUnpaid: true); }
-            catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款开单固化美团订单匹配失败：" + ex.Message); }
+            await LinkMeituan(createdOrder.id);
             return Ok(OkData(await View(preSession, false)));
+
+            // 新建和续用旧单都要关联美团单（已关联的直接返回），失败不影响出码
+            async Task LinkMeituan(int orderId)
+            {
+                try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(orderId, new MeituanCollectorTriggerClient(), allowUnpaid: true); }
+                catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款开单固化美团订单匹配失败：" + ex.Message); }
+            }
             });
         }
 

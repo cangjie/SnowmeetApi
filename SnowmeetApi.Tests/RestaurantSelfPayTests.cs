@@ -708,4 +708,38 @@ public class RestaurantSelfPayTests
         Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == order2.member_id && m.type == "cell" && m.num == "13999990001" && m.valid == 1));
         Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == order2.member_id && m.type == "alipay_payerid" && m.num == "ali-open-new" && m.valid == 1));
     }
+    // 2026-12-19：旧后端建的单没有美团关联，重新出码续用旧单时要补上，否则再选这桌不会提示“已关联”
+    [Theory]
+    [InlineData(28, 1, false)]
+    [InlineData(28, 1, true)]
+    [InlineData(9, 0, false)]
+    public async Task ReissuingTheCodeLinksAnExistingOrderThatWasNeverLinked(int staffId, int isTest, bool amountChanged)
+    {
+        await using var f = await CoachFixture.Create();
+        if (staffId != 9)
+        {
+            f.Db.staff.Add(new Staff { id = staffId, name = "测试店员", title_level = 300, valid = 1 });
+            (await f.Db.staffSocialAccount.AsTracking().SingleAsync(x => x.staff_id == 9)).staff_id = staffId;
+            await f.Db.SaveChangesAsync();
+        }
+        var mtNo = "RELINK" + Guid.NewGuid().ToString("N");
+        RestaurantSelfPayController.CreateBody Body(decimal bill) => new() { flowVersion = 2, allocationMode = "first", billAmount = bill,
+            meituanOrderNo = mtNo, meituanReceivable = 13m, tables = new() { new() { tableNo = "后门冷柜" } } };
+        Assert.Equal(0, R(await C(f).Create(Body(13m), "session-1")).code);
+        Assert.Empty(await f.NewContext().meituanOrderLink.ToListAsync());
+        var order = await f.NewContext().order.SingleAsync(o => o.type == "餐饮");
+        Assert.Equal(isTest, order.is_test);
+
+        SnowmeetApi.Services.Fnb.MeituanUnpaidSnapshotCache.PutRange(new[] { new SnowmeetApi.Services.Fnb.MeituanOrderSyncService.SyncOrderItem {
+            order_no = mtNo, meituan_order_id = "1", business_date = DateTime.Today.ToString("yyyy-MM-dd"), kind = "店内", status = 200,
+            status_name = "待结账", raw_table_name = "【后门冷柜】", amount = 13m, receivable = 13m, content_hash = "h" } });
+        for (var i = 0; i < 2; i++)
+            Assert.Equal(0, R(await C(f).Create(Body(amountChanged ? 11m : 13m), "session-1")).code);
+
+        Assert.Equal(1, await f.NewContext().order.CountAsync(o => o.type == "餐饮"));
+        var link = await f.NewContext().meituanOrderLink.SingleAsync();
+        Assert.Equal(order.id, link.order_id);
+        Assert.Equal(mtNo, link.meituan_order_no);
+        Assert.True(link.active);
+    }
 }
