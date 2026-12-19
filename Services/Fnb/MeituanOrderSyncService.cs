@@ -835,6 +835,7 @@ namespace SnowmeetApi.Services.Fnb
             }
 
             int prevVer = existing.current_version;
+            decimal prevReceivable = existing.receivable;
             var now = DateTime.Now;
             existing.meituan_order_id = string.IsNullOrWhiteSpace(item.meituan_order_id) ? existing.meituan_order_id : item.meituan_order_id;
             existing.business_date = ParseBusinessDate(item.business_date);
@@ -925,6 +926,29 @@ namespace SnowmeetApi.Services.Fnb
             foreach (var linkedOrderId in links.Select(l => l.order_id).Distinct())
             {
                 await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, existing, ct);
+            }
+
+            if (Math.Abs(existing.receivable - prevReceivable) > 0.005m)
+            {
+                var linkedOrderIds = links.Select(l => l.order_id).Distinct().ToList();
+                foreach (var linkedOrderId in linkedOrderIds)
+                {
+                    var linkedOrder = await _db.order.AsNoTracking().FirstOrDefaultAsync(o => o.id == linkedOrderId, ct);
+                    bool isUnpaidOpen = linkedOrder != null && linkedOrder.valid == 1 && linkedOrder.closed == 0 && linkedOrder.dealed == 0
+                        && !await _db.orderPayment.AsNoTracking().AnyAsync(p => p.order_id == linkedOrderId && p.valid == 1 && p.status == "支付成功", ct);
+                    if (!isUnpaidOpen) continue;
+
+                    var activeSessions = await _db.restaurantSelfPaySession.AsTracking()
+                        .Where(s => s.order_id == linkedOrderId && !s.stopped)
+                        .ToListAsync(ct);
+                    foreach (var s in activeSessions) s.stopped = true;
+
+                    var pendingPayments = await _db.orderPayment.AsTracking()
+                        .Where(p => p.order_id == linkedOrderId && p.valid == 1 && p.status == "待支付" && (p.out_trade_no == null || p.out_trade_no == ""))
+                        .ToListAsync(ct);
+                    foreach (var p in pendingPayments) p.valid = 0;
+                }
+                await _db.SaveChangesAsync(ct);
             }
 
             return new SyncOrderResult
@@ -1054,7 +1078,8 @@ namespace SnowmeetApi.Services.Fnb
         public async Task<bool> SolidifyPreMatchedSelfPayAsync(
             int orderId,
             MeituanCollectorTriggerClient? trigger = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            bool allowUnpaid = false)
         {
             if (orderId <= 0) return false;
 
@@ -1065,7 +1090,7 @@ namespace SnowmeetApi.Services.Fnb
 
             bool hasPaid = await _db.orderPayment.AsNoTracking()
                 .AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功", ct);
-            if (order.dealed != 1 && !hasPaid && order.total_amount != 0)
+            if (!allowUnpaid && order.dealed != 1 && !hasPaid && order.total_amount != 0)
                 return false;
 
             var session = await _db.restaurantSelfPaySession.AsNoTracking()
@@ -1130,6 +1155,7 @@ namespace SnowmeetApi.Services.Fnb
                     });
                     await _db.SaveChangesAsync(ct);
                     if (tx != null) await tx.CommitAsync(ct);
+                    await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(order.id, existingMt, ct);
                     return true;
                 }
 

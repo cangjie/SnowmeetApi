@@ -73,6 +73,8 @@ namespace SnowmeetApi.Services.Fnb
             public int returnedDishCount { get; set; }
             public List<MeituanDishView> dishes { get; set; } = new();
             public List<MeituanDiscountView> discounts { get; set; } = new();
+            public bool isPreCreatedUnpaid { get; set; }
+            public List<SelfPayDiscountItem> miniDiscounts { get; set; } = new();
         }
 
         public sealed class TableUnpaidMeituanResponse

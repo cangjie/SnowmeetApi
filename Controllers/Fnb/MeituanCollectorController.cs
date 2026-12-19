@@ -332,7 +332,11 @@ namespace SnowmeetApi.Controllers.Fnb
                             OrderCode = o.code ?? "",
                             RestaurantOrderId = l.restaurant_order_id,
                             l.match_tier,
-                            l.match_reason
+                            l.match_reason,
+                            o.closed,
+                            o.dealed,
+                            o.pay_option,
+                            HasPaid = _db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
                         }).ToListAsync(ct);
 
                     var linkMap = activeLinks
@@ -353,7 +357,37 @@ namespace SnowmeetApi.Controllers.Fnb
                                 ord.restaurantOrderId = lk.RestaurantOrderId;
                                 ord.matchTier = lk.match_tier;
                                 ord.matchReason = lk.match_reason;
-                                parsed.linkedOrders.Add(ord);
+                                bool isUnpaidOpen = lk.closed == 0 && lk.dealed == 0 && !lk.HasPaid && (lk.pay_option ?? "").Trim() != "挂账";
+                                if (isUnpaidOpen)
+                                {
+                                    ord.isPreCreatedUnpaid = true;
+                                    ord.miniDiscounts = await _db.discount.AsNoTracking()
+                                        .Where(d => d.order_id == lk.OrderId && d.valid == 1 && d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType)
+                                        .OrderBy(d => d.id)
+                                        .Select(d => new SelfPayDiscountItem(d.biz_type ?? "", (decimal)d.amount, d.memo))
+                                        .ToListAsync(ct);
+
+                                    var activeSessions = await _db.restaurantSelfPaySession.AsTracking()
+                                        .Where(s => s.order_id == lk.OrderId && !s.stopped)
+                                        .ToListAsync(ct);
+                                    bool stoppedAny = false;
+                                    foreach (var sess in activeSessions)
+                                    {
+                                        if (RestaurantSelfPayController.ExtractMtReceivable(sess.tables_json) is decimal prevRec &&
+                                            Math.Abs(prevRec - ord.receivable) > 0.005m)
+                                        {
+                                            sess.stopped = true;
+                                            stoppedAny = true;
+                                        }
+                                    }
+                                    if (stoppedAny) await _db.SaveChangesAsync(ct);
+
+                                    unlinked.Add(ord);
+                                }
+                                else
+                                {
+                                    parsed.linkedOrders.Add(ord);
+                                }
                             }
                             else
                             {
