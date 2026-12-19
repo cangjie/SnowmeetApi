@@ -4578,13 +4578,17 @@ namespace SnowmeetApi.Controllers
             }
             return discount;
         }
+        // amount：租赁退租时「储值付租金」这次从储值里扣多少（2026-12-19 起，混合支付：储值不够整笔租金时，
+        // 储值有多少扣多少，其余租金继续从押金里扣）。只对租赁订单生效，其他订单类型忽略。
+        // 不传（旧版小程序）= 原行为：整笔租金，余额不够回「储值余额不足」。规则见 RentDepositPayRules。
+        // （注释放在 [HttpGet] 上面：tools/qa/api_compat.py 按「特性行紧跟 public」识别接口）
         [HttpGet("{orderId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> PayWithDeposit(int orderId,
-            string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithCarePaymentLock(orderId, () => PayWithDepositCore(orderId, sessionKey, sessionType));
+            string sessionKey, string sessionType = "wechat_mini_openid", double? amount = null)
+            => await WithCarePaymentLock(orderId, () => PayWithDepositCore(orderId, sessionKey, sessionType, amount));
 
         private async Task<ActionResult<ApiResult<Models.Order?>>> PayWithDepositCore(int orderId,
-            string sessionKey, string sessionType)
+            string sessionKey, string sessionType, double? depositAmount = null)
         {
             Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
             if (staff == null || staff.title_level < 100)
@@ -4640,15 +4644,36 @@ namespace SnowmeetApi.Controllers
             {
                 payingAmount = Math.Round((double)order.paying_amount, 2);
             }
-            double availableAmount = Math.Round(member.availableDeposit, 2);
-            if (payingAmount > availableAmount)
+            if (order.type == "租赁" && depositAmount.HasValue)
             {
-                return Ok(new ApiResult<Models.Order?>()
+                // 混合支付：小程序按预览传来这次要扣的储值额，其余租金仍从押金里扣（应退押金公式不变）。
+                // 已经有储值支付的订单直接往下走（幂等，不再扣也不报错）；否则校验后只扣这个数——
+                // 余额在预览后变了就拒绝，绝不静默少扣，不然小程序按预览值退的押金会和实扣对不上。
+                if (order.depositPaidAmount == 0)
                 {
-                    code = 1,
-                    message = "储值余额不足",
-                    data = null
-                });
+                    // 实际可扣 = 服务储值、未过期账户的余额，与下面 ConsumeDeposit 同一口径（member.availableDeposit 含已过期账户）
+                    var usableAccounts = await new DepositController(_db, _config).GetMemberAccountAvaliable(member.id, "服务储值", "");
+                    double usableAmount = Math.Round(usableAccounts.Sum(a => a.avaliableAmount), 2);
+                    string? depositError = RentDepositPayRules.Validate(depositAmount.Value, payingAmount, usableAmount);
+                    if (depositError != null)
+                    {
+                        return Ok(new ApiResult<Models.Order?>() { code = 1, message = depositError, data = null });
+                    }
+                    payingAmount = Math.Round(depositAmount.Value, 2);
+                }
+            }
+            else
+            {
+                double availableAmount = Math.Round(member.availableDeposit, 2);
+                if (payingAmount > availableAmount)
+                {
+                    return Ok(new ApiResult<Models.Order?>()
+                    {
+                        code = 1,
+                        message = "储值余额不足",
+                        data = null
+                    });
+                }
             }
             if (order.paidAmount > 0 && order.type != "租赁")
             {
