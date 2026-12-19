@@ -2180,6 +2180,10 @@ namespace SnowmeetApi.Controllers
                 () => WithCarePaymentLock(orderId.Value, action)) : await action();
         }
 
+        // 自助收款由顾客自己填付款金额，可以多付（预付）或少付，不要求等于待付金额
+        private Task<bool> SelfPayChosenAmountAsync(int paymentId)
+            => _db.restaurantSelfPaySession.AsNoTracking().AnyAsync(s => s.payment_id == paymentId);
+
         private static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
         {
             if (order?.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource) return null;
@@ -2417,7 +2421,7 @@ namespace SnowmeetApi.Controllers
             Models.Order order = await GetOrder(payment.order_id);
             if (order?.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource && payment.status?.Trim() != OrderPayment.PaymentStatus.待支付.ToString())
                 return Ok(new ApiResult<OrderPayment?> { code = 1, message = "支付单已完成或已取消" });
-            var restaurantError = RestaurantOnlinePaymentError(order, payment.amount);
+            var restaurantError = RestaurantOnlinePaymentError(order, await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
             if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
             ///////正式上线时去掉注释
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "微信支付", member.id, true);
@@ -2673,7 +2677,7 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<OrderPayment?>() { code = 1, message = "订单已支付或已取消", data = null });
             }
             Models.Order order = await GetOrder(payment.order_id);
-            var restaurantError = RestaurantOnlinePaymentError(order, payment.amount);
+            var restaurantError = RestaurantOnlinePaymentError(order, await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
             if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
             var careStateError = CareOrderPaymentStateError(order);
             if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError });

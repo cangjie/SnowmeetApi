@@ -229,7 +229,7 @@ public sealed class RestaurantDiscountService
     // 自助收款的优惠、美团同步的优惠都不在明细金额里（明细记的是优惠后的金额），算订单原价时要加回来
     public static bool IsOnTopOfLines(Discount d) => d.sub_biz_type == MeituanSyncSubBizType || d.sub_biz_type == MiniSelfPaySubBizType;
 
-    // 订单详情页改优惠：items 是改完后的完整列表，替换原来的小程序优惠；原价不变，明细金额和应付跟着变。只允许还没收款的订单。
+    // 订单详情页改优惠：items 是改完后的完整列表，替换原来的小程序优惠；原价不变，明细金额和应付跟着变。没收款，或预付过但美团还没结账的订单可以改。
     public Task<Order> SetOrderDiscountsAsync(int orderId, int lineId, decimal expectedAmount,
         IEnumerable<SelfPayDiscountItem>? items, int staffId, CancellationToken ct = default)
     {
@@ -244,7 +244,15 @@ public sealed class RestaurantDiscountService
             if (order == null || order.closed != 0) throw new InvalidOperationException("订单不存在或已关闭");
             if ((order.pay_option ?? "").Trim() == "挂账") throw new InvalidOperationException("挂账订单不能改优惠");
             var payments = await _db.orderPayment.AsNoTracking().Where(p => p.order_id == orderId).ToListAsync(ct);
-            if (payments.Any(p => p.status == "支付成功")) throw new InvalidOperationException("订单已收款，不能再改优惠");
+            var netPaid = await RestaurantMeituanFollowService.NetPaidAsync(_db, orderId, ct);
+            // 预付过的单，美团没结账前还能改优惠；结完账再改要走退款
+            if (payments.Any(p => p.status == "支付成功"))
+            {
+                if (!await _db.meituanOrderLink.AsNoTracking().AnyAsync(l => l.active && l.order_id == orderId && l.meituanOrder!.status == 200, ct))
+                    throw new InvalidOperationException("订单已收款且美团已结账，不能再改优惠");
+                if (await _db.orderPaymentRefund.AsNoTracking().AnyAsync(r => r.order_id == orderId && r.state != 1, ct))
+                    throw new InvalidOperationException("退款结果尚未确认，请先核查");
+            }
             if (payments.Any(p => p.valid == 1 && p.status == "待支付")) throw new InvalidOperationException("当前收款尚未结束，请先完成或取消收款");
             var line = await _db.restaurantOrder.AsTracking().SingleOrDefaultAsync(r => r.id == lineId && r.order_id == orderId && !r.deleted, ct);
             if (line == null) throw new InvalidOperationException("餐饮明细不存在或已删除");
@@ -274,10 +282,7 @@ public sealed class RestaurantDiscountService
             var due = Math.Round((decimal)order.total_amount - others.Sum(d => (decimal)d.amount) - newMini, 2);
             if (due < 0) throw new InvalidOperationException("优惠合计不能超过订单应付金额");
             order.entertain = normalized.Any(x => x.Type == EntertainBizType) || others.Any(d => d.biz_type == EntertainBizType) ? 1 : 0;
-            order.paying_amount = (double)due;
-            order.dealed = due > 0 ? 0 : 1;
-            order.pay_flow_status = null;
-            order.update_date = now;
+            RestaurantMeituanFollowService.ApplyDue(order, due, netPaid, now);
             // 金额变了，原来给顾客的收款码作废
             var sessions = await _db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == orderId && !x.stopped).ToListAsync(ct);
             foreach (var s in sessions) s.stopped = true;

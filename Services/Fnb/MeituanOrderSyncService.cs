@@ -803,6 +803,18 @@ namespace SnowmeetApi.Services.Fnb
             return entity;
         }
 
+        // 订单金额没跟上不影响美团单入库，下次美团再变时会按最新应收补齐
+        async Task FollowLinkedOrderAsync(MeituanOrder mt, RestaurantMeituanFollowService.Previous previous, CancellationToken ct)
+        {
+            try { await new RestaurantMeituanFollowService(_db).FollowAsync(mt, previous, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Console.Error.WriteLine($"餐饮订单跟随美团单 {mt.order_no} 更新失败：{ex}");
+                foreach (var entry in _db.ChangeTracker.Entries().Where(x => x.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToList())
+                    entry.State = EntityState.Detached;
+            }
+        }
+
         async Task<SyncOrderResult> ApplyUpdateIfNeededAsync(MeituanOrder existing, SyncOrderItem item, CancellationToken ct)
         {
             var links = existing.links.Where(l => l.active).ToList();
@@ -836,6 +848,7 @@ namespace SnowmeetApi.Services.Fnb
 
             int prevVer = existing.current_version;
             decimal prevReceivable = existing.receivable;
+            var previous = new RestaurantMeituanFollowService.Previous(existing.status, existing.amount, existing.receivable);
             var now = DateTime.Now;
             existing.meituan_order_id = string.IsNullOrWhiteSpace(item.meituan_order_id) ? existing.meituan_order_id : item.meituan_order_id;
             existing.business_date = ParseBusinessDate(item.business_date);
@@ -923,6 +936,7 @@ namespace SnowmeetApi.Services.Fnb
                 }
             }
 
+            await FollowLinkedOrderAsync(existing, previous, ct);
             foreach (var linkedOrderId in links.Select(l => l.order_id).Distinct())
             {
                 await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(linkedOrderId, existing, ct);
@@ -1155,6 +1169,7 @@ namespace SnowmeetApi.Services.Fnb
                     });
                     await _db.SaveChangesAsync(ct);
                     if (tx != null) await tx.CommitAsync(ct);
+                    await FollowLinkedOrderAsync(existingMt, new(existingMt.status, existingMt.amount, existingMt.receivable), ct);
                     await new RestaurantDiscountService(_db).SyncMeituanDiscountsToOrderAsync(order.id, existingMt, ct);
                     return true;
                 }
@@ -1199,8 +1214,9 @@ namespace SnowmeetApi.Services.Fnb
                         }
                     }
                 };
-                await InsertMatchedOrderAsync(syncItem, decision, ct);
+                var inserted = await InsertMatchedOrderAsync(syncItem, decision, ct);
                 if (tx != null) await tx.CommitAsync(ct);
+                await FollowLinkedOrderAsync(inserted, new(inserted.status, inserted.amount, inserted.receivable), ct);
                 return true;
             }
             finally

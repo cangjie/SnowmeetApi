@@ -274,9 +274,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         bool free = IsFree(s);
         bool live = await IsLiveForOrderAsync(s);
         var orderSummary = s.order_id != null
-            ? await db.order.AsNoTracking().Where(o => o.id == s.order_id).Select(o => new { o.code, o.valid, o.dealed }).FirstOrDefaultAsync()
+            ? await db.order.AsNoTracking().Where(o => o.id == s.order_id).Select(o => new { o.code, o.valid, o.dealed, o.pay_flow_status }).FirstOrDefaultAsync()
             : null;
-        bool orderReady = (paid || free) && orderSummary != null && orderSummary.valid == 1 && orderSummary.dealed == 1;
+        bool orderReady = (paid || free) && orderSummary != null && orderSummary.valid == 1 && (orderSummary.dealed == 1
+            // 预建单少付时订单还没结清，但这笔付款已经处理完
+            || (IsPreCreatedOrderSession(s) && !string.IsNullOrWhiteSpace(orderSummary.pay_flow_status)));
         return new { id = s.id, code = customer ? null : s.code, payChannel = PayChannel(s), billAmount = customer ? null : s.bill_amount,
             qrText = customer ? null : QrTextFor(s),
             stage = !live && (s.order_id == null || IsPreCreatedOrderSession(s)) ? "expired" : s.scan_date == null ? "waiting_scan"
@@ -1067,11 +1069,13 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                             throw new InvalidOperationException("订单已支付或状态已变化，请联系店员处理");
                         if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功"))
                             throw new InvalidOperationException("订单已支付，不能修改金额");
-                        if (await db.discount.AnyAsync(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type != RestaurantDiscountService.MiniSelfPaySubBizType))
+                        if (!IsPreCreatedOrderSession(s) && await db.discount.AnyAsync(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type != RestaurantDiscountService.MiniSelfPaySubBizType))
                             throw new InvalidOperationException("订单已有优惠或核销，请联系店员处理");
                         bool closedOld = await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮自助收款修改金额");
                         if (!closedOld)
                             throw new InvalidOperationException("原支付单关闭失败，请稍后重试或联系店员");
+                        if (!IsPreCreatedOrderSession(s))
+                        {
                         var prevTotal = (decimal)order.total_amount;
                         var miniSelfPayDiscountSum = Math.Round((decimal)(await db.discount.AsNoTracking()
                             .Where(d => d.order_id == orderId && d.valid == 1 && d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType)
@@ -1087,6 +1091,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                         {
                             lines[0].amount = total;
                             for (int i = 1; i < lines.Count; i++) lines[i].amount = 0m;
+                        }
                         }
                         if (!DefaultAllocation(s) && IndependentTables(s) && tables.Length > 1)
                         {
@@ -1149,14 +1154,8 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                     order = await db.order.AsTracking().Include(o => o.discounts).SingleAsync(o => o.id == s.order_id!.Value);
                     order.member_id ??= memberId;
                     order.source_order_no = s.code;
-                    var discountSum = order.discounts.Where(d => d.valid == 1).Sum(d => (decimal)d.amount);
-                    order.total_amount = (double)(total + discountSum);
-                    order.paying_amount = (double)total;
+                    // 订单金额跟着美团账单走，顾客填的只是这次付多少：多付是预付，少付还要补收
                     order.update_date = DateTime.Now;
-                    var primaryLine = await db.restaurantOrder.AsTracking()
-                        .Where(r => r.order_id == order.id && !r.deleted)
-                        .OrderByDescending(r => r.is_original).ThenBy(r => r.id).FirstOrDefaultAsync();
-                    if (primaryLine != null) primaryLine.amount = total;
                 }
                 else
                 {
