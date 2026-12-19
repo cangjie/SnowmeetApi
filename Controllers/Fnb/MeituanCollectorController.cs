@@ -342,6 +342,7 @@ namespace SnowmeetApi.Controllers.Fnb
                             o.closed,
                             o.dealed,
                             o.pay_option,
+                            o.entertain,
                             HasPaid = _db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
                         }).ToListAsync(ct);
 
@@ -360,6 +361,7 @@ namespace SnowmeetApi.Controllers.Fnb
                                 ord.meituanId = lk.MeituanId;
                                 ord.orderId = lk.OrderId;
                                 ord.orderCode = lk.OrderCode;
+                                ord.orderState = MeituanOrderViewService.MiniOrderState(lk.closed, lk.dealed, lk.pay_option, lk.entertain, lk.HasPaid);
                                 ord.restaurantOrderId = lk.RestaurantOrderId;
                                 ord.matchTier = lk.match_tier;
                                 ord.matchReason = lk.match_reason;
@@ -426,7 +428,12 @@ namespace SnowmeetApi.Controllers.Fnb
                             mo.order_time,
                             OrderId = o.id,
                             OrderCode = o.code ?? "",
-                            l.restaurant_order_id
+                            l.restaurant_order_id,
+                            o.closed,
+                            o.dealed,
+                            o.pay_option,
+                            o.entertain,
+                            HasPaid = _db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
                         }).FirstOrDefaultAsync(ct);
 
                     if (recent != null)
@@ -441,6 +448,7 @@ namespace SnowmeetApi.Controllers.Fnb
                             orderTime = recent.order_time?.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture),
                             orderId = recent.OrderId,
                             orderCode = recent.OrderCode,
+                            orderState = MeituanOrderViewService.MiniOrderState(recent.closed, recent.dealed, recent.pay_option, recent.entertain, recent.HasPaid),
                             restaurantOrderId = recent.restaurant_order_id
                         };
                     }

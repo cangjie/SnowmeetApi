@@ -70,6 +70,8 @@ namespace SnowmeetApi.Services.Fnb
             public int? meituanId { get; set; }
             public int? orderId { get; set; }
             public string orderCode { get; set; } = "";
+            // 关联的小程序订单状态，见 MiniOrderState
+            public string orderState { get; set; } = "";
             public int? restaurantOrderId { get; set; }
             public string matchTier { get; set; } = "";
             public string matchReason { get; set; } = "";
@@ -97,6 +99,16 @@ namespace SnowmeetApi.Services.Fnb
             public List<MeituanDiscountView> discounts { get; set; } = new();
             public bool isPreCreatedUnpaid { get; set; }
             public List<SelfPayDiscountItem> miniDiscounts { get; set; } = new();
+        }
+
+        // 收款页弹窗用：小程序订单是否已经了结（已支付 / 已挂账 / 已招待 / 已完成 / 已关闭），没了结的是未支付、部分支付
+        public static string MiniOrderState(int closed, int dealed, string? payOption, int entertain, bool hasPaid)
+        {
+            if (closed == 1) return "已关闭";
+            if (hasPaid) return dealed == 1 ? "已支付" : "部分支付";
+            if ((payOption ?? "").Trim() == "挂账") return "已挂账";
+            if (dealed != 1) return "未支付";
+            return entertain == 1 ? "已招待" : "已完成";
         }
 
         public sealed class TableUnpaidMeituanResponse

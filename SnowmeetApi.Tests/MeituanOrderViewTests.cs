@@ -43,6 +43,18 @@ public class MeituanOrderViewTests
     };
 
     [Theory]
+    [InlineData(0, 1, "普通", 0, true, "已支付")]
+    [InlineData(0, 1, "挂账", 0, true, "已支付")]
+    [InlineData(0, 0, "普通", 0, true, "部分支付")]
+    [InlineData(0, 0, "挂账", 0, false, "已挂账")]
+    [InlineData(0, 1, "普通", 1, false, "已招待")]
+    [InlineData(0, 1, "普通", 0, false, "已完成")]
+    [InlineData(0, 0, "普通", 1, false, "未支付")]
+    [InlineData(1, 1, "普通", 0, true, "已关闭")]
+    public void MiniOrderStateDescribesWhetherTheOrderIsSettled(int closed, int dealed, string payOption, int entertain, bool hasPaid, string expected)
+        => Assert.Equal(expected, MeituanOrderViewService.MiniOrderState(closed, dealed, payOption, entertain, hasPaid));
+
+    [Theory]
     [InlineData("\"cateId\":227767223", "酒水", true)]
     [InlineData("\"cateId\":228212795", "饮料", true)]
     [InlineData("\"cateId\":228143859", "咖啡", true)]
