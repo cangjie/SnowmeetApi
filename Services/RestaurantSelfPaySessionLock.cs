@@ -11,12 +11,22 @@ namespace SnowmeetApi.Services;
 public static class RestaurantSelfPaySessionLock
 {
     private static readonly SemaphoreSlim[] Gates = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
-    public static async Task<T> Run<T>(ApplicationDBContext db, int id, Func<Task<T>> action)
+
+    public static Task<T> Run<T>(ApplicationDBContext db, int id, Func<Task<T>> action) =>
+        RunResource(db, (int)((uint)id % (uint)Gates.Length), "snowmeet:restaurant-self-pay:" + id, action);
+
+    public static Task<T> RunByKey<T>(ApplicationDBContext db, string key, Func<Task<T>> action)
     {
-        var gate = Gates[(int)((uint)id % (uint)Gates.Length)];
+        var k = key ?? "";
+        var gateIndex = (int)((uint)StringComparer.Ordinal.GetHashCode(k) % (uint)Gates.Length);
+        return RunResource(db, gateIndex, "snowmeet:" + k, action);
+    }
+
+    private static async Task<T> RunResource<T>(ApplicationDBContext db, int gateIndex, string resource, Func<Task<T>> action)
+    {
+        var gate = Gates[gateIndex];
         await gate.WaitAsync();
         bool opened = false, locked = false;
-        var resource = "snowmeet:restaurant-self-pay:" + id;
         try
         {
             await db.Database.OpenConnectionAsync(); opened = true;

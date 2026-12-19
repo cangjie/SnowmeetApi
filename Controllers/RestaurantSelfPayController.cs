@@ -367,9 +367,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var (cleanTables, _) = CleanTables(body.tables);
             var primaryTable = cleanTables[0].tableNo;
 
-            if (db.Database.IsSqlServer())
-                await CareCardSaleService.LockAsync(db, "mt-selfpay:" + mtNo);
-
+            return await RestaurantSelfPaySessionLock.RunByKey(db, "mt-selfpay:" + mtNo, async () =>
+            {
             Models.Order? existingOrder = null;
             if (!isTest)
             {
@@ -505,6 +504,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款开单固化美团订单匹配失败：" + ex.Message); }
             }
             return Ok(OkData(await View(preSession, false)));
+            });
         }
 
         // Older QR codes contain only hexadecimal characters after rs_. A non-hex marker
