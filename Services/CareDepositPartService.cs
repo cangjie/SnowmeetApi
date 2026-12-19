@@ -100,8 +100,8 @@ namespace SnowmeetApi.Services
             await new DepositSummaryService(db).RecalculateLockedAsync(memberId, "储值退回流水汇总", staffId);
         }
 
-        // 一笔已确认成功（state=1）的退款：如果它退的是养护混合支付订单里的储值付款，自动把钱退回储值账户（每笔退款只退一次）。
-        // 只处理「订单上还有储值以外的其它收款」的混合支付订单；整单只用储值付的订单保持原有做法，不在这里改。
+        // 一笔已确认成功（state=1）的退款：只要它退的是养护订单里的「储值支付」付款，
+        // 无论是否已有其它渠道收款（含部分储值未付尾款、混合支付、整单储值支付），都自动把钱退回储值账户（每笔退款只退一次）。
         // 必须在持有数据库事务时调用。返回是否真的退回了储值。
         public static async Task<bool> CreditBackRefundAsync(ApplicationDBContext db, OrderPaymentRefund refund, int? staffId)
         {
@@ -109,7 +109,7 @@ namespace SnowmeetApi.Services
             var payment = await db.orderPayment.AsNoTracking().FirstOrDefaultAsync(p => p.id == refund.payment_id);
             if (payment == null || !IsDeposit(payment)) return false;
             bool isCare = await db.order.AsNoTracking().AnyAsync(o => o.id == payment.order_id && o.type == "养护");
-            if (!isCare || !await HasOtherPaymentAsync(db, payment.order_id)) return false;   // 不是混合支付订单
+            if (!isCare) return false;
             string bizId = refund.id.ToString();
             if (await db.depositBalance.AsNoTracking().AnyAsync(b => b.biz_type == RefundBizType && b.biz_id == bizId && b.valid == 1))
                 return false;

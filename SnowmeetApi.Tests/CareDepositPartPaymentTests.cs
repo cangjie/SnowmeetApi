@@ -354,4 +354,61 @@ public class CareDepositPartPaymentTests
             Assert.Equal(0, Result(await Controller(db, f).CloseUnpaidCareOrder(order.id, Clerk)).code);
         Assert.Equal(100, await Available(f));
     }
+
+    [Fact]
+    public async Task RefundOfPartialDepositWithUnpaidRemainingChannelReturnsDeposit()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await Seed(f, balance: 11);
+        await using (var db = f.NewContext())
+            Assert.Equal(0, Result(await Controller(db, f).PayCareDepositPart(order.id, 11, Clerk)).code);
+        // 模拟尾款拉起微信支付但未支付成功（待支付），此时直接退储值那笔
+        f.Db.orderPayment.Add(new OrderPayment
+        {
+            order_id = order.id,
+            pay_method = "微信支付",
+            status = "待支付",
+            valid = 1,
+            amount = 219,
+            staff_id = 10,
+            create_date = DateTime.Now
+        });
+        await f.Db.SaveChangesAsync();
+        await using var readBefore = f.NewContext();
+        int depositPaymentId = await readBefore.orderPayment
+            .Where(p => p.order_id == order.id && p.pay_method == "储值支付")
+            .Select(p => p.id).SingleAsync();
+        Assert.Equal(0, await Available(f));
+
+        await using (var db = f.NewContext())
+            Assert.Equal(0, Result(await Controller(db, f).Refund(order.id, new List<OrderPaymentRefund> { Refund(depositPaymentId, 11) }, Admin)).code);
+
+        Assert.Equal(11, await Available(f));
+        await using var readAfter = f.NewContext();
+        var back = Assert.Single(await readAfter.depositBalance.Where(b => b.payment_id == depositPaymentId && b.amount > 0 && b.valid == 1).ToListAsync());
+        Assert.Equal(11, back.amount);
+        Assert.Equal("订单退款", back.biz_type);
+        Assert.Equal(1, (await readAfter.order.SingleAsync(o => o.id == order.id)).closed);
+    }
+
+    [Fact]
+    public async Task RefundOfDepositOnlyCareOrderReturnsDepositOnce()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await Seed(f, balance: 230);
+        await using (var db = f.NewContext())
+            Assert.Equal(0, Result(await Controller(db, f).PayWithDeposit(order.id, Clerk)).code);
+        await using var readBefore = f.NewContext();
+        int depositPaymentId = await readBefore.orderPayment
+            .Where(p => p.order_id == order.id && p.pay_method == "储值支付")
+            .Select(p => p.id).SingleAsync();
+        Assert.Equal(0, await Available(f));
+
+        await using (var db = f.NewContext())
+            Assert.Equal(0, Result(await Controller(db, f).Refund(order.id, new List<OrderPaymentRefund> { Refund(depositPaymentId, 230) }, Admin)).code);
+
+        Assert.Equal(230, await Available(f));
+        await using var readAfter = f.NewContext();
+        Assert.Single(await readAfter.depositBalance.Where(b => b.payment_id == depositPaymentId && b.amount > 0 && b.valid == 1).ToListAsync());
+    }
 }
