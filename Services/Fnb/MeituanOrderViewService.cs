@@ -34,6 +34,28 @@ namespace SnowmeetApi.Services.Fnb
             public bool isGift { get; set; }
             public string comment { get; set; } = "";
             public string reason { get; set; } = "";
+            public string categoryName { get; set; } = "";
+            // 酒水、饮料、咖啡、特调饮品不参与打折（用户 2026-12-19 定）
+            public bool noRateDiscount { get; set; }
+        }
+
+        public static readonly IReadOnlySet<string> NoRateDiscountCategories = new HashSet<string>(StringComparer.Ordinal) { "酒水", "饮料", "咖啡", "特调饮品" };
+
+        // 2026-12-19 菜品库的分类。采集机新同步的菜品自带 cateName，这里只给以前入库的订单兜底
+        static readonly IReadOnlyDictionary<string, string> KnownCategories = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["228255396"] = "炒菜", ["227782181"] = "热卤", ["227442918"] = "凉菜", ["228212787"] = "烧烤", ["227623677"] = "主食",
+            ["254476056"] = "意式拿坡里披萨", ["227767223"] = "酒水", ["228212795"] = "饮料", ["228143859"] = "咖啡", ["277336786"] = "特调饮品",
+            ["229816682"] = "美团团购套餐", ["227643623"] = "精酿啤酒", ["228228475"] = "草原蒙餐", ["228250055"] = "汤品",
+            ["229639002"] = "白酒", ["229639003"] = "啤酒", ["279155185"] = "已停售", ["227439899"] = "加料", ["227439900"] = "餐盒"
+        };
+
+        static string ResolveCategory(JsonElement item)
+        {
+            string name = ReadString(item, "cateName").Trim();
+            if (name.Length > 0) return name;
+            string id = item.TryGetProperty("cateId", out var el) && el.ValueKind is JsonValueKind.Number or JsonValueKind.String ? el.ToString().Trim() : "";
+            return KnownCategories.TryGetValue(id, out var known) ? known : "";
         }
 
         public sealed class MeituanDiscountView
@@ -170,8 +192,11 @@ namespace SnowmeetApi.Services.Fnb
                         || (!string.IsNullOrEmpty(itemNo) && giftItemNos.Contains(itemNo))
                         || comment.Contains("赠", StringComparison.Ordinal));
 
+                    string category = ResolveCategory(item);
                     dishes.Add(new MeituanDishView
                     {
+                        categoryName = category,
+                        noRateDiscount = NoRateDiscountCategories.Contains(category),
                         name = name,
                         specs = specs,
                         attrsText = attrsText,

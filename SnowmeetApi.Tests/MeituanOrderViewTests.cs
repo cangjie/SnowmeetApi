@@ -42,6 +42,25 @@ public class MeituanOrderViewTests
         token = "tok-secret-123"
     };
 
+    [Theory]
+    [InlineData("\"cateId\":227767223", "酒水", true)]
+    [InlineData("\"cateId\":228212795", "饮料", true)]
+    [InlineData("\"cateId\":228143859", "咖啡", true)]
+    [InlineData("\"cateId\":\"277336786\"", "特调饮品", true)]
+    [InlineData("\"cateId\":228255396", "炒菜", false)]
+    [InlineData("\"cateId\":1,\"cateName\":\"酒水\"", "酒水", true)]
+    [InlineData("\"cateId\":227767223,\"cateName\":\"改名后\"", "改名后", false)]
+    [InlineData("\"cateId\":999", "", false)]
+    [InlineData("\"cateId\":null", "", false)]
+    [InlineData("\"count\":1", "", false)]
+    public void ParseDetail_ResolvesCategoryAndRateDiscountExclusion(string fields, string category, bool excluded)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse("{\"itemList\":[{\"name\":\"菜\",\"price\":100,\"totalPrice\":100,\"status\":2," + fields + "}]}");
+        var dish = Assert.Single(MeituanOrderViewService.ParseDetail(doc.RootElement).Dishes);
+        Assert.Equal(category, dish.categoryName);
+        Assert.Equal(excluded, dish.noRateDiscount);
+    }
+
     [Fact]
     public void ParseDetail_ExtractsNormalGiftReturnedSpecsAttrsAndDiscounts()
     {

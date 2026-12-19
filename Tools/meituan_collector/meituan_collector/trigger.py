@@ -15,6 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+from . import categories
 from .config import Config
 from .log import log
 from .storage import read_json
@@ -41,6 +42,7 @@ def _load_unpaid_orders(out_dir: Path | None, table_filter: str) -> list[dict[st
     days = [today.isoformat(), (today - timedelta(days=1)).isoformat()]
     norm_filter = _normalize_table(table_filter)
     seen: dict[str, tuple[int, dict[str, Any]]] = {}
+    category_names = categories.load_names(out_dir)
 
     for day in days:
         day_dir = orders_root / day
@@ -76,7 +78,7 @@ def _load_unpaid_orders(out_dir: Path | None, table_filter: str) -> list[dict[st
                 "version": int(doc.get("version") or 1),
                 "detail": {
                     "orderBase": ob,
-                    "itemList": det.get("itemList") or [],
+                    "itemList": categories.with_names(det.get("itemList"), category_names),
                     "discountList": det.get("discountList") or [],
                     "payList": det.get("payList") or [],
                     "onAccount": det.get("onAccount"),

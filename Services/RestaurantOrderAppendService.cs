@@ -198,8 +198,10 @@ public sealed class RestaurantOrderAppendService(ApplicationDBContext db)
             var entertain = active.Where(x => x.entertain == true).Sum(x => Math.Max(0m, (x.amount ?? 0m) - x.discount_amount));
             if (manual > 0) db.discount.Add(new Discount { order_id = orderId, biz_type = "餐饮", amount = (double)manual, staff_id = staffId, valid = 1, memo = "餐饮明细减免", create_date = now });
             if (active.Any(x => x.entertain == true)) db.discount.Add(new Discount { order_id = orderId, biz_type = EntertainDiscountType, amount = (double)entertain, staff_id = staffId, valid = 1, memo = "餐饮明细招待", create_date = now });
-            order.total_amount = (double)active.Sum(x => x.amount ?? 0m);
-            order.entertain = active.Any(x => x.entertain == true) ? 1 : 0;
+            // 自助收款、美团同步的优惠已经从明细金额里扣过，原价要加回来，否则会重复扣
+            var onTop = discounts.Where(d => d.valid == 1 && Fnb.RestaurantDiscountService.IsOnTopOfLines(d)).ToList();
+            order.total_amount = (double)(active.Sum(x => x.amount ?? 0m) + onTop.Sum(d => decimal.Round((decimal)d.amount, 2)));
+            order.entertain = active.Any(x => x.entertain == true) || onTop.Any(d => d.biz_type == EntertainDiscountType) ? 1 : 0;
             await db.SaveChangesAsync();
             var totalDiscount = await db.discount.AsNoTracking().Where(d => d.order_id == orderId && d.valid == 1).SumAsync(d => (double?)d.amount) ?? 0;
             var dueTotal = decimal.Round((decimal)order.total_amount - (decimal)totalDiscount, 2);

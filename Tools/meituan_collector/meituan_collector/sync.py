@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import changes, heartbeat
+from . import categories, changes, heartbeat
 from .config import Config
 from .log import log
 from .storage import read_json, write_json
@@ -87,7 +87,7 @@ def is_sync_candidate(doc: dict) -> bool:
     return is_eligible_for_matching(doc)
 
 
-def build_sync_item(doc: dict, business_date_fallback: str) -> dict[str, Any] | None:
+def build_sync_item(doc: dict, business_date_fallback: str, category_names: dict[str, str] | None = None) -> dict[str, Any] | None:
     det = doc.get("detail") or {}
     ob = det.get("orderBase") or (doc.get("list") or {}).get("orderBase") or {}
     order_no = str(ob.get("orderNo") or "").strip()
@@ -95,6 +95,8 @@ def build_sync_item(doc: dict, business_date_fallback: str) -> dict[str, Any] | 
         return None
     biz = str(ob.get("businessTime") or business_date_fallback).replace("/", "-")
     on_acc = det.get("onAccount") or (doc.get("list") or {}).get("onAccount") or {}
+    if category_names and det.get("itemList"):
+        det = {**det, "itemList": categories.with_names(det["itemList"], category_names)}
     latest_payload = json.dumps({"detail": det, "refunds": doc.get("refunds") or []}, ensure_ascii=False)
     return {
         "order_no": order_no,
@@ -137,6 +139,7 @@ def sync_orders(
         return {"received": 0, "matched_new": 0, "updated": 0, "unchanged": 0, "unmatched": 0}
 
     day_filter = set(days) if days else None
+    category_names = categories.load_names(config.out)
     candidates: list[tuple[Path, dict, dict[str, Any]]] = []
     for day_dir in sorted(p for p in orders_root.iterdir() if p.is_dir()):
         d_name = day_dir.name
@@ -148,7 +151,7 @@ def sync_orders(
             doc = read_json(file)
             if not isinstance(doc, dict) or not is_sync_candidate(doc):
                 continue
-            item = build_sync_item(doc, d_name)
+            item = build_sync_item(doc, d_name, category_names)
             if item is not None:
                 candidates.append((file, doc, item))
 

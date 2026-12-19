@@ -139,6 +139,27 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
         catch (InvalidOperationException ex) { return Ok(new ApiResult<Models.Order?> { code = 1, message = ex.Message }); }
     }
 
+    public sealed class SetDiscountsRequest
+    {
+        public decimal? expectedAmount { get; set; }
+        public List<SnowmeetApi.Services.Fnb.SelfPayDiscountItem>? discounts { get; set; }
+    }
+
+    [HttpPost("{orderId}/{lineId}")]
+    public async Task<ActionResult<ApiResult<object?>>> SetDiscounts(int orderId, int lineId, [FromBody] SetDiscountsRequest request, string sessionKey, string sessionType = "wechat_mini_openid")
+    {
+        var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
+        if (staff == null || staff.title_level < 100) return Ok(new ApiResult<object?> { code = 1, message = "没有权限" });
+        if (request?.expectedAmount == null || request.discounts == null) return Ok(new ApiResult<object?> { code = 1, message = "明细版本缺失，请刷新后重试" });
+        try
+        {
+            var order = await new SnowmeetApi.Services.Fnb.RestaurantDiscountService(db)
+                .SetOrderDiscountsAsync(orderId, lineId, request.expectedAmount.Value, request.discounts, staff.id);
+            return Ok(new ApiResult<object?> { code = 0, message = "", data = new { orderId = order.id, payingAmount = order.paying_amount } });
+        }
+        catch (InvalidOperationException ex) { return Ok(new ApiResult<object?> { code = 1, message = ex.Message }); }
+    }
+
     [HttpPost("{orderId}/{lineId}")]
     public async Task<ActionResult<ApiResult<Models.Order?>>> DeleteLine(int orderId, int lineId, [FromBody] RestaurantLineExpected expected, string sessionKey, string sessionType = "wechat_mini_openid")
     {

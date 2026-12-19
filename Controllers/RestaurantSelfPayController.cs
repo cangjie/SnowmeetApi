@@ -764,8 +764,54 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         });
     }
 
-    // 本单 0 元（不是招待）：顾客扫码后由出码的店员确认。记下顾客身份（他名下的券可以在订单里核销），
-    // 不建付款记录，订单当场生效。
+    public class MarkOrderOnAccountBody { public int orderId { get; set; } public string? onAccountName { get; set; } public string? memo { get; set; } }
+
+    // 订单详情页把未收款的餐饮单转挂账（收款页走下面的 MarkOnAccount）
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<object?>>> MarkOrderOnAccount([FromBody] MarkOrderOnAccountBody body, string sessionKey)
+    {
+        var staff = await StaffFor(sessionKey);
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        try { return Ok(OkData(await MarkOrderOnAccountCore(body.orderId, body.onAccountName, body.memo, staff.id, "餐饮订单详情转挂账"))); }
+        catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
+    }
+
+    private async Task<object> MarkOrderOnAccountCore(int orderId, string? onAccountName, string? memo, int staffId, string scene)
+    {
+        return await RentAppendOrderLock.Run(db, orderId, async () => {
+            var order = await db.order.AsTracking().Include(o => o.discounts).FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1);
+            if (order == null || order.closed == 1 || order.type != "餐饮") throw new InvalidOperationException("订单不存在或已关闭");
+            if ((order.pay_option ?? "").Trim() == "挂账") throw new InvalidOperationException("订单已是挂账");
+            if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功"))
+                throw new InvalidOperationException("订单已支付，不能转为挂账");
+            if (!await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, staffId, scene))
+                throw new InvalidOperationException("原收款未能取消，请先核查支付状态");
+            var prevPayOption = order.pay_option;
+            var due = Math.Round((decimal)order.totalCharge, 2, MidpointRounding.AwayFromZero);
+            order.pay_option = "挂账";
+            order.dealed = 0;
+            order.paying_amount = (double)due;
+            order.source_order_no = "oa_selfpay:" + order.id;
+            order.update_date = DateTime.Now;
+            var nameTrimmed = string.IsNullOrWhiteSpace(onAccountName) ? null : onAccountName.Trim();
+            var memoTrimmed = string.IsNullOrWhiteSpace(memo) ? null : memo.Trim();
+            var lines = await db.restaurantOrder.AsTracking().Where(r => r.order_id == orderId && !r.deleted).ToListAsync();
+            foreach (var line in lines)
+            {
+                line.is_on_account = true;
+                if (nameTrimmed != null) line.on_account_name = nameTrimmed;
+                if (string.IsNullOrEmpty(line.on_account_confirm_status)) line.on_account_confirm_status = "unconfirmed";
+                if (memoTrimmed != null) line.memo = string.IsNullOrWhiteSpace(line.memo) ? memoTrimmed : (line.memo + "；" + memoTrimmed);
+            }
+            var sessions = await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == orderId && !x.stopped).ToListAsync();
+            foreach (var sess in sessions) sess.stopped = true;
+            db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "pay_option", order.id, scene,
+                order.member_id, staffId, prevPayOption, "挂账", memoTrimmed));
+            await db.SaveChangesAsync();
+            return new { orderId = order.id, orderCode = order.code ?? "" };
+        });
+    }
+
     [HttpPost]
     public async Task<ActionResult<ApiResult<object?>>> MarkOnAccount([FromBody] MarkOnAccountBody body, string sessionKey)
     {
@@ -800,36 +846,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var orderId = s.order_id.Value;
             try
             {
-                var result = await RentAppendOrderLock.Run(db, orderId, async () => {
-                    var order = await db.order.AsTracking().Include(o => o.discounts).FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1);
-                    if (order == null || order.closed == 1) throw new InvalidOperationException("订单不存在或已关闭");
-                    if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功"))
-                        throw new InvalidOperationException("订单已支付，不能转为挂账");
-                    await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, staff.id, "餐饮自助收款转挂账");
-                    var prevPayOption = order.pay_option;
-                    var due = Math.Round((decimal)order.totalCharge, 2, MidpointRounding.AwayFromZero);
-                    order.pay_option = "挂账";
-                    order.dealed = 0;
-                    order.paying_amount = (double)due;
-                    order.source_order_no = "oa_selfpay:" + order.id;
-                    order.update_date = DateTime.Now;
-                    var nameTrimmed = string.IsNullOrWhiteSpace(body.onAccountName) ? null : body.onAccountName.Trim();
-                    var memoTrimmed = string.IsNullOrWhiteSpace(body.memo) ? null : body.memo.Trim();
-                    var lines = await db.restaurantOrder.AsTracking().Where(r => r.order_id == orderId && !r.deleted).ToListAsync();
-                    foreach (var line in lines)
-                    {
-                        line.is_on_account = true;
-                        if (nameTrimmed != null) line.on_account_name = nameTrimmed;
-                        if (string.IsNullOrEmpty(line.on_account_confirm_status)) line.on_account_confirm_status = "unconfirmed";
-                        if (memoTrimmed != null) line.memo = string.IsNullOrWhiteSpace(line.memo) ? memoTrimmed : (line.memo + "；" + memoTrimmed);
-                    }
-                    var sessions = await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == orderId && !x.stopped).ToListAsync();
-                    foreach (var sess in sessions) sess.stopped = true;
-                    db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "pay_option", order.id, "餐饮自助收款转挂账",
-                        order.member_id, staff.id, prevPayOption, "挂账", memoTrimmed));
-                    await db.SaveChangesAsync();
-                    return new { orderId = order.id, orderCode = order.code ?? "" };
-                });
+                var result = await MarkOrderOnAccountCore(orderId, body.onAccountName, body.memo, staff.id, "餐饮自助收款转挂账");
                 if (MatchedMeituanOrderNo(s) != null)
                 {
                     try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(orderId, null, allowUnpaid: true); }
@@ -841,6 +858,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         });
     }
 
+    // 本单 0 元（不是招待）：顾客扫码后由出码的店员确认。记下顾客身份（他名下的券可以在订单里核销），
+    // 不建付款记录，订单当场生效。
     [HttpPost]
     public async Task<ActionResult<ApiResult<object?>>> Free([FromBody] FreeBody body, string sessionKey)
     {

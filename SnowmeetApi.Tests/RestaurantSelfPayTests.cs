@@ -742,4 +742,84 @@ public class RestaurantSelfPayTests
         Assert.Equal(mtNo, link.meituan_order_no);
         Assert.True(link.active);
     }
+    private static RestaurantOrderController D(CoachFixture f) => new(f.NewContext());
+    private static async Task<(int orderId, int lineId)> PreCreated(CoachFixture f, params SnowmeetApi.Services.Fnb.SelfPayDiscountItem[] discounts)
+    {
+        var bill = 100m - discounts.Sum(d => d.Amount);
+        Assert.Equal(0, R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = bill, meituanOrderNo = "DISC" + Guid.NewGuid().ToString("N"),
+            meituanReceivable = 100m, discounts = discounts.ToList(), tables = new() { new() { tableNo = "厅1" } } }, "session-1")).code);
+        var line = await f.NewContext().restaurantOrder.SingleAsync();
+        return (line.order_id, line.id);
+    }
+    private static async Task<ApiResult<object?>> Set(CoachFixture f, int orderId, int lineId, decimal expected, params SnowmeetApi.Services.Fnb.SelfPayDiscountItem[] discounts)
+        => R(await D(f).SetDiscounts(orderId, lineId, new() { expectedAmount = expected, discounts = discounts.ToList() }, "session-1"));
+    private static async Task AssertMoney(CoachFixture f, int orderId, decimal total, decimal due)
+    {
+        var o = await f.NewContext().order.Include(x => x.discounts).SingleAsync(x => x.id == orderId);
+        Assert.Equal(total, Math.Round((decimal)o.total_amount, 2));
+        Assert.Equal(due, Math.Round((decimal)o.totalCharge, 2));
+        Assert.Equal(due, Math.Round((decimal)o.paying_amount!.Value, 2));
+        Assert.Equal(due > 0 ? 0 : 1, o.dealed);
+        Assert.Equal(due, (await f.NewContext().restaurantOrder.Where(r => r.order_id == orderId && !r.deleted).ToListAsync()).Sum(r => r.amount!.Value));
+    }
+    [Fact]
+    public async Task OrderDetailCanChangeDiscountsUntilPaidAndOldQrStops()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, lineId) = await PreCreated(f, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮减免", 20m, "8折"));
+        await AssertMoney(f, orderId, 100m, 80m);
+        Assert.Equal(0, (await Set(f, orderId, lineId, 80m, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮减免", 20m, "8折"), new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮赠菜", 8m, "长寿面"))).code);
+        await AssertMoney(f, orderId, 100m, 72m);
+        Assert.True((await f.NewContext().restaurantSelfPaySession.SingleAsync()).stopped);
+        // 金额已变、优惠超额、类型不对都不改
+        Assert.Equal(1, (await Set(f, orderId, lineId, 80m)).code);
+        Assert.Equal(1, (await Set(f, orderId, lineId, 72m, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮减免", 100.01m, null))).code);
+        Assert.Equal(1, (await Set(f, orderId, lineId, 72m, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮券", 1m, null))).code);
+        await AssertMoney(f, orderId, 100m, 72m);
+        // 整单招待变 0 元，撤掉后恢复原价
+        Assert.Equal(0, (await Set(f, orderId, lineId, 72m, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮招待", 100m, "整单招待"))).code);
+        await AssertMoney(f, orderId, 100m, 0m);
+        Assert.Equal(0, (await Set(f, orderId, lineId, 0m)).code);
+        await AssertMoney(f, orderId, 100m, 100m);
+        Assert.Equal(0, (await f.NewContext().order.SingleAsync(x => x.id == orderId)).entertain);
+        Assert.Equal(3, await f.NewContext().coreDataModLog.CountAsync(l => l.table_name == "restaurant_order" && l.key_value == lineId && l.scene == "修改餐饮明细"));
+        // 待支付、已支付都不能改
+        f.Db.orderPayment.Add(new OrderPayment { order_id = orderId, pay_method = "微信支付", amount = 100, status = "待支付", valid = 1 });
+        await f.Db.SaveChangesAsync();
+        Assert.Contains("尚未结束", (await Set(f, orderId, lineId, 100m)).message);
+        var pay = await f.Db.orderPayment.AsTracking().SingleAsync(); pay.status = "支付成功"; await f.Db.SaveChangesAsync();
+        Assert.Contains("已收款", (await Set(f, orderId, lineId, 100m)).message);
+    }
+    [Fact]
+    public async Task OrderDetailDiscountReplacesMeituanSyncedDiscountWithoutChangingWhatIsDueTwice()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, lineId) = await PreCreated(f);
+        var o = await f.Db.order.AsTracking().SingleAsync(x => x.id == orderId); o.total_amount = 115;
+        f.Db.discount.Add(new Discount { order_id = orderId, biz_type = "餐饮赠菜", sub_biz_type = "meituan_sync", amount = 15, valid = 1, memo = "" });
+        await f.Db.SaveChangesAsync();
+        Assert.Equal(0, (await Set(f, orderId, lineId, 100m, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮抹零", 5m, "手动抹零"))).code);
+        await AssertMoney(f, orderId, 100m, 95m);
+    }
+    [Fact]
+    public async Task EditingALineDoesNotDeductSelfPayDiscountsTwice()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, lineId) = await PreCreated(f, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮减免", 20m, "8折"));
+        await new RestaurantOrderAppendService(f.NewContext()).UpdateLineAsync(orderId, lineId,
+            new RestaurantAppendRequest { tableNo = "厅2", amount = 80m, checkoutTime = "2026-12-19 19:00" }, 9);
+        await AssertMoney(f, orderId, 100m, 80m);
+    }
+    [Fact]
+    public async Task OrderDetailCanMarkUnpaidOrderOnAccountOnce()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, lineId) = await PreCreated(f, new SnowmeetApi.Services.Fnb.SelfPayDiscountItem("餐饮减免", 20m, "8折"));
+        Assert.Equal(0, R(await C(f).MarkOrderOnAccount(new() { orderId = orderId, onAccountName = "张三" }, "session-1")).code);
+        var o = await f.NewContext().order.SingleAsync(x => x.id == orderId);
+        Assert.Equal("挂账", o.pay_option); Assert.Equal(80, o.paying_amount!.Value, 2);
+        Assert.Equal("张三", (await f.NewContext().restaurantOrder.SingleAsync()).on_account_name);
+        Assert.Equal(1, R(await C(f).MarkOrderOnAccount(new() { orderId = orderId }, "session-1")).code);
+        Assert.Equal(1, (await Set(f, orderId, lineId, 80m)).code);
+    }
 }

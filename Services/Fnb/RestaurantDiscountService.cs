@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -7,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Data;
 using SnowmeetApi.Models;
+using SnowmeetApi.Services.Rent;
 
 namespace SnowmeetApi.Services.Fnb;
 
@@ -222,6 +224,69 @@ public sealed class RestaurantDiscountService
 
         await _db.SaveChangesAsync(ct);
         return true;
+    }
+
+    // 自助收款的优惠、美团同步的优惠都不在明细金额里（明细记的是优惠后的金额），算订单原价时要加回来
+    public static bool IsOnTopOfLines(Discount d) => d.sub_biz_type == MeituanSyncSubBizType || d.sub_biz_type == MiniSelfPaySubBizType;
+
+    // 订单详情页改优惠：items 是改完后的完整列表，替换原来的小程序优惠；原价不变，明细金额和应付跟着变。只允许还没收款的订单。
+    public Task<Order> SetOrderDiscountsAsync(int orderId, int lineId, decimal expectedAmount,
+        IEnumerable<SelfPayDiscountItem>? items, int staffId, CancellationToken ct = default)
+    {
+        List<SelfPayDiscountItem> normalized;
+        try { normalized = ValidateAndNormalize(items); }
+        catch (ArgumentException ex) { throw new InvalidOperationException(ex.Message); }
+        return RentAppendOrderLock.Run(_db, orderId, async () =>
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            var order = await _db.order.AsTracking().SingleOrDefaultAsync(o => o.id == orderId && o.type == "餐饮"
+                && o.valid == 1 && o.order_source == RestaurantOrder.OrderSource, ct);
+            if (order == null || order.closed != 0) throw new InvalidOperationException("订单不存在或已关闭");
+            if ((order.pay_option ?? "").Trim() == "挂账") throw new InvalidOperationException("挂账订单不能改优惠");
+            var payments = await _db.orderPayment.AsNoTracking().Where(p => p.order_id == orderId).ToListAsync(ct);
+            if (payments.Any(p => p.status == "支付成功")) throw new InvalidOperationException("订单已收款，不能再改优惠");
+            if (payments.Any(p => p.valid == 1 && p.status == "待支付")) throw new InvalidOperationException("当前收款尚未结束，请先完成或取消收款");
+            var line = await _db.restaurantOrder.AsTracking().SingleOrDefaultAsync(r => r.id == lineId && r.order_id == orderId && !r.deleted, ct);
+            if (line == null) throw new InvalidOperationException("餐饮明细不存在或已删除");
+            if (line.amount == null || line.amount != expectedAmount) throw new InvalidOperationException("订单金额已变化，请刷新后重试");
+            if (line.entertain == true) throw new InvalidOperationException("该明细已整单招待，不能再改优惠");
+
+            var valid = await _db.discount.AsTracking().Where(d => d.order_id == orderId && d.valid == 1).ToListAsync(ct);
+            var replaced = valid.Where(IsOnTopOfLines).ToList();
+            var oldMini = replaced.Where(d => d.sub_biz_type == MiniSelfPaySubBizType).Sum(d => Math.Round((decimal)d.amount, 2));
+            var synced = replaced.Where(d => d.sub_biz_type == MeituanSyncSubBizType).Sum(d => Math.Round((decimal)d.amount, 2));
+            var newMini = normalized.Sum(x => x.Amount);
+            var amount = line.amount.Value + oldMini - newMini;
+            if (amount < line.discount_amount) throw new InvalidOperationException("优惠合计不能超过账单金额");
+
+            var now = DateTime.Now;
+            string Snapshot() => JsonSerializer.Serialize(new { line.table_no, line.amount, line.discount_amount, line.entertain, line.checkout_time, line.memo });
+            var before = Snapshot();
+            foreach (var d in replaced) { d.valid = 0; d.update_date = now; }
+            foreach (var item in normalized)
+                _db.discount.Add(new Discount { order_id = orderId, biz_type = item.Type, sub_biz_type = MiniSelfPaySubBizType,
+                    amount = (double)item.Amount, memo = item.Reason ?? "", staff_id = staffId, member_id = order.member_id,
+                    valid = 1, create_date = now, update_date = now });
+            line.amount = amount;
+            // 美团同步的优惠作废后不再从原价里扣，原价也要去掉这部分
+            order.total_amount = (double)Math.Round((decimal)order.total_amount - synced, 2);
+            var others = valid.Where(d => d.valid == 1).ToList();
+            var due = Math.Round((decimal)order.total_amount - others.Sum(d => (decimal)d.amount) - newMini, 2);
+            if (due < 0) throw new InvalidOperationException("优惠合计不能超过订单应付金额");
+            order.entertain = normalized.Any(x => x.Type == EntertainBizType) || others.Any(d => d.biz_type == EntertainBizType) ? 1 : 0;
+            order.paying_amount = (double)due;
+            order.dealed = due > 0 ? 0 : 1;
+            order.pay_flow_status = null;
+            order.update_date = now;
+            // 金额变了，原来给顾客的收款码作废
+            var sessions = await _db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == orderId && !x.stopped).ToListAsync(ct);
+            foreach (var s in sessions) s.stopped = true;
+            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("restaurant_order", "detail", line.id, "修改餐饮明细", null, staffId,
+                before, Snapshot(), "订单详情改优惠"));
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return order;
+        });
     }
 
     public static List<SelfPayDiscountItem> ExtractDiscountsFromMeituanLatestJson(string latestJson)
