@@ -28,20 +28,19 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
         return await ProcessAsync("refund", refundId, since);
     }
 
+    // 即时触发时事件刚刚发生，不按时间筛（传 NoTimeFilter）。不能把事件自己的时间读出来再传回去比较：
+    // SQL Server 的 datetime 读出来会四舍五入到毫秒，约三分之一的记录会「早于自己」而被漏掉。
+    private static readonly DateTime NoTimeFilter = DateTime.MinValue;
+
     public async Task<bool> TryGrantForCareAsync(int orderId)
     {
         var evt = await db.coreDataModLog.AsNoTracking()
             .Where(x => x.table_name == "food_voucher_care_payment" && x.field_name == "ready" && x.key_value == orderId)
-            .OrderByDescending(x => x.id).Select(x => new { x.id, x.create_date }).FirstOrDefaultAsync();
-        return evt != null && await ProcessAsync("care_paid", evt.id, evt.create_date, reevaluateIneligible: true);
+            .OrderByDescending(x => x.id).Select(x => (int?)x.id).FirstOrDefaultAsync();
+        return evt.HasValue && await ProcessAsync("care_paid", evt.Value, NoTimeFilter, reevaluateIneligible: true);
     }
 
-    public async Task<bool> TryGrantForDepositAsync(int paymentId)
-    {
-        var created = await db.guarantyPayment.AsNoTracking().Where(x => x.payment_id == paymentId)
-            .OrderBy(x => x.create_date).Select(x => (DateTime?)x.create_date).FirstOrDefaultAsync();
-        return created.HasValue && await ProcessAsync("deposit", paymentId, created.Value);
-    }
+    public Task<bool> TryGrantForDepositAsync(int paymentId) => ProcessAsync("deposit", paymentId, NoTimeFilter);
 
     public async Task<bool> GrantForOrderAsync(int orderId)
     {

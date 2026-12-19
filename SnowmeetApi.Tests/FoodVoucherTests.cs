@@ -1,9 +1,11 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using SnowmeetApi.Helpers;
 using SnowmeetApi.Controllers;
 using SnowmeetApi.Controllers.Order;
+using SnowmeetApi.Data;
 using SnowmeetApi.Models;
 using SnowmeetApi.Services;
 
@@ -732,6 +734,45 @@ public class FoodVoucherTests
         Assert.True(await Service(f).GrantForOrderAsync(first.orderId));
         Assert.False(await Service(f).GrantForOrderAsync(second.orderId));
         Assert.Single(await f.NewContext().ticket.Where(t => t.template_id == 24).ToListAsync());
+    }
+
+    // SQL Server 的 datetime 精度约 3.3 毫秒：库里的 .0166667 读出来是 .017，再作为 datetime2 参数传回去
+    // 会比库里的原值大，「>= 自己」不成立（2026-12-19 约三分之一的付款因此漏发餐券）。
+    // SQLite 没有这个误差，这里把查询里的时间参数略微调大来模拟。
+    private sealed class RoundedUpDateTimeParameters : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, CommandEventData eventData,
+            InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+                foreach (System.Data.Common.DbParameter p in command.Parameters)
+                    if (p.Value is DateTime d) p.Value = d.AddTicks(3334);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private static FoodVoucherService RoundedUpService(CoachFixture f) => new(new ApplicationDBContext(
+        new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite(f.Connection.ConnectionString)
+            .UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking)
+            .AddInterceptors(new RoundedUpDateTimeParameters()).Options), f.Config, new HttpContextAccessor());
+
+    [Fact]
+    public async Task DatabaseTimeRoundingDoesNotSkipDepositGrant()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var ids = await SeedRental(f, 500, 490);
+        Assert.True(await RoundedUpService(f).TryGrantForDepositAsync(ids.paymentId));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == ids.orderId && t.template_id == 24).ToListAsync());
+    }
+
+    [Fact]
+    public async Task DatabaseTimeRoundingDoesNotSkipCareGrant()
+    {
+        await using var f = await CoachFixture.Create(); await Template(f);
+        var evt = await CareEvent(f, DateTime.Now);
+        Assert.True(await RoundedUpService(f).TryGrantForCareAsync(evt.orderId));
+        Assert.Single(await f.NewContext().ticket.Where(t => t.order_id == evt.orderId && t.template_id == 24).ToListAsync());
     }
 
     private static async Task<(int orderId, int paymentId, int rentalId)> SeedRental(CoachFixture f, double deposit, double rent)
