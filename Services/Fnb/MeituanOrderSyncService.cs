@@ -1084,7 +1084,7 @@ namespace SnowmeetApi.Services.Fnb
             if (orderId <= 0) return false;
 
             var order = await _db.order.AsNoTracking()
-                .FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1 && o.is_test == 0 &&
+                .FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1 &&
                                           (o.type == "餐饮" || o.shop == "多呆一会儿吧"), ct);
             if (order == null) return false;
 
@@ -1124,7 +1124,7 @@ namespace SnowmeetApi.Services.Fnb
                 bool mtLinkedElsewhere = await (
                     from l in _db.meituanOrderLink.AsNoTracking()
                     join o in _db.order.AsNoTracking() on l.order_id equals o.id
-                    where l.active && l.meituan_order_no == mtOrderNo && o.valid == 1 && o.is_test == 0
+                    where l.active && l.meituan_order_no == mtOrderNo && o.valid == 1 && o.is_test == order.is_test
                     select l.id).AnyAsync(ct);
                 if (mtLinkedElsewhere)
                 {

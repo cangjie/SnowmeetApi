@@ -88,12 +88,12 @@ namespace SnowmeetApi.Controllers.Fnb
             return TokenMatches(MeituanCollectorMonitor.ReadToken(), token);
         }
 
-        async Task<bool> AuthorizedStaffOrToken(string? sessionKey)
+        async Task<(bool ok, Staff? staff)> AuthorizedStaffContext(string? sessionKey)
         {
-            if (Authorized()) return true;
-            if (string.IsNullOrWhiteSpace(sessionKey)) return false;
+            if (Authorized()) return (true, null);
+            if (string.IsNullOrWhiteSpace(sessionKey)) return (false, null);
             var staff = await Util.GetStaffBySessionKey(_db, sessionKey, "wechat_mini_openid");
-            return staff != null && staff.title_level >= 100;
+            return (staff != null && staff.title_level >= 100, staff);
         }
 
         [HttpPost]
@@ -114,7 +114,9 @@ namespace SnowmeetApi.Controllers.Fnb
         [HttpPost]
         public async Task<ActionResult<ApiResult<object?>>> TriggerToday(string? sessionKey = null, bool force = false, bool wait = false, bool fullDay = false)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var res = await _trigger.TriggerTodayAsync(force: force, wait: wait, ct: ct, fullDay: fullDay);
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
@@ -245,7 +247,9 @@ namespace SnowmeetApi.Controllers.Fnb
         [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> TriggerStatus(string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var res = await _trigger.GetStatusAsync(ct);
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
@@ -258,7 +262,9 @@ namespace SnowmeetApi.Controllers.Fnb
             [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool refresh = false,
             [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool all = false)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             string normalizedTable = MeituanOrderSyncService.NormalizeTableNo(tableNo);
             if (!all && string.IsNullOrEmpty(normalizedTable))
@@ -321,7 +327,7 @@ namespace SnowmeetApi.Controllers.Fnb
                     var activeLinks = await (
                         from l in _db.meituanOrderLink.AsNoTracking()
                         join o in _db.order.AsNoTracking() on l.order_id equals o.id
-                        where l.active && o.valid == 1 && o.is_test == 0 && orderNos.Contains(l.meituan_order_no)
+                        where l.active && o.valid == 1 && (o.is_test == 0 || (includeTestLinks && o.is_test == 1)) && orderNos.Contains(l.meituan_order_no)
                         orderby l.id descending
                         select new
                         {
@@ -382,7 +388,7 @@ namespace SnowmeetApi.Controllers.Fnb
                                     }
                                     if (stoppedAny) await _db.SaveChangesAsync(ct);
 
-                                    unlinked.Add(ord);
+                                    parsed.linkedOrders.Add(ord);
                                 }
                                 else
                                 {
@@ -407,7 +413,7 @@ namespace SnowmeetApi.Controllers.Fnb
                         from l in _db.meituanOrderLink.AsNoTracking()
                         join mo in _db.meituanOrder.AsNoTracking() on l.meituan_order_id equals mo.id
                         join o in _db.order.AsNoTracking() on l.order_id equals o.id
-                        where l.active && o.valid == 1 && o.is_test == 0
+                        where l.active && o.valid == 1 && (o.is_test == 0 || (includeTestLinks && o.is_test == 1))
                               && mo.table_no == normalizedTable && mo.business_date >= sinceDate
                         orderby l.id descending
                         select new
@@ -482,7 +488,9 @@ namespace SnowmeetApi.Controllers.Fnb
         [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> DishOutStock(string? date = null, string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var q = _db.meituanDishOutStock.AsNoTracking().AsQueryable();
             if (!string.IsNullOrWhiteSpace(date) && DateTime.TryParse(date.Trim(), out var d))
@@ -542,7 +550,9 @@ namespace SnowmeetApi.Controllers.Fnb
             bool refresh = false,
             string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
 
             DateTime? targetDate = null;
@@ -612,7 +622,9 @@ namespace SnowmeetApi.Controllers.Fnb
             string? endDate = null,
             string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             DateTime end = DateTime.TryParse(endDate?.Trim(), out var e) ? e.Date : DateTime.Today;
             DateTime start = DateTime.TryParse(startDate?.Trim(), out var s) ? s.Date : end.AddDays(-30);
@@ -627,7 +639,9 @@ namespace SnowmeetApi.Controllers.Fnb
             int days = 30,
             string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             if (string.IsNullOrWhiteSpace(dishCode))
                 return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 1, message = "dishCode 不能为空", data = null });
@@ -638,7 +652,9 @@ namespace SnowmeetApi.Controllers.Fnb
         [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> LinkedOrders(string? date = null, string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var q = _db.meituanOrder.AsNoTracking().Include(x => x.links).AsQueryable();
             if (!string.IsNullOrWhiteSpace(date) && DateTime.TryParse(date.Trim(), out var d))
@@ -675,7 +691,9 @@ namespace SnowmeetApi.Controllers.Fnb
         [HttpGet]
         public async Task<ActionResult<ApiResult<object?>>> OrderModLogs(string orderNo, string? sessionKey = null)
         {
-            if (!await AuthorizedStaffOrToken(sessionKey)) return Unauthorized();
+            var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            bool includeTestLinks = callerStaff != null && (callerStaff.id == 28 || callerStaff.id == 31 || callerStaff.id == 34);
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             var logs = await _db.meituanOrderModLog.AsNoTracking()
                 .Where(x => x.order_no == (orderNo ?? "").Trim())

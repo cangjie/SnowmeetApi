@@ -498,11 +498,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             db.restaurantSelfPaySession.Add(preSession);
             await db.SaveChangesAsync();
 
-            if (!isTest)
-            {
-                try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(createdOrder.id, trigger: null, allowUnpaid: true); }
-                catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款开单固化美团订单匹配失败：" + ex.Message); }
-            }
+            try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(createdOrder.id, new MeituanCollectorTriggerClient(), allowUnpaid: true); }
+            catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款开单固化美团订单匹配失败：" + ex.Message); }
             return Ok(OkData(await View(preSession, false)));
             });
         }
@@ -587,7 +584,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             }
             catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
         }
-        if ((s.payment_id != null || IsFree(s)) && s.order_id != null && !TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+        if ((s.payment_id != null || IsFree(s)) && s.order_id != null && MatchedMeituanOrderNo(s) != null)
         {
             try
             {
@@ -825,7 +822,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     await db.SaveChangesAsync();
                     return new { orderId = order.id, orderCode = order.code ?? "" };
                 });
-                if (!TestOrder(s) && MatchedMeituanOrderNo(s) != null)
+                if (MatchedMeituanOrderNo(s) != null)
                 {
                     try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(orderId, null, allowUnpaid: true); }
                     catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款转挂账固化美团匹配失败：" + ex.Message); }
