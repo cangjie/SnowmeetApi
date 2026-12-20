@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -79,6 +81,38 @@ namespace SnowmeetApi.Services.Fnb
         {
             string qs = Uri.EscapeDataString(tableNo ?? "");
             return SendAsync(HttpMethod.Get, $"/unpaid?table={qs}", TimeSpan.FromSeconds(8), ct);
+        }
+
+        public sealed record TableItem(string name, string pinyin);
+        public sealed record TableList(string? capturedAt, List<TableItem> tables);
+
+        TableList? _tables;
+        DateTime _tablesUtc = DateTime.MinValue;
+
+        /// <summary>美团桌台名单（采集机每天抓一次），按美团里的顺序，桌名已去掉【】。缓存 10 分钟；采集机连不上时用上一次的，从没拿到过返回 null。</summary>
+        public async Task<TableList?> GetTablesAsync(CancellationToken ct = default)
+        {
+            if (_tables != null && DateTime.UtcNow - _tablesUtc < TimeSpan.FromMinutes(10)) return _tables;
+            var res = await SendAsync(HttpMethod.Get, "/tables", TimeSpan.FromSeconds(5), ct);
+            if (res.Ok && res.Data is JsonElement root && ParseTables(root) is { tables.Count: > 0 } list)
+            {
+                _tables = list;
+                _tablesUtc = DateTime.UtcNow;
+            }
+            return _tables;
+        }
+
+        static TableList? ParseTables(JsonElement root)
+        {
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("tables", out var rows) || rows.ValueKind != JsonValueKind.Array) return null;
+            static string Text(JsonElement el, string name) =>
+                el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+            var tables = rows.EnumerateArray()
+                .Select(t => new TableItem(MeituanOrderSyncService.NormalizeTableNo(Text(t, "name")), MeituanOrderSyncService.NormalizeTableNo(Text(t, "pinyin"))))
+                .Where(t => t.name.Length is > 0 and <= 30)
+                .DistinctBy(t => t.name)
+                .ToList();
+            return new TableList(Text(root, "captured_at"), tables);
         }
 
         public void InvalidateUnpaidCache()

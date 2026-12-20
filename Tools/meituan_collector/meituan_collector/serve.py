@@ -13,7 +13,7 @@ import time
 
 from playwright.async_api import Error as PlaywrightError
 
-from . import dish_out_stock, locks, sync
+from . import dish_out_stock, locks, sync, tables
 from .browser import BrowserSession, NeedLogin
 from .config import Config
 from .dish_out_stock import DishOutStockCollector
@@ -33,7 +33,7 @@ async def run_round(session: BrowserSession, orders: OrderCollector, force_dishe
                     dishes_only: bool = False, today_only: bool = False,
                     force: bool = False, instore_only: bool = False,
                     full_day: bool = False) -> tuple[list[str], RoundResult | None]:
-    """在当前 session.page 上抓一轮：订单（含详情、退款）+ 当天还没抓过的菜品档案。"""
+    """在当前 session.page 上抓一轮：订单（含详情、退款）+ 当天还没抓过的菜品档案、桌台名单。"""
     warnings: list[str] = []
     round_result: RoundResult | None = None
     if not dishes_only:
@@ -52,6 +52,11 @@ async def run_round(session: BrowserSession, orders: OrderCollector, force_dishe
         if force_dishes or dishes_only or not catalog.today_file.exists():
             n_dishes, n_combos, w = await catalog.run()
             log.info("菜品档案完成：%d 道菜，%d 个套餐。", n_dishes, n_combos)
+            warnings += w
+        if not dishes_only and tables.is_due(session.config.out):
+            n_tables, w = await tables.TableCollector(session).run()
+            if n_tables:
+                log.info("桌台名单完成：%d 张桌。", n_tables)
             warnings += w
     for w in warnings:
         log.warning(w)

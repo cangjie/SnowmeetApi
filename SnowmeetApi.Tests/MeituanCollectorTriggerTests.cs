@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -111,6 +112,38 @@ public class MeituanCollectorTriggerTests
         var resErr = await clientErr.GetStatusAsync();
         Assert.False(resErr.Ok);
         Assert.Contains("无法连接采集机", resErr.Error);
+    }
+
+    [Fact]
+    public async Task Tables_去掉书名括号_缓存_采集机连不上时沿用上一次()
+    {
+        await using var f = await CoachFixture.Create();
+        bool online = false;
+        var handler = new StubHandler(_ => online
+            ? new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"ok":true,"captured_at":"2026-12-20 15:00:00","tables":[{"name":"【厅1】","pinyin":"【T1】"},{"name":"后门冷柜","pinyin":"HMLG"},{"name":"【厅1】"},{"name":""},{"name":null}]}""", Encoding.UTF8, "application/json")
+            }
+            : throw new HttpRequestException("refused"));
+        var client = new MeituanCollectorTriggerClient(new HttpClient(handler), Cfg);
+        var ctrl = new MeituanCollectorController(new MeituanCollectorMonitor(_ => Task.FromResult(true)), client, f.NewContext())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        Assert.IsType<UnauthorizedResult>((await ctrl.Tables("invalid-session")).Result);
+        async Task<ApiResult<MeituanCollectorTriggerClient.TableList?>> Get() =>
+            Assert.IsType<ApiResult<MeituanCollectorTriggerClient.TableList?>>(Assert.IsType<OkObjectResult>((await ctrl.Tables("session-7")).Result).Value);
+
+        Assert.Equal(1, (await Get()).code);
+        online = true;
+        var ok = await Get();
+        Assert.Equal(0, ok.code);
+        Assert.Equal(new[] { "厅1", "后门冷柜" }, ok.data!.tables.Select(t => t.name));
+        Assert.Equal("HMLG", ok.data.tables[1].pinyin);
+        int sent = handler.Requests.Count;
+        online = false;
+        Assert.Equal(2, (await Get()).data!.tables.Count);
+        Assert.Equal(sent, handler.Requests.Count);
     }
 
     [Fact]

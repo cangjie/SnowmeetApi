@@ -255,6 +255,15 @@ namespace SnowmeetApi.Controllers.Fnb
             return Ok(new ApiResult<object?> { code = res.Ok ? 0 : 1, message = res.Error ?? "", data = res.Data });
         }
 
+        /// <summary>美团桌台名单，小程序选桌用。</summary>
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<MeituanCollectorTriggerClient.TableList?>>> Tables(string? sessionKey = null)
+        {
+            if (!(await AuthorizedStaffContext(sessionKey)).ok) return Unauthorized();
+            var list = await _trigger.GetTablesAsync(HttpContext?.RequestAborted ?? CancellationToken.None);
+            return Ok(new ApiResult<MeituanCollectorTriggerClient.TableList?> { code = list == null ? 1 : 0, message = list == null ? "还没有桌台名单" : "", data = list });
+        }
+
         [HttpGet]
         public async Task<ActionResult<ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>>> TableUnpaidOrders(
             string? tableNo = null,

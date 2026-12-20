@@ -15,7 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
-from . import categories
+from . import categories, tables
 from .config import Config
 from .log import log
 from .storage import read_json
@@ -120,7 +120,7 @@ def _round_summary(result: Any, warnings: list[str], ok: bool = True, error: str
 
 
 class TriggerServer:
-    """轻量 asyncio HTTP 服务，支持 GET /status 与 POST /trigger/today。"""
+    """轻量 asyncio HTTP 服务，支持 GET /status、GET /tables 与 POST /trigger/today。"""
 
     def __init__(self, host: str, port: int, token: str | None = None,
                  wait_timeout: float = DEFAULT_WAIT_TIMEOUT, out_dir: Path | None = None):
@@ -366,6 +366,18 @@ class TriggerServer:
                     "round_running": self.round_running,
                     "waiting_login": self.waiting_login,
                     "orders": orders,
+                })
+                return
+
+            if path == "/tables":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                doc = await asyncio.to_thread(tables.load_latest, self.out_dir)
+                await self._send_json(writer, 200, {
+                    "ok": True,
+                    "captured_at": (doc or {}).get("capturedAt"),
+                    "tables": (doc or {}).get("tables") or [],
                 })
                 return
 
