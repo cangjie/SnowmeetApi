@@ -73,6 +73,39 @@ public sealed class KdsTests : IDisposable
     }
 
     [Fact]
+    public void TableStatusCountsServedPortionsAfterTheyFadeAndUsesOldestUnservedOrder()
+    {
+        var firstOpened = _clock.UtcNow.AddMinutes(-22);
+        var secondOpened = _clock.UtcNow.AddMinutes(-11);
+        var thirdOpened = _clock.UtcNow.AddMinutes(-4);
+        var snapshot = Snapshot(
+            Order("first", "A", Dish("a-first", "cold")) with { OpenedAt = firstOpened },
+            Order("second", "A", Dish("a-second", "cold")) with { OpenedAt = secondOpened },
+            Order("third", "A", Dish("a-third", "cold")) with { OpenedAt = thirdOpened },
+            Order("other", "B", Dish("b", "cold")) with { OpenedAt = firstOpened });
+
+        Assert.Equal(new KdsTableStatus("A", "waiting", firstOpened), Table(snapshot, "A"));
+        Serve("a-first");
+
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(5);
+        Assert.DoesNotContain(_board.View(snapshot).Orders, order => order.Key == "first");
+        Assert.Equal(new KdsTableStatus("A", "partial", secondOpened), Table(snapshot, "A"));
+        Assert.Equal(new KdsTableStatus("B", "waiting", firstOpened), Table(snapshot, "B"));
+
+        Serve("a-second");
+        Assert.Equal(new KdsTableStatus("A", "partial", thirdOpened), Table(snapshot, "A"));
+        Serve("a-third");
+        Assert.Equal(new KdsTableStatus("A", "served", null), Table(snapshot, "A"));
+
+        void Serve(string key)
+        {
+            Move(snapshot, key, "prepare");
+            Move(snapshot, key, "ready");
+            Move(snapshot, key, "serve");
+        }
+    }
+
+    [Fact]
     public void ServedAndReturnedPortionsExpireIndependentlyAfterFiveMinutes()
     {
         var original = Snapshot(Order("a", "A", Dish("cold", "cold", 3)));
@@ -315,6 +348,8 @@ public sealed class KdsTests : IDisposable
     static KdsOrder Order(string key, string table, params KdsDish[] dishes) => new(key, table, null, dishes);
     static KdsDish Dish(string key, string station = "cook", decimal quantity = 1) =>
         new(key, station == "cold" ? "cold" : "rice", key, "", "", "份", quantity, "", "", false, station);
+    KdsTableStatus Table(KdsSnapshot snapshot, string key) =>
+        Assert.Single(_board.View(snapshot).Tables, table => table.Key == key);
     KdsDishView Line(KdsSnapshot snapshot, string key) =>
         _board.View(snapshot).Orders.SelectMany(order => order.Dishes).Single(line => line.Dish.Key == key);
     KdsPortion Portion(KdsSnapshot snapshot, string key, decimal quantity = 1) => new(key, quantity, Line(snapshot, key).Version);

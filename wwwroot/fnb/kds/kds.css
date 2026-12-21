@@ -80,7 +80,25 @@ main { max-width: 1740px; padding: 24px clamp(14px, 3vw, 48px) 24px; margin: 0 a
   font-weight: 750;
 }
 .category-label { position: sticky; left: 12px; display: inline-block; }
-.matrix .column-heading { min-width: 130px; font-size: 18px; white-space: nowrap; }
+.matrix .column-heading {
+  min-width: 130px;
+  font-size: 18px;
+  white-space: nowrap;
+  vertical-align: top;
+  background: var(--table-background, #343e35);
+}
+.column-heading.table-waiting { --table-background: #3d3020; --table-color: #ffd08b; }
+.column-heading.table-partial { --table-background: #223a4a; --table-color: #adddff; }
+.column-heading.table-served { --table-background: #244333; --table-color: #a9e5bd; }
+.column-heading .table-number { display: block; }
+.column-heading .table-status {
+  display: block;
+  color: var(--table-color);
+  font-size: 13px;
+  font-weight: 700;
+  margin-top: 3px;
+}
+.column-heading .wait-time { display: block; margin-top: 2px; font-size: 13px; }
 .matrix td { padding: 0; vertical-align: top; background: #202722; }
 .matrix .empty-cell { padding: 12px; color: #7e8c80; }
 .dish-name { display: block; font-size: 17px; font-weight: 730; overflow-wrap: anywhere; }

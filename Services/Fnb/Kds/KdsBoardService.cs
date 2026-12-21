@@ -10,8 +10,9 @@ public sealed record KdsDishView(KdsDish Dish, decimal Pending, decimal Prepared
 public sealed record KdsOrderView(string Key, string TableNo, DateTimeOffset? OpenedAt, IReadOnlyList<KdsDishView> Dishes);
 public sealed record KdsBatchPortion(string DishKey, string TableNo, decimal Quantity);
 public sealed record KdsBatchView(Guid Id, string Name, string Unit, IReadOnlyList<KdsBatchPortion> Portions);
+public sealed record KdsTableStatus(string Key, string Status, DateTimeOffset? WaitingSince);
 public sealed record KdsBoard(string State, DateTimeOffset? LastSuccessfulCollectionAt,
-    IReadOnlyList<KdsOrderView> Orders, IReadOnlyList<KdsBatchView> Batches);
+    IReadOnlyList<KdsOrderView> Orders, IReadOnlyList<KdsBatchView> Batches, IReadOnlyList<KdsTableStatus> Tables);
 public sealed record KdsPortion(string DishKey, decimal Quantity, int Version);
 public sealed record KdsDishCommand(Guid RequestId, string Action, KdsPortion Portion, string? Stage = null);
 public sealed record KdsBatchCommand(Guid RequestId, IReadOnlyList<KdsPortion>? Portions = null, Guid? BatchId = null);
@@ -53,8 +54,17 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
             .Select(entries => new KdsBatchView(entries.Key, entries.First().line.Dish.Name,
                 entries.First().line.Dish.Unit, entries.Select(entry => new KdsBatchPortion(
                     entry.line.Dish.Key, entry.line.Order.TableNo, entry.batch.Value)).ToArray())).ToArray();
+        // The table status must still count portions that have already faded out of the matrix.
+        var tables = lines.GroupBy(line => string.IsNullOrEmpty(line.Order.TableNo) ? line.Order.Key : line.Order.TableNo)
+            .Select(group =>
+            {
+                var pending = group.Where(line => line.Progress.Served < line.Dish.Quantity).ToArray();
+                var status = pending.Length == 0 ? "served"
+                    : group.Any(line => line.Progress.Served > 0) ? "partial" : "waiting";
+                return new KdsTableStatus(group.Key, status, pending.Min(line => line.Order.OpenedAt));
+            }).ToArray();
         return new KdsBoard(fresh ? "ready" : snapshot.State == "unavailable" ? "unavailable" : "stale",
-            snapshot.LastSuccessfulCollectionAt, orders, batches);
+            snapshot.LastSuccessfulCollectionAt, orders, batches, tables);
     });
 
     public string? Move(KdsSnapshot snapshot, KdsDishCommand command) =>

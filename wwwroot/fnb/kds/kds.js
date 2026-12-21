@@ -16,6 +16,7 @@ const categoryOrder = new Map([
   "凉菜", "炒菜", "烧烤", "主食", "酒水", "精酿啤酒", "白酒", "啤酒",
   "饮料", "咖啡", "特调饮品"
 ].map((category, index) => [category, index]));
+const tableStatusLabels = { waiting: "未上菜", partial: "部分已上", served: "全部上齐" };
 const stages = [
   ["pending", "待配菜"], ["prepared", "已配菜"], ["cooking", "炒制中"],
   ["ready", "已出菜"], ["served", "已上菜"], ["returned", "已退菜"]
@@ -98,13 +99,18 @@ function tick() {
 
 function buildModel() {
   const tables = new Map();
+  const tableStatuses = new Map((snapshot?.tables || []).map(table => [table.key, table]));
   const dishes = new Map();
   const now = Date.now();
   nextExpiry = Infinity;
   for (const order of snapshot?.orders || []) {
     if (!order.dishes.length) continue;
     const tableKey = order.tableNo || order.key;
-    const table = tables.get(tableKey) || { key: tableKey, label: order.tableNo || "桌台待确认" };
+    const summary = tableStatuses.get(tableKey);
+    const table = tables.get(tableKey) || {
+      key: tableKey, label: order.tableNo || "桌台待确认",
+      status: summary?.status, waitingSince: summary?.waitingSince
+    };
     for (const source of order.dishes) {
       const line = { ...source, served: 0, returned: 0 };
       for (const completion of source.completions || []) {
@@ -114,6 +120,7 @@ function buildModel() {
         line[completion.status] += completion.quantity;
       }
       if (stages.every(([stage]) => line[stage] <= 0)) continue;
+      if (snapshot?.tables && !summary && line.served > 0) table.status = "served";
       tables.set(tableKey, table);
       const key = line.dish.matchKey;
       const row = dishes.get(key) || { key, dish: line.dish, cells: new Map(), entries: [] };
@@ -289,8 +296,14 @@ function renderMatrix() {
   corner.scope = "col";
   header.append(corner);
   for (const item of tables) {
-    const heading = element("th", "column-heading", item.label);
+    const heading = element("th", "column-heading");
     heading.scope = "col";
+    heading.append(element("span", "table-number", item.label));
+    if (tableStatusLabels[item.status]) {
+      heading.classList.add(`table-${item.status}`);
+      heading.append(element("span", "table-status", tableStatusLabels[item.status]));
+      if (item.status !== "served") heading.append(waitTime(item.waitingSince));
+    }
     header.append(heading);
   }
   table.createTHead().append(header);
@@ -398,7 +411,7 @@ function render() {
   connection.className = `connection ${state}`;
   connection.textContent = (state === "ready" ? (preview ? "演示数据" : "美团已连接") :
     state === "loading" ? "正在连接美团" : snapshot?.orders.length ? "数据未更新" : "暂未取得订单") + collected;
-  const signature = JSON.stringify([busy, state, snapshot?.orders, snapshot?.batches]);
+  const signature = JSON.stringify([busy, state, snapshot?.orders, snapshot?.batches, snapshot?.tables]);
   if (signature === lastRender) return;
   lastRender = signature;
   model = buildModel();
