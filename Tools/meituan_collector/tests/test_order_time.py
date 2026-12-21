@@ -14,11 +14,12 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from meituan_collector import config as config_mod
 from meituan_collector.browser import Captured
 from meituan_collector.orders import ORDER_TIME_TYPE, OrderCollector, RoundResult, query_time_type
-from meituan_collector.storage import read_json
+from meituan_collector.storage import read_json, write_json
 
 BEIJING = timezone(timedelta(hours=8))
 
@@ -137,6 +138,86 @@ class MoveOrderFileTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(c._order_file("2026-12-12", "店内", "X1").exists())
             self.assertFalse(c._order_file("2026-12-11", "店内", "X1").exists())
+
+
+class UnfinishedInstorePollingTest(unittest.IsolatedAsyncioTestCase):
+    old_day = "2026-12-20"
+    round_time = datetime(2026, 12, 21, 15, 10)
+
+    def seed(self, collector, order_no, status, *, kind="店内", at=datetime(2026, 12, 20, 13, 44)):
+        base = _ob(order_no, at, status, None)
+        detail = {"orderBase": base, "itemList": [{"name": "长寿面", "count": 1}]}
+        file = collector._order_file(at.date().isoformat(), kind, order_no)
+        write_json(file, {"kind": kind, "list": {"orderBase": base}, "detail": detail, "version": 1})
+        return file, base
+
+    def empty_current_window(self, collector):
+        collector._check_window = AsyncMock()
+
+    async def test_poll_old_unfinished_each_round_until_terminal_including_after_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            collector = _collector(d)
+            old_file, unpaid = self.seed(collector, "old", 200)
+            old_file.with_name("店内_损坏.json").write_text("{", encoding="utf-8")
+            for status in (30, 300, 500, 600):
+                self.seed(collector, f"done-{status}", status)
+            self.seed(collector, "platform", 200, kind="外卖")
+
+            self.empty_current_window(collector)
+            updated = {"orderBase": unpaid, "itemList": [{"name": "长寿面", "count": 2}]}
+            collector._fetch_detail = AsyncMock(return_value=updated)
+            with patch("meituan_collector.orders.asyncio.sleep", new_callable=AsyncMock):
+                first = await collector.run_once(now=self.round_time)
+                await collector.run_once(now=self.round_time + timedelta(minutes=1))
+            self.assertEqual(collector._fetch_detail.await_count, 2)
+            self.assertEqual(first.unfinished_checked, 1)
+            self.assertIn(self.old_day, first.days)
+            self.assertEqual(read_json(old_file)["detail"]["itemList"][0]["count"], 2)
+
+            restarted = _collector(d)
+            self.empty_current_window(restarted)
+            canceled = {**unpaid, "status": 600, "statusName": "关闭", "businessTime": "2026/12/21"}
+            restarted._fetch_detail = AsyncMock(return_value={"orderBase": canceled, "itemList": []})
+            with patch("meituan_collector.orders.asyncio.sleep", new_callable=AsyncMock):
+                third = await restarted.run_once(now=self.round_time + timedelta(minutes=2))
+                fourth = await restarted.run_once(now=self.round_time + timedelta(minutes=3))
+            restarted._fetch_detail.assert_awaited_once_with("id-old", [])
+            self.assertEqual(third.unfinished_checked, 1)
+            self.assertIn("2026-12-21", third.days)
+            self.assertEqual(fourth.unfinished_checked, 0)
+            self.assertFalse(old_file.exists())
+            new_file = restarted._order_file("2026-12-21", "店内", "old")
+            self.assertEqual(read_json(new_file)["detail"]["orderBase"]["status"], 600)
+            self.assertEqual(read_json(new_file)["version"], 3)
+
+    async def test_failed_or_mismatched_detail_retains_last_state_and_retries(self):
+        with tempfile.TemporaryDirectory() as d:
+            collector = _collector(d)
+            file, unpaid = self.seed(collector, "old", 200)
+            self.empty_current_window(collector)
+            collector._fetch_detail = AsyncMock(side_effect=[
+                None, {"orderBase": {**unpaid, "orderNo": "other", "status": 600}},
+                {"orderBase": {**unpaid, "status": 500, "statusName": "已退单"}, "itemList": []},
+            ])
+            with patch("meituan_collector.orders.asyncio.sleep", new_callable=AsyncMock):
+                for minute in range(2):
+                    result = await collector.run_once(now=self.round_time + timedelta(minutes=minute))
+                    self.assertEqual(result.unfinished_failed, 1)
+                    self.assertEqual(read_json(file)["detail"]["orderBase"]["status"], 200)
+                result = await collector.run_once(now=self.round_time + timedelta(minutes=2))
+            self.assertEqual(result.unfinished_failed, 0)
+            self.assertEqual(read_json(file)["detail"]["orderBase"]["status"], 500)
+
+    async def test_current_window_unfinished_order_is_not_fetched_twice(self):
+        with tempfile.TemporaryDirectory() as d:
+            collector = _collector(d)
+            _, base = self.seed(collector, "current", 200, at=self.round_time)
+            collector._fetch_list = AsyncMock(return_value=([{"orderBase": base}], True))
+            collector._fetch_detail = AsyncMock(return_value={"orderBase": base, "itemList": []})
+            with patch("meituan_collector.orders.asyncio.sleep", new_callable=AsyncMock):
+                result = await collector.run_once(today_only=True, instore_only=True, now=self.round_time)
+            self.assertEqual(result.unfinished_checked, 0)
+            self.assertEqual(collector._fetch_detail.await_count, 1)
 
 
 if __name__ == "__main__":

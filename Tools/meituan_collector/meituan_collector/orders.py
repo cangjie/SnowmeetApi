@@ -71,6 +71,7 @@ LIST_PAGES = [
     ("外卖自营", ORIGIN + "/web/report/orderListWMSelf#/rms-report/orderListWMSelf", "/reports/order-detail-self/list"),
 ]
 INSTORE_KIND = "店内"
+INSTORE_TERMINAL_STATUSES = {30, 300, 500, 600}
 PLATFORM_SOURCES = ("美团外卖", "饿了么", "淘宝闪购")
 
 SUMMARY_HEADER = ["营业日", "类型", "来源", "订单号", "下单时间", "状态", "订单金额", "实付", "收入",
@@ -87,12 +88,30 @@ class RoundResult:
     details_skipped: int = 0
     changed: int = 0
     refunds_seen: int = 0
+    unfinished_checked: int = 0
+    unfinished_failed: int = 0
+    checked_instore: set[str] = field(default_factory=set, repr=False)
     days: list[str] = field(default_factory=list)
     backfill_days: list[str] = field(default_factory=list)
     backfill_pending: int = 0
     warnings: list[str] = field(default_factory=list)
     # 触发那一轮抓到的订单明细（见 order_brief），定时轮次不收集
     order_details: list[dict] = field(default_factory=list)
+
+
+def _status(base: dict) -> int | None:
+    value = base.get("status")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value)
+    return None
+
+
+def _saved_order_base(doc: dict) -> dict:
+    listed = (doc.get("list") or {}).get("orderBase") or {}
+    detail = (doc.get("detail") or {}).get("orderBase") or {}
+    return {**listed, **{key: value for key, value in detail.items() if value is not None}}
 
 
 def _code(body: Any) -> int | None:
@@ -350,11 +369,13 @@ class OrderCollector:
         self.last_full_refresh: float | None = None
         self.backfill_pending = 0  # 停机补抓已去掉，恒为 0；保留字段给心跳、触发状态用
         self._failures = 0  # 详情、退款单打开失败的次数
+        # 首轮从历史快照重建，此后跟随本进程保存的订单更新。
+        self._unfinished_instore: dict[str, Path] | None = None
 
     async def run_once(self, today_only: bool = False, force: bool = False,
                        instore_only: bool = False, now: datetime | None = None,
                        full_day: bool = False) -> RoundResult:
-        """today_only：触发那一轮，只抓当前窗口，不复查前一晚、不做定时全量刷新。
+        """today_only：触发轮次不复查前一晚，也不做定时全量刷新；已跟踪的未完结单照常复查。
         instore_only：只抓店内订单列表和详情，跳过外卖平台、外卖自营和退款单列表（触发那一轮用）。"""
         self.session.listeners.append(self._save_dictionaries)
         try:
@@ -370,6 +391,12 @@ class OrderCollector:
                         instore_only: bool = False, now: datetime | None = None,
                         full_day: bool = False) -> RoundResult:
         result = RoundResult()
+        if self._unfinished_instore is None:
+            self._unfinished_instore = {}
+            for file in sorted((self.out / "orders").glob(f"*/{INSTORE_KIND}_*.json")):
+                doc = self._read_order_archive(file)
+                if doc is not None and doc.get("kind") == INSTORE_KIND:
+                    self._track_unfinished(file, file.stem.split("_", 1)[1], doc)
         now = now or datetime.now()
         start = self.config.window_start(now)
         force = force_override or (not today_only
@@ -395,10 +422,63 @@ class OrderCollector:
             await self._check_window(start, None, force, result, instore_only=instore_only, now=now,
                                      collect_details=today_only)
 
+        await self._poll_unfinished_instore(result)
         if force and not today_only:
             self.last_full_refresh = time.monotonic()
         result.backfill_pending = self.backfill_pending = 0
         return result
+
+    @staticmethod
+    def _read_order_archive(file: Path) -> dict | None:
+        try:
+            doc = read_json(file)
+        except (OSError, ValueError) as exc:
+            log.warning("读取订单快照 %s 失败：%s", file.name, exc)
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _track_unfinished(self, file: Path, order_no: str, doc: dict) -> None:
+        index = self._unfinished_instore
+        if index is None:
+            return
+        status = _status(_saved_order_base(doc))
+        if status in INSTORE_TERMINAL_STATUSES:
+            index.pop(order_no, None)
+        elif status is not None:
+            index[order_no] = file
+
+    async def _poll_unfinished_instore(self, result: RoundResult) -> None:
+        if self._unfinished_instore is None:
+            return
+        for order_no, file in list(self._unfinished_instore.items()):
+            if order_no in result.checked_instore:
+                continue
+            if not file.exists():
+                # 文件可能被移动到了另一个营业日。
+                moved = self._find_order_file(order_no)
+                if moved is None:
+                    self._unfinished_instore.pop(order_no, None)
+                    continue
+                file = self._unfinished_instore[order_no] = moved
+            saved = self._read_order_archive(file)
+            if saved is None:
+                result.unfinished_failed += 1
+                continue
+            if saved.get("kind") != INSTORE_KIND:
+                self._unfinished_instore.pop(order_no, None)
+                continue
+            base = _saved_order_base(saved)
+            if _status(base) in INSTORE_TERMINAL_STATUSES:
+                self._unfinished_instore.pop(order_no, None)
+                continue
+            order_id = base.get("id")
+            if not order_id:
+                result.unfinished_failed += 1
+                log.warning("未完结订单 %s 缺少美团详情 ID，无法复查", order_no)
+                continue
+            result.unfinished_checked += 1
+            await self._process_order(INSTORE_KIND, str(order_id), order_no, file.parent.name,
+                                      None, True, result, follow_unfinished=True)
 
     async def _check_window(self, start: datetime, end: datetime | None, force: bool, result: RoundResult,
                             instore_only: bool = False, now: datetime | None = None,
@@ -499,7 +579,10 @@ class OrderCollector:
         return self.state.get(order_no) != fingerprint(ob)
 
     async def _process_order(self, kind: str, order_id: str, order_no: str, business_date: str,
-                             item: dict | None, force: bool, result: RoundResult) -> dict | None:
+                             item: dict | None, force: bool, result: RoundResult, *,
+                             follow_unfinished: bool = False) -> dict | None:
+        if kind == INSTORE_KIND:
+            result.checked_instore.add(order_no)
         file = self._order_file(business_date, kind, order_no)
         old = read_json(file)
         moved_from: Path | None = None
@@ -510,8 +593,13 @@ class OrderCollector:
                 old, moved_from = read_json(other), other
         ob = (item.get("orderBase") or {}) if item else {}
         fp = fingerprint(ob) if item else None
-        is_unpaid = item is not None and ob.get("status") == 200
-        if (not force and not is_unpaid and moved_from is None and old is not None and fp is not None
+        status = _status(ob)
+        is_unfinished = status == 200
+        if kind == INSTORE_KIND:
+            old_status = _status(_saved_order_base(old)) if old is not None else None
+            is_unfinished = any(value is not None and value not in INSTORE_TERMINAL_STATUSES
+                                for value in (status, old_status))
+        if (not force and not is_unfinished and moved_from is None and old is not None and fp is not None
                 and self.state.get(order_no) == fp):
             result.details_skipped += 1
             return old
@@ -527,7 +615,27 @@ class OrderCollector:
             self._drop_moved(moved_from, file, order_no)
             return saved
 
-        detail = await self._fetch_detail(order_id, result.warnings)
+        warnings = [] if follow_unfinished else result.warnings
+        detail = await self._fetch_detail(order_id, warnings)
+        if follow_unfinished:
+            base = (detail or {}).get("orderBase") or {}
+            if str(base.get("orderNo") or "") != order_no or _status(base) is None:
+                result.unfinished_failed += 1
+                log.warning("未完结订单 %s 复查失败，保留上次状态：%s", order_no,
+                            "；".join(warnings) or "美团详情缺少订单号或状态")
+                return old
+            if base.get("businessTime"):
+                try:
+                    recorded_day = date.fromisoformat(str(base["businessTime"]).replace("/", "-")).isoformat()
+                except ValueError:
+                    log.warning("未完结订单 %s 的美团营业日格式不正确，沿用已保存日期", order_no)
+                else:
+                    if business_date != recorded_day:
+                        moved_from, business_date = file, recorded_day
+                        file = self._order_file(business_date, kind, order_no)
+            if business_date not in result.days:
+                result.days.append(business_date)
+                result.days.sort()
         if detail is None:
             return old  # 这次没取到就保留上次的
         refunds = []
@@ -597,6 +705,8 @@ class OrderCollector:
                 result.changed += 1
                 log.info("订单 %s 有变化（第 %d 版）：%s", order_no, doc["version"], "；".join(described))
         write_json(file, doc)
+        if kind == INSTORE_KIND:
+            self._track_unfinished(file, order_no, doc)
         return doc
 
     def _log_field_changes(self, at: str, business_date: str, kind: str, order_no: str, version: int,

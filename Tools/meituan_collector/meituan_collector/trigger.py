@@ -106,6 +106,8 @@ def _round_summary(result: Any, warnings: list[str], ok: bool = True, error: str
             "orders": result.orders,
             "details_fetched": result.details_fetched,
             "details_skipped": result.details_skipped,
+            "unfinished_checked": result.unfinished_checked,
+            "unfinished_failed": result.unfinished_failed,
             "changed": result.changed,
             "refunds_seen": result.refunds_seen,
             "backfill_pending": result.backfill_pending,
