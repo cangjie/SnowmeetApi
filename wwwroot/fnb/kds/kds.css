@@ -50,11 +50,21 @@ main { max-width: 1740px; padding: 24px clamp(14px, 3vw, 48px) 24px; margin: 0 a
 .overview span, .detail { color: var(--muted); font-size: 13px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
 .notice { color: #ffdaa3; background: #3d3020; border: 1px solid #7d623b; border-radius: 9px; padding: 12px 16px; margin-bottom: 12px; }
+.refresh-status {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--teal);
+  background: var(--surface);
+  font-size: 14px;
+}
+.refresh-status[data-state="failed"] { color: var(--amber); }
 .matrix-wrap { overflow: auto; max-height: calc(100dvh - 230px); min-height: 120px; border: 1px solid var(--line); border-radius: 10px; }
 .matrix { width: 100%; border-spacing: 0; border-collapse: separate; }
 .matrix th, .matrix td { text-align: left; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); }
 .matrix tr > :last-child { border-right: 0; }
-.matrix tbody tr:last-child > * { border-bottom: 0; }
+.matrix tbody:last-child tr:last-child > * { border-bottom: 0; }
 .matrix thead th { position: sticky; top: 0; z-index: 2; background: #343e35; padding: 10px 12px; }
 .matrix thead .row-heading { left: 0; z-index: 3; }
 .matrix .row-heading { min-width: 138px; max-width: 185px; }
@@ -62,6 +72,14 @@ main { max-width: 1740px; padding: 24px clamp(14px, 3vw, 48px) 24px; margin: 0 a
   position: sticky; left: 0; z-index: 1; background: #273129;
   padding: 10px 12px; vertical-align: top;
 }
+.matrix .category-title th {
+  padding: 7px 12px;
+  background: #303c2d;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 750;
+}
+.category-label { position: sticky; left: 12px; display: inline-block; }
 .matrix .column-heading { min-width: 130px; font-size: 18px; white-space: nowrap; }
 .matrix td { padding: 0; vertical-align: top; background: #202722; }
 .matrix .empty-cell { padding: 12px; color: #7e8c80; }

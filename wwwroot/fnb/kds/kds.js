@@ -2,6 +2,8 @@
 
 const board = document.querySelector("#board");
 const connection = document.querySelector("#connection");
+const refreshButton = document.querySelector("#refresh");
+const refreshStatus = document.querySelector("#refresh-status");
 const notice = document.querySelector("#notice");
 const dialog = document.querySelector("#actions");
 const actionBody = document.querySelector("#action-body");
@@ -10,6 +12,10 @@ const time = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit"
 });
 const tableSort = new Intl.Collator("zh-CN", { numeric: true });
+const categoryOrder = new Map([
+  "凉菜", "炒菜", "烧烤", "主食", "酒水", "精酿啤酒", "白酒", "啤酒",
+  "饮料", "咖啡", "特调饮品"
+].map((category, index) => [category, index]));
 const stages = [
   ["pending", "待配菜"], ["prepared", "已配菜"], ["cooking", "炒制中"],
   ["ready", "已出菜"], ["served", "已上菜"], ["returned", "已退菜"]
@@ -18,6 +24,7 @@ let snapshot;
 let state = "loading";
 let preview = false;
 let busy = false;
+let collecting = false;
 let request;
 let timer;
 let lastRender;
@@ -120,8 +127,7 @@ function buildModel() {
   }
   return {
     tables: [...tables.values()].sort((a, b) => tableSort.compare(a.label, b.label)),
-    dishes: [...dishes.values()].sort((a, b) =>
-      Number(b.dish.station === "cold") - Number(a.dish.station === "cold"))
+    dishes: [...dishes.values()]
   };
 }
 
@@ -240,6 +246,35 @@ function matrixCell(row, table) {
   return cell;
 }
 
+function groupDishes(dishes) {
+  const groups = new Map();
+  for (const row of dishes) {
+    const category = row.dish.category?.trim() || "";
+    const rows = groups.get(category) || [];
+    rows.push(row);
+    groups.set(category, rows);
+  }
+  const rank = category => category ? (categoryOrder.get(category) ?? categoryOrder.size) : Infinity;
+  return [...groups].sort(([first], [second]) =>
+    rank(first) - rank(second) || tableSort.compare(first, second));
+}
+
+function dishRow(row, tables) {
+  const tr = element("tr");
+  const heading = element("th", "row-heading");
+  heading.scope = "row";
+  heading.append(element("strong", "dish-name", row.dish.name));
+  const description = details(row.dish);
+  if (description) heading.append(element("div", "detail", description));
+  const prepared = row.entries.reduce((sum, { line }) => sum + line.prepared, 0);
+  if (row.dish.station === "cook" && row.entries.some(({ line }) => line.prepared || line.cooking)) {
+    heading.append(button(prepared > 0 ? `炒制 · ${prepared}${row.dish.unit || "份"}已配` : "查看炒制",
+      () => openActions(row.key), "batch-link", false));
+  }
+  tr.append(heading, ...tables.map(table => matrixCell(row, table)));
+  return tr;
+}
+
 function renderMatrix() {
   const { tables, dishes } = model;
   if (!dishes.length) {
@@ -259,21 +294,15 @@ function renderMatrix() {
     header.append(heading);
   }
   table.createTHead().append(header);
-  const body = table.createTBody();
-  for (const row of dishes) {
-    const tr = element("tr");
-    const heading = element("th", "row-heading");
-    heading.scope = "row";
-    heading.append(element("strong", "dish-name", row.dish.name));
-    const description = [row.dish.category, details(row.dish)].filter(Boolean).join(" · ");
-    if (description) heading.append(element("div", "detail", description));
-    const prepared = row.entries.reduce((sum, { line }) => sum + line.prepared, 0);
-    if (row.dish.station === "cook" && row.entries.some(({ line }) => line.prepared || line.cooking)) {
-      heading.append(button(prepared > 0 ? `炒制 · ${prepared}${row.dish.unit || "份"}已配` : "查看炒制",
-        () => openActions(row.key), "batch-link", false));
-    }
-    tr.append(heading, ...tables.map(item => matrixCell(row, item)));
-    body.append(tr);
+  for (const [category, rows] of groupDishes(dishes)) {
+    const body = table.createTBody();
+    const title = element("tr", "category-title");
+    const heading = element("th");
+    heading.colSpan = tables.length + 1;
+    heading.scope = "rowgroup";
+    heading.append(element("span", "category-label", category || "未分类"));
+    title.append(heading);
+    body.append(title, ...rows.map(row => dishRow(row, tables)));
   }
   board.replaceChildren(table);
 }
@@ -380,7 +409,7 @@ function render() {
 }
 
 async function refresh() {
-  if (request) return request;
+  if (request || collecting) return request;
   clearTimeout(timer);
   request = (async () => {
     try {
@@ -394,10 +423,59 @@ async function refresh() {
       state = "unavailable";
     } finally {
       render();
-      timer = setTimeout(refresh, 10000);
+      if (!collecting) timer = setTimeout(refresh, 10000);
     }
   })();
   try { await request; } finally { request = null; }
+}
+
+function showRefreshStatus(kind, text) {
+  refreshStatus.dataset.state = kind;
+  refreshStatus.textContent = text;
+  refreshStatus.hidden = false;
+}
+
+async function readRefreshRequest(url, options = {}) {
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(12000), ...options });
+  if (!response.ok) throw new Error("刷新请求失败");
+  return response.json();
+}
+
+async function refreshFromMeituan() {
+  if (collecting) return;
+  collecting = true;
+  clearTimeout(timer);
+  refreshButton.disabled = true;
+  refreshButton.textContent = "抓取中…";
+  showRefreshStatus("running", "正在从美团抓取最新订单，抓取完成后会更新看板。");
+
+  const deadline = Date.now() + 265000;
+  let outcome;
+  try {
+    if (request) await request;
+    outcome = await readRefreshRequest("/api/Kds/Refresh", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    });
+    while (outcome.state === "running" && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      outcome = await readRefreshRequest(`/api/Kds/Refresh/${encodeURIComponent(outcome.id)}`);
+    }
+  } catch {
+    outcome = { state: "failed", message: "暂时无法确认美团抓取结果，看板会继续自动更新。" };
+  } finally {
+    collecting = false;
+    await refresh();
+    refreshButton.disabled = false;
+    refreshButton.textContent = "刷新";
+  }
+
+  if (outcome.state === "completed" && state === "ready") {
+    showRefreshStatus("completed", "美团订单已刷新。");
+  } else if (outcome.state === "completed") {
+    showRefreshStatus("failed", "美团抓取已结束，暂未读取到最新订单，看板会继续自动更新。");
+  } else {
+    showRefreshStatus("failed", outcome.message || "等待美团抓取超时，看板会继续自动更新。");
+  }
 }
 
 async function post(endpoint, payload) {
@@ -421,13 +499,14 @@ async function post(endpoint, payload) {
   } finally {
     if (request) await request;
     busy = false;
-    await refresh();
+    if (collecting) render();
+    else await refresh();
   }
   return success;
 }
 
 document.querySelector("#legend").append(...stages.map(([key, label]) => badge(key, label)));
-document.querySelector("#refresh").addEventListener("click", refresh);
+refreshButton.addEventListener("click", refreshFromMeituan);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); refresh(); } });
 dialog.addEventListener("close", () => { selection = null; });
 if (["#prep", "#cook", "#serve"].includes(location.hash)) history.replaceState(null, "", location.pathname + location.search);

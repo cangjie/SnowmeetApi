@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace SnowmeetApi.Services.Fnb.Kds;
 
@@ -19,8 +20,16 @@ public sealed record KdsDish(string Key, string MatchKey, string Name, string Sp
 public sealed record KdsOrder(string Key, string TableNo, DateTimeOffset? OpenedAt, IReadOnlyList<KdsDish> Dishes);
 public sealed record KdsSnapshot(string State, DateTimeOffset? LastSuccessfulCollectionAt, IReadOnlyList<KdsOrder> Orders);
 
-public sealed class KdsSnapshotSource(MeituanCollectorTriggerClient collector, IConfiguration config)
+public sealed record KdsRefreshStatus(Guid Id, string State, string? Message = null);
+
+public sealed class KdsSnapshotSource(MeituanCollectorTriggerClient collector, IConfiguration config,
+    ILogger<KdsSnapshotSource>? logger = null)
 {
+    sealed record RefreshOutcome(DateTimeOffset FinishedAt, string? Error);
+    sealed record RefreshOperation(Guid Id, Task<RefreshOutcome> Task);
+    static readonly TimeSpan RefreshCooldown = TimeSpan.FromSeconds(10);
+    readonly object _refreshGate = new();
+    RefreshOperation? _refresh;
     static readonly TimeSpan Beijing = TimeSpan.FromHours(8);
     static readonly Regex PrivateRemark = new(@"(?<!\d)(?:\+?86[ -]?)?(?:1[3-9]\d{9}|0\d{2,3}[- ]?\d{7,8})(?!\d)|手机号|电话|住址|地址|联系人",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -28,6 +37,62 @@ public sealed class KdsSnapshotSource(MeituanCollectorTriggerClient collector, I
         ["炒菜", "烧烤", "主食", "意式拿坡里披萨", "草原蒙餐", "汤品", "热卤"];
     static readonly string[] DirectCategories =
         ["酒水", "饮料", "咖啡", "特调饮品", "精酿啤酒", "白酒", "啤酒", "加料", "餐盒"];
+
+    public KdsRefreshStatus StartRefresh()
+    {
+        lock (_refreshGate)
+        {
+            // Several kitchen screens can wait for the same collector round.
+            if (_refresh == null || (_refresh.Task.IsCompleted &&
+                DateTimeOffset.UtcNow - _refresh.Task.GetAwaiter().GetResult().FinishedAt >= RefreshCooldown))
+                _refresh = new RefreshOperation(Guid.NewGuid(), RefreshAsync());
+            return DescribeRefresh(_refresh);
+        }
+    }
+
+    public KdsRefreshStatus? GetRefresh(Guid id)
+    {
+        lock (_refreshGate)
+            return _refresh?.Id == id ? DescribeRefresh(_refresh) : null;
+    }
+
+    async Task<RefreshOutcome> RefreshAsync()
+    {
+        try
+        {
+            // The queued collector request must outlive the short HTTP request from the browser.
+            var response = await collector.TriggerTodayAsync(wait: true, fullDay: true);
+            var error = response.Data is JsonElement result && result.ValueKind == JsonValueKind.Object
+                ? Text(result, "error") : null;
+            string? message;
+            if (error is "waiting_login" or "need_login")
+                message = "美团管家需要重新登录。";
+            else if (response.StatusCode == 504)
+                message = "等待美团抓取超时，看板会继续自动更新。";
+            else if (!response.Ok || response.Data is not JsonElement summary ||
+                summary.ValueKind != JsonValueKind.Object || !summary.TryGetProperty("ok", out var ok) ||
+                ok.ValueKind != JsonValueKind.True)
+                message = "本轮美团抓取未成功，继续显示上次结果。";
+            else
+                message = null;
+
+            return new(DateTimeOffset.UtcNow, message);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "KDS manual collector refresh failed");
+            return new(DateTimeOffset.UtcNow, "本轮美团抓取未成功，继续显示上次结果。");
+        }
+    }
+
+    static KdsRefreshStatus DescribeRefresh(RefreshOperation operation)
+    {
+        if (!operation.Task.IsCompleted) return new(operation.Id, "running");
+        var outcome = operation.Task.GetAwaiter().GetResult();
+        return outcome.Error == null
+            ? new(operation.Id, "completed")
+            : new(operation.Id, "failed", outcome.Error);
+    }
 
     public async Task<KdsSnapshot> ReadAsync(CancellationToken ct)
     {

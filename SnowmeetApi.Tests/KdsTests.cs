@@ -212,6 +212,88 @@ public sealed class KdsTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ManualRefreshWaitsForCollectorAndSharesTheRoundAcrossScreens()
+    {
+        var collectorReply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new RefreshCollectorStub(collectorReply.Task);
+        using var http = new HttpClient(handler);
+        var source = RefreshSource(http);
+        Assert.Equal("ready", (await source.ReadAsync(CancellationToken.None)).State);
+
+        var first = source.StartRefresh();
+        var second = source.StartRefresh();
+        Assert.Equal("running", first.State);
+        Assert.Equal(first, second);
+        Assert.Equal(first, source.GetRefresh(first.Id));
+        Assert.Null(source.GetRefresh(Guid.NewGuid()));
+        Assert.Single(handler.Queries);
+        Assert.Contains("wait=1", handler.Queries[0]);
+        Assert.Contains("full_day=1", handler.Queries[0]);
+
+        collectorReply.SetResult(JsonResponse(HttpStatusCode.OK, """{"ok":true}"""));
+        var done = await WaitForRefresh(source, first.Id);
+        Assert.Equal("completed", done.State);
+        Assert.Equal(done, source.StartRefresh());
+        await source.ReadAsync(CancellationToken.None);
+        Assert.Equal(2, handler.SnapshotReads);
+        Assert.Single(handler.Queries);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "{\"ok\":false}", "本轮美团抓取未成功")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "{\"ok\":false,\"error\":\"waiting_login\"}", "美团管家需要重新登录")]
+    [InlineData(HttpStatusCode.GatewayTimeout, "{\"ok\":false,\"error\":\"timeout\"}", "等待美团抓取超时")]
+    public async Task ManualRefreshReportsCollectorFailure(HttpStatusCode httpStatus, string json, string message)
+    {
+        using var handler = new RefreshCollectorStub(Task.FromResult(JsonResponse(httpStatus, json)));
+        using var http = new HttpClient(handler);
+        var source = RefreshSource(http);
+        var status = source.StartRefresh();
+        status = await WaitForRefresh(source, status.Id);
+        Assert.Equal("failed", status.State);
+        Assert.Contains(message, status.Message);
+    }
+
+    static KdsSnapshotSource RefreshSource(HttpClient http) =>
+        new(new MeituanCollectorTriggerClient(http, () => new() { url = "http://collector.example", token = "fixture" }),
+            new ConfigurationBuilder().Build());
+
+    static async Task<KdsRefreshStatus> WaitForRefresh(KdsSnapshotSource source, Guid id)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (source.GetRefresh(id) is { } status)
+        {
+            if (status.State != "running") return status;
+            await Task.Delay(10, timeout.Token);
+        }
+        throw new InvalidOperationException("Missing KDS refresh.");
+    }
+
+    static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>
+        new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    sealed class RefreshCollectorStub(Task<HttpResponseMessage> reply) : HttpMessageHandler
+    {
+        public System.Collections.Generic.List<string> Queries { get; } = new();
+        public int SnapshotReads { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                Queries.Add(request.RequestUri!.Query);
+                Assert.Equal("/trigger/today", request.RequestUri.AbsolutePath);
+                return reply;
+            }
+
+            SnapshotReads++;
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, $$"""
+                {"ok":true,"orders":[],"last_round_ok":true,"last_successful_round_at":"{{DateTimeOffset.UtcNow:O}}"}
+                """));
+        }
+    }
+
     sealed class CollectorStub(string remark = "电话13800000001", int count = 2) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
