@@ -183,7 +183,10 @@ public sealed class FoodVoucherService(ApplicationDBContext db, IConfiguration c
     /// 批量判定订单列表中哪些订单实际赠送过有效优惠券（用于养护 / 租赁订单列表的「赠」标签与筛选）。
     /// 口径与 GetOrderGrantedCouponsAsync 一致，分片查询避免超过 SQL Server 2100 参数上限。
     /// </summary>
-    public async Task<HashSet<int>> GetOrderIdsWithGrantedCouponsAsync(IEnumerable<Models.Order> orders)
+    public Task<HashSet<int>> GetOrderIdsWithGrantedCouponsAsync(IEnumerable<Models.Order> orders) =>
+        GetOrderIdsWithGrantedCouponsAsync(db, orders);
+
+    public static async Task<HashSet<int>> GetOrderIdsWithGrantedCouponsAsync(ApplicationDBContext db, IEnumerable<Models.Order> orders)
     {
         var result = new HashSet<int>();
         var orderList = (orders ?? Array.Empty<Models.Order>()).Where(o => o != null && o.id > 0).ToList();

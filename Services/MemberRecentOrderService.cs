@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using SnowmeetApi.Data;
 using SnowmeetApi.Helpers;
+using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Services
 {
@@ -38,25 +39,58 @@ namespace SnowmeetApi.Services
             var orders = await _db.order
                 .Where(o => o.member_id == memberId && o.valid == 1)
                 .OrderByDescending(o => o.id).Take(take)
-                .Select(o => new { o.id, o.code, o.type, o.biz_date, o.total_amount })
+                .Select(o => new MemberRecentOrder
+                {
+                    id = o.id, code = o.code, type = o.type, bizDate = o.biz_date, totalAmount = o.total_amount,
+                    listFlags = new MemberOrderListFlags
+                    {
+                        isTest = o.is_test == 1,
+                        isPackage = o.is_package == 1,
+                        isSingle = o.is_package == 0,
+                        isFollowing = o.member != null && o.member.following_wechat == 1,
+                        haveEntertain = o.entertain == 1
+                            || (o.type != "养护" && o.retails.Any(r => r.valid == 1 && r.order_type != null && r.order_type.Trim() == "招待"))
+                            || (o.type == "养护" && o.cares.Any(c => c.valid == 1 && c.entertain))
+                            || (o.type == "租赁" && o.rentals.Any(r => r.valid == 1 && r.entertain
+                                && (r.appending == null || (r.appending == false && r.append_commit_time != null)))),
+                        hasCrossShopRent = o.type == "租赁" && o.rentals.Any(r => r.valid == 1
+                            && (r.appending == null || (r.appending == false && r.append_commit_time != null))
+                            && r.rentItems.Any(i => i.valid == 1 && !i.noNeed && i.pickup_shop != null && i.pickup_shop.Trim() != "")),
+                        haveWarranty = o.type == "养护" && o.cares.Any(c => c.valid == 1 && c.warranty),
+                        isSummerTask = o.type == "养护" && o.cares.Any(c => c.valid == 1 && c.biz_type == "非雪季养护"),
+                        haveTicket = o.type == "养护" && o.cares.Any(c => c.valid == 1 && c.ticket_code != null && c.ticket_code.Trim() != ""),
+                        useCard = (o.type == "养护" && o.cares.Any(c => c.valid == 1 && c.use_card == true))
+                            || _db.punchCardUsed.Any(u => u.order_id == o.id && u.valid)
+                    }
+                })
                 .AsNoTracking().ToListAsync();
-            var result = orders.Select(o => new MemberRecentOrder { id = o.id, code = o.code, type = o.type, bizDate = o.biz_date, totalAmount = o.total_amount }).ToList();
-            if (result.Count == 0) return result;
+            if (orders.Count == 0) return orders;
             List<int> ids = orders.Select(o => o.id).ToList();
-            var byId = result.ToDictionary(r => r.id);
+            var byId = orders.ToDictionary(r => r.id);
 
             // 减免 / 实付
             var discounts = await _db.discount
                 .Where(d => d.order_id != null && ids.Contains(d.order_id.Value) && d.valid == 1)
                 .GroupBy(d => d.order_id).Select(g => new { orderId = g.Key, sum = g.Sum(d => d.amount) })
                 .AsNoTracking().ToListAsync();
-            foreach (var d in discounts) if (d.orderId != null && byId.TryGetValue(d.orderId.Value, out var r)) r.discountAmount = Math.Round(d.sum, 2);
+            foreach (var d in discounts)
+            {
+                var order = byId[d.orderId!.Value];
+                order.discountAmount = Math.Round(d.sum, 2);
+                order.listFlags.haveDiscount = true;
+            }
             var paid = await _db.orderPayment
                 .Where(p => ids.Contains(p.order_id) && p.status == "支付成功"
                     && (p.pay_method == "微信支付" || p.pay_method == "支付宝" || p.valid == 1))
-                .Select(p => new { p.id, orderId = p.order_id, p.amount })
+                .Select(p => new { p.id, orderId = p.order_id, p.amount, p.pay_method })
                 .AsNoTracking().ToListAsync();
-            foreach (var g in paid.GroupBy(p => p.orderId)) if (byId.TryGetValue(g.Key, out var r)) r.paidAmount = Math.Round(g.Sum(p => p.amount), 2);
+            foreach (var g in paid.GroupBy(p => p.orderId))
+            {
+                var order = byId[g.Key];
+                order.paidAmount = Math.Round(g.Sum(p => p.amount), 2);
+                order.listFlags.haveDeposit = g.Any(p => p.pay_method == "储值支付");
+                order.listFlags.useCard |= g.Any(p => p.pay_method == "次卡支付");
+            }
             // 退款挂在支付上（payment_refund.payment_id）：只算可用支付上已受理的，和 Order.availableRefunds 同口径
             List<int> payIds = paid.Select(p => p.id).ToList();
             if (payIds.Count > 0)
@@ -70,10 +104,27 @@ namespace SnowmeetApi.Services
                     if (byId.TryGetValue(g.Key, out var r)) r.refundAmount = Math.Round(g.Sum(f => f.amount), 2);
             }
 
+            var creditOrderIds = await _db.orderPayment.AsNoTracking()
+                .Where(p => ids.Contains(p.order_id) && p.valid == 1 && p.is_debt == 1)
+                .GroupBy(p => p.order_id).Where(g => g.Sum(p => p.amount) > 0).Select(g => g.Key).ToListAsync();
+            foreach (int id in creditOrderIds) byId[id].listFlags.haveOnCredit = true;
+
+            var couponOrders = orders.Where(o => o.type == "养护" || o.type == "租赁")
+                .Select(o => new Order { id = o.id, type = o.type }).ToList();
+            foreach (int id in await FoodVoucherService.GetOrderIdsWithGrantedCouponsAsync(_db, couponOrders))
+                byId[id].listFlags.hasGrantedCoupon = true;
+
+            if (orders.Any(o => o.type == "养护" && !o.listFlags.isTest))
+            {
+                var firstOrders = await CareFirstOrderService.GetFirstOrderIdsAsync(_db, new[] { memberId }, persist: false);
+                if (firstOrders.TryGetValue(memberId, out int firstId) && byId.TryGetValue(firstId, out var first))
+                    first.listFlags.isNewCareCustomer = true;
+            }
+
             await AddTicketsAsync(ids, byId);
             await AddPunchCardsAsync(ids, byId);
             await AddCoachCardsAsync(ids, byId);
-            return result;
+            return orders;
         }
 
         private async Task AddTicketsAsync(List<int> ids, Dictionary<int, MemberRecentOrder> byId)
@@ -178,6 +229,26 @@ namespace SnowmeetApi.Services
         public double refundAmount { get; set; }
         public List<MemberOrderTicket> tickets { get; set; } = new();
         public List<MemberOrderCard> cards { get; set; } = new();
+        public MemberOrderListFlags listFlags { get; set; } = new();
+    }
+
+    public class MemberOrderListFlags
+    {
+        public bool isTest { get; set; }
+        public bool isPackage { get; set; }
+        public bool isSingle { get; set; }
+        public bool isFollowing { get; set; }
+        public bool haveEntertain { get; set; }
+        public bool haveOnCredit { get; set; }
+        public bool haveDiscount { get; set; }
+        public bool haveWarranty { get; set; }
+        public bool isSummerTask { get; set; }
+        public bool useCard { get; set; }
+        public bool haveDeposit { get; set; }
+        public bool haveTicket { get; set; }
+        public bool hasGrantedCoupon { get; set; }
+        public bool isNewCareCustomer { get; set; }
+        public bool hasCrossShopRent { get; set; }
     }
 
     public class MemberOrderTicket

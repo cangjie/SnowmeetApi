@@ -24,7 +24,7 @@ namespace SnowmeetApi.Services
     /// </summary>
     public static class CareFirstOrderService
     {
-        public static async Task<Dictionary<int, int>> GetFirstOrderIdsAsync(ApplicationDBContext db, IEnumerable<int> memberIds)
+        public static async Task<Dictionary<int, int>> GetFirstOrderIdsAsync(ApplicationDBContext db, IEnumerable<int> memberIds, bool persist = true)
         {
             var result = new Dictionary<int, int>();
             List<int> ids = memberIds.Distinct().ToList();
@@ -51,14 +51,17 @@ namespace SnowmeetApi.Services
                     result[memberId] = rec.OrderId;     // 仍有效；或订单行已不在表里（保留历史）
                     continue;
                 }
-                FirstOrderPoint? point = await ReconcileAsync(db, memberId);
+                FirstOrderPoint? point = await ReconcileAsync(db, memberId, persist);
                 if (point != null) result[memberId] = point.OrderId;
             }
             return result;
         }
 
         /// <summary>按规则校正某会员的首单记录，返回校正后记录的订单点（没有记录返回 null）。</summary>
-        public static async Task<FirstOrderPoint?> ReconcileAsync(ApplicationDBContext db, int memberId)
+        public static Task<FirstOrderPoint?> ReconcileAsync(ApplicationDBContext db, int memberId) =>
+            ReconcileAsync(db, memberId, persist: true);
+
+        private static async Task<FirstOrderPoint?> ReconcileAsync(ApplicationDBContext db, int memberId, bool persist)
         {
             FirstOrderPoint? stored = (await ReadStoredAsync(db, new List<int> { memberId })).GetValueOrDefault(memberId);
 
@@ -81,10 +84,10 @@ namespace SnowmeetApi.Services
             switch (decision.Action)
             {
                 case FirstOrderAction.Upsert:
-                    await WriteAsync(db, memberId, decision.OrderId, decision.BizDate);
+                    if (persist) await WriteAsync(db, memberId, decision.OrderId, decision.BizDate);
                     return new FirstOrderPoint(decision.OrderId, decision.BizDate);
                 case FirstOrderAction.Delete:
-                    await WriteAsync(db, memberId, null, null);
+                    if (persist) await WriteAsync(db, memberId, null, null);
                     return null;
                 default:
                     return stored;

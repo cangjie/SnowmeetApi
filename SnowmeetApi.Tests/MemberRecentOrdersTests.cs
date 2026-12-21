@@ -190,6 +190,40 @@ public class MemberRecentOrdersTests
     }
 
     [Fact]
+    public async Task ListFlagsUseOrderQueryRulesEvenWithoutACardOrCouponUsageRecord()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var s = await Seed(f);
+        var db = f.Db;
+        var care = db.care.Local.First(c => c.order_id == s.Care);
+        care.use_card = true;
+        care.warranty = true;
+        care.ticket_code = "SELECTED-NOT-USED";
+        db.orderPayment.Add(Pay(s.Rent1, 20, method: "储值支付"));
+        db.orderPayment.Add(Pay(s.Rent1, 50, method: "储值支付", status: "待支付"));
+        var debt = Pay(s.Retail, 30, method: "挂账", status: "待支付");
+        debt.is_debt = 1;
+        db.orderPayment.Add(debt);
+        db.order.Local.Single(o => o.id == s.Rent1).is_package = 1;
+        db.ticket.Add(new Ticket { code = "GIFT-CARE", order_id = s.Care, template_id = 16, channel = "订单赠券",
+            member_id = CoachFixture.StudentA, open_id = "mini-3", valid = 1 });
+        await db.SaveChangesAsync();
+
+        var detail = Detail(await Controller(f).GetMemberDetailByStaff(CoachFixture.StudentA, "session-7"));
+        var careFlags = Row(detail, s.Care).GetProperty("listFlags");
+        foreach (var flag in new[] { "useCard", "haveTicket", "haveWarranty", "haveDiscount", "hasGrantedCoupon", "isNewCareCustomer" })
+            Assert.True(careFlags.GetProperty(flag).GetBoolean(), flag);
+        var rent = Row(detail, s.Rent1);
+        Assert.True(rent.GetProperty("listFlags").GetProperty("haveDeposit").GetBoolean());
+        Assert.True(rent.GetProperty("listFlags").GetProperty("isPackage").GetBoolean());
+        Assert.Equal(5020, rent.GetProperty("paidAmount").GetDouble());
+        var retail = Row(detail, s.Retail).GetProperty("listFlags");
+        Assert.True(retail.GetProperty("haveOnCredit").GetBoolean());
+        Assert.True(retail.GetProperty("isSingle").GetBoolean());
+        Assert.False(retail.GetProperty("haveDeposit").GetBoolean());
+    }
+
+    [Fact]
     public async Task MemberWithoutOrdersStillWorks_AndTheOtherFieldsOfTheDetailAreUnchanged()
     {
         await using var f = await CoachFixture.Create(withPricing: false);
