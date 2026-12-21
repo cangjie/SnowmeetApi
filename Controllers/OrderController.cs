@@ -3488,6 +3488,39 @@ namespace SnowmeetApi.Controllers
                 data = log
             });
         }
+        /// <summary>
+        /// 开单时门店是怎么来的（自动识别 / 手动选择 / 自动兜底）和当时的 beacon 信号，写进修改日志供排查。
+        /// 每单只记第一次，不改订单。
+        /// </summary>
+        [HttpPost("{orderId}")]
+        public async Task<ActionResult<ApiResult<bool>>> LogShopSource(int orderId, [FromBody] OrderShopSource source,
+            [FromQuery] string sessionKey, [FromQuery] string sessionType = "wechat_mini_openid")
+        {
+            Staff staff = await Util.GetStaffBySessionKey(_db, sessionKey, sessionType);
+            if (staff == null || staff.title_level < 100)
+                return Ok(new ApiResult<bool> { code = 1, message = "没有权限" });
+            if (source == null || !OrderShopSource.Sources.Contains(source.source))
+                return Ok(new ApiResult<bool> { code = 1, message = "门店来源不正确" });
+            var order = await _db.order.AsNoTracking().Where(o => o.id == orderId).Select(o => new { o.shop }).FirstOrDefaultAsync();
+            if (order == null)
+                return Ok(new ApiResult<bool> { code = 1, message = "没有找到订单" });
+            if (!await _db.coreDataModLog.AnyAsync(l => l.table_name == OrderShopSource.TABLE
+                && l.field_name == OrderShopSource.FIELD && l.key_value == orderId))
+            {
+                await _db.coreDataModLog.AddAsync(new CoreDataModLog
+                {
+                    table_name = OrderShopSource.TABLE,
+                    field_name = OrderShopSource.FIELD,
+                    key_value = orderId,
+                    scene = "开单门店来源",
+                    staff_id = staff.id,
+                    current_value = source.ToLogValue(order.shop),
+                    create_date = DateTime.Now
+                });
+                await _db.SaveChangesAsync();
+            }
+            return Ok(new ApiResult<bool> { code = 0, message = "", data = true });
+        }
         [HttpGet("{paymentId}")]
         public async Task<ActionResult<ApiResult<Models.Order?>>> GetOrderFromPaymentByCustomer(int paymentId,
             string sessionKey, string sessionType = "wechat_mini_openid")
