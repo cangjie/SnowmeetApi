@@ -139,6 +139,7 @@ class TriggerServerTest(unittest.IsolatedAsyncioTestCase):
 
             srv = TriggerServer("127.0.0.1", 0, token="secret-123", out_dir=out_dir)
             srv.last_round = {"ok": True, "at": f"{today_str} 20:01:00"}
+            srv.last_successful_round_at = f"{today_str}T20:01:00+08:00"
             await srv.start()
             try:
                 base = f"http://127.0.0.1:{srv.bound_port}"
@@ -154,5 +155,14 @@ class TriggerServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["last_round_at"], f"{today_str} 20:01:00")
                 self.assertEqual([o["order_no"] for o in body["orders"]], ["MT001", "MT004"])
                 self.assertEqual(body["orders"][0]["detail"]["itemList"][0]["name"], "锅包肉")
+                self.assertTrue(body["last_round_ok"])
+                self.assertEqual(body["last_successful_round_at"], f"{today_str}T20:01:00+08:00")
+
+                srv.last_round = {"ok": False, "at": f"{today_str} 20:02:00"}
+                code, body = await asyncio.to_thread(
+                    _http, f"{base}/unpaid?{q}", headers={"X-Trigger-Token": "secret-123"})
+                self.assertEqual(code, 200)
+                self.assertFalse(body["last_round_ok"])
+                self.assertEqual(body["last_successful_round_at"], f"{today_str}T20:01:00+08:00")
             finally:
                 await srv.stop()

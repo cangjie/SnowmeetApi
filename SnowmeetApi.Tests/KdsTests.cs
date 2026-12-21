@@ -1,0 +1,249 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using SnowmeetApi.Services.Fnb;
+using SnowmeetApi.Services.Fnb.Kds;
+using Xunit;
+
+public sealed class KdsTests : IDisposable
+{
+    readonly string _directory = Path.Combine(Path.GetTempPath(), "snowmeet-kds-" + Guid.NewGuid());
+    readonly DateTimeOffset _captured = DateTimeOffset.UtcNow;
+    readonly KdsBoardService _board;
+    readonly TestClock _clock = new();
+
+    sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    public KdsTests() => _board = new KdsBoardService(new KdsStateStore(Path.Combine(_directory, "state.sqlite")), _clock);
+
+    [Fact]
+    public void BatchPreservesTablesAndBlocksHotUntilAllColdDishesAreServed()
+    {
+        var snapshot = Snapshot(Order("cold", "A", Dish("cold-dish", "cold")),
+            Order("first", "A", Dish("rice-a")), Order("second", "B", Dish("rice-b", quantity: 2)));
+        Move(snapshot, "rice-a", "prepare");
+        Move(snapshot, "rice-b", "prepare", 2);
+        var first = Portion(snapshot, "rice-a");
+        var second = Portion(snapshot, "rice-b");
+        var start = new KdsBatchCommand(Guid.NewGuid(), [first, second]);
+        Assert.Null(_board.Batch(snapshot, start));
+        Assert.Null(_board.Batch(snapshot, start));
+        Assert.Single(_board.View(snapshot).Batches);
+        Assert.Equal(1, Line(snapshot, "rice-b").Prepared);
+
+        Assert.Null(_board.Batch(snapshot, new(Guid.NewGuid(), BatchId: start.RequestId)));
+        Assert.NotNull(_board.Move(snapshot, new(Guid.NewGuid(), "serve", Portion(snapshot, "rice-a"))));
+        Move(snapshot, "rice-b", "serve");
+        Move(snapshot, "cold-dish", "prepare");
+        Move(snapshot, "cold-dish", "ready");
+        Assert.False(Line(snapshot, "rice-a").CanServe);
+        Move(snapshot, "cold-dish", "serve");
+        Move(snapshot, "rice-a", "serve");
+        Assert.Equal(1, Line(snapshot, "rice-a").Served);
+    }
+
+    [Fact]
+    public void AdditionAndReturnReconcileByPortionAndRestartRetainsProgress()
+    {
+        var original = Snapshot(Order("a", "A", Dish("rice", quantity: 2)));
+        Move(original, "rice", "prepare", 2);
+        var oldPortion = Portion(original, "rice");
+        var extra = original with { Orders = [Order("a", "A", Dish("rice", quantity: 3))] };
+        Assert.Equal(1, Line(extra, "rice").Pending);
+        Assert.Equal(2, Line(extra, "rice").Prepared);
+        Assert.NotNull(_board.Batch(extra, new(Guid.NewGuid(), [oldPortion])));
+        var returned = original with { Orders = [Order("a", "A", Dish("rice", quantity: 1))] };
+        Assert.Equal(1, Line(returned, "rice").Prepared);
+
+        var restarted = new KdsBoardService(new KdsStateStore(Path.Combine(_directory, "state.sqlite")));
+        Assert.Equal(1, Assert.Single(Assert.Single(restarted.View(returned).Orders).Dishes).Prepared);
+        Assert.NotNull(restarted.Move(returned with { State = "stale" },
+            new(Guid.NewGuid(), "prepare", Portion(returned, "rice"))));
+    }
+
+    [Fact]
+    public void ServedAndReturnedPortionsExpireIndependentlyAfterFiveMinutes()
+    {
+        var original = Snapshot(Order("a", "A", Dish("cold", "cold", 3)));
+        Move(original, "cold", "prepare");
+        Move(original, "cold", "ready");
+        Move(original, "cold", "serve");
+        var served = Assert.Single(Line(original, "cold").Completions);
+        Assert.Equal("served", served.Status);
+        Assert.Equal(_clock.UtcNow.AddMinutes(5), served.ExpiresAt);
+
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(2);
+        var partialReturn = Snapshot(Order("a", "A", Dish("cold", "cold", 2)));
+        Assert.Equal(1, Line(partialReturn, "cold").Pending);
+        var returned = Assert.Single(Line(partialReturn, "cold").Completions, item => item.Status == "returned");
+        Assert.Equal(1, returned.Quantity);
+
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(3);
+        Assert.Equal(returned, Assert.Single(Line(partialReturn, "cold").Completions));
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(2);
+        Assert.Empty(Line(partialReturn, "cold").Completions);
+        Assert.Equal(1, Line(partialReturn, "cold").Served);
+    }
+
+    [Fact]
+    public void ReturnedLineRemainsBrieflyWithoutBlockingHotAndSettlementDoesNotCreateReturns()
+    {
+        var original = Snapshot(Order("a", "A", Dish("cold", "cold"), Dish("hot")));
+        Assert.False(Line(original, "hot").CanServe);
+        var returned = Snapshot(Order("a", "A", Dish("hot")));
+        Assert.True(Line(returned, "hot").CanServe);
+        Assert.Equal("returned", Assert.Single(Line(returned, "cold").Completions).Status);
+        var settled = Snapshot();
+        Assert.Equal("returned", Assert.Single(Line(settled, "cold").Completions).Status);
+        Assert.DoesNotContain(_board.View(settled).Orders.SelectMany(order => order.Dishes), line => line.Dish.Key == "hot");
+
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(5);
+        Assert.Empty(_board.View(returned).Orders.SelectMany(order => order.Dishes).Where(line => line.Dish.Key == "cold"));
+    }
+
+    [Fact]
+    public void SingleTapAndRollbackMoveOneHotPortionWithoutMovingTheRestOfItsBatch()
+    {
+        var snapshot = Snapshot(Order("a", "A", Dish("a", quantity: 2)), Order("b", "B", Dish("b")));
+        Assert.Null(Step(snapshot, "a", "pending"));
+        Assert.Equal(1, Line(snapshot, "a").Pending);
+        Assert.Equal(1, Line(snapshot, "a").Prepared);
+        Assert.Null(Step(snapshot, "b", "pending"));
+        Assert.Null(_board.Batch(snapshot, new(Guid.NewGuid(), [Portion(snapshot, "a"), Portion(snapshot, "b")])));
+        Assert.Null(Step(snapshot, "a", "cooking"));
+        Assert.Equal(1, Line(snapshot, "a").Ready);
+        Assert.Equal(1, Line(snapshot, "b").Cooking);
+
+        Assert.Null(Step(snapshot, "a", "ready"));
+        Assert.Single(Line(snapshot, "a").Completions);
+        Assert.Null(Step(snapshot, "a", "served", reverse: true));
+        Assert.Empty(Line(snapshot, "a").Completions);
+        Assert.Equal(1, Line(snapshot, "a").Ready);
+        Assert.Null(Step(snapshot, "a", "ready", reverse: true));
+        Assert.Null(Step(snapshot, "a", "cooking", reverse: true));
+        Assert.Null(Step(snapshot, "a", "prepared", reverse: true));
+        Assert.Equal(2, Line(snapshot, "a").Pending);
+        Assert.Equal(1, Assert.Single(_board.View(snapshot).Batches).Portions.Count);
+        Assert.NotNull(Step(snapshot, "a", "pending", reverse: true));
+    }
+
+    [Fact]
+    public void ColdTapSkipsCookingAndHotTapStillWaitsForColdServing()
+    {
+        var snapshot = Snapshot(Order("a", "A", Dish("cold", "cold"), Dish("hot")));
+        Assert.Null(Step(snapshot, "hot", "pending"));
+        Assert.Null(Step(snapshot, "hot", "prepared"));
+        Assert.Null(Step(snapshot, "hot", "cooking"));
+        Assert.NotNull(Step(snapshot, "hot", "ready"));
+        Assert.Null(Step(snapshot, "cold", "pending"));
+        Assert.Null(Step(snapshot, "cold", "prepared"));
+        Assert.Equal(1, Line(snapshot, "cold").Ready);
+        Assert.Null(Step(snapshot, "cold", "ready", reverse: true));
+        Assert.Equal(1, Line(snapshot, "cold").Prepared);
+        Assert.NotNull(Step(snapshot, "cold", "returned", reverse: true));
+    }
+
+    [Fact]
+    public void IncompatibleBatchDoesNotPartiallyStart()
+    {
+        var snapshot = Snapshot(Order("one", "A", Dish("a")),
+            Order("two", "B", Dish("b") with { MatchKey = "different" }));
+        Move(snapshot, "a", "prepare");
+        Move(snapshot, "b", "prepare");
+        Assert.NotNull(_board.Batch(snapshot, new(Guid.NewGuid(), [Portion(snapshot, "a"), Portion(snapshot, "b")])));
+        Assert.Equal(1, Line(snapshot, "a").Prepared);
+        Assert.Empty(_board.View(snapshot).Batches);
+    }
+
+    [Fact]
+    public async Task SnapshotFiltersOrderAndReturnStatusesAndOmitsPaymentFields()
+    {
+        using var http = new HttpClient(new CollectorStub());
+        var collector = new MeituanCollectorTriggerClient(http, () => new() { url = "http://collector.example", token = "fixture" });
+        var source = new KdsSnapshotSource(collector, new ConfigurationBuilder().Build());
+        var snapshot = await source.ReadAsync(CancellationToken.None);
+        var order = Assert.Single(snapshot.Orders);
+        var dishes = order.Dishes;
+        Assert.Equal(1700000037456, order.OpenedAt?.ToUnixTimeMilliseconds());
+        Assert.Equal("ready", snapshot.State);
+        var dish = Assert.Single(dishes);
+        Assert.Equal("凉菜", dish.Category);
+        Assert.Equal(2, dish.Quantity);
+        Assert.True(dish.IsGift);
+        Assert.Equal("", dish.Note);
+        var payload = JsonSerializer.Serialize(snapshot);
+        Assert.DoesNotContain("支付", payload);
+        Assert.DoesNotContain("13800000001", payload);
+        Assert.DoesNotContain("internal-order", payload);
+    }
+
+    [Fact]
+    public async Task AddedQuantityAndEditedKitchenNotesKeepExistingProgress()
+    {
+        using var first = new HttpClient(new CollectorStub("少盐", 2));
+        using var later = new HttpClient(new CollectorStub("不要葱", 3));
+        var original = await Read(first);
+        var updated = await Read(later);
+        var firstDish = Assert.Single(Assert.Single(original.Orders).Dishes);
+        var changedDish = Assert.Single(Assert.Single(updated.Orders).Dishes);
+        Assert.Equal(firstDish.Key, changedDish.Key);
+        Assert.NotEqual(firstDish.MatchKey, changedDish.MatchKey);
+        Move(original, firstDish.Key, "prepare");
+        var line = Line(updated, changedDish.Key);
+        Assert.Equal(2, line.Pending);
+        Assert.Equal(1, line.Prepared);
+        Assert.Empty(line.Completions);
+
+        static Task<KdsSnapshot> Read(HttpClient http)
+        {
+            var collector = new MeituanCollectorTriggerClient(http, () => new() { url = "http://collector.example", token = "fixture" });
+            return new KdsSnapshotSource(collector, new ConfigurationBuilder().Build()).ReadAsync(CancellationToken.None);
+        }
+    }
+
+    sealed class CollectorStub(string remark = "电话13800000001", int count = 2) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var payload = $$$"""
+                {"ok":true,"last_round_ok":true,"last_successful_round_at":"{{{DateTimeOffset.UtcNow:O}}}","orders":[
+                  {"order_no":"internal-order","table_no":"A","detail":{"orderBase":{"status":200,"orderTime":1700000037456,"comment":"支付"},
+                    "itemList":[{"itemNo":"1","name":"黄瓜","cateName":"凉菜","count":{{{count}}},"comment":{{{JsonSerializer.Serialize(remark)}}},"present":1},
+                    {"itemNo":"2","name":"退菜","count":1,"retreat":true}]}},
+                  {"order_no":"closed","table_no":"B","detail":{"orderBase":{"status":300},
+                    "itemList":[{"itemNo":"3","name":"已结账","count":1}]}}
+                ]}
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(payload, Encoding.UTF8, "application/json") });
+        }
+    }
+
+    KdsSnapshot Snapshot(params KdsOrder[] orders) => new("ready", _captured, orders);
+    static KdsOrder Order(string key, string table, params KdsDish[] dishes) => new(key, table, null, dishes);
+    static KdsDish Dish(string key, string station = "cook", decimal quantity = 1) =>
+        new(key, station == "cold" ? "cold" : "rice", key, "", "", "份", quantity, "", "", false, station);
+    KdsDishView Line(KdsSnapshot snapshot, string key) =>
+        _board.View(snapshot).Orders.SelectMany(order => order.Dishes).Single(line => line.Dish.Key == key);
+    KdsPortion Portion(KdsSnapshot snapshot, string key, decimal quantity = 1) => new(key, quantity, Line(snapshot, key).Version);
+    string? Step(KdsSnapshot snapshot, string key, string stage, bool reverse = false) =>
+        _board.Move(snapshot, new(Guid.NewGuid(), reverse ? "rollback" : "advance", Portion(snapshot, key), stage));
+    void Move(KdsSnapshot snapshot, string key, string action, decimal quantity = 1) =>
+        Assert.Null(_board.Move(snapshot, new(Guid.NewGuid(), action, Portion(snapshot, key, quantity))));
+
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        if (Directory.Exists(_directory)) Directory.Delete(_directory, true);
+    }
+}

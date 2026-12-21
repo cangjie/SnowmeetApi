@@ -22,6 +22,10 @@ namespace SnowmeetApi.Services.Fnb
 
         public sealed class MeituanDishView
         {
+            internal string ItemNumber { get; set; } = "";
+            internal string ProductKey { get; set; } = "";
+            internal bool CollectorRetreat { get; set; }
+            internal bool CollectorPresent { get; set; }
             public string name { get; set; } = "";
             public string specs { get; set; } = "";
             public string attrsText { get; set; } = "";
@@ -89,6 +93,7 @@ namespace SnowmeetApi.Services.Fnb
             public decimal payed { get; set; }
             public string payTypeNames { get; set; } = "";
             public string comment { get; set; } = "";
+            internal DateTimeOffset? CollectorOpenedAt { get; set; }
             public string? orderTime { get; set; }
             public string? checkoutTime { get; set; }
             public int currentVersion { get; set; } = 1;
@@ -207,6 +212,11 @@ namespace SnowmeetApi.Services.Fnb
                     string category = ResolveCategory(item);
                     dishes.Add(new MeituanDishView
                     {
+                        ItemNumber = itemNo,
+                        ProductKey = ReadString(item, "skuId").Trim() is { Length: > 0 } sku
+                            ? sku : ReadString(item, "spuId").Trim(),
+                        CollectorRetreat = ReadBool(item, "retreat") || ReadInt(item, "retreat") == 1,
+                        CollectorPresent = ReadBool(item, "present") || ReadInt(item, "present") == 1,
                         categoryName = category,
                         noRateDiscount = NoRateDiscountCategories.Contains(category),
                         name = name,
@@ -426,6 +436,7 @@ namespace SnowmeetApi.Services.Fnb
                     receivable = receivable,
                     payed = payed,
                     comment = hasOb ? ReadString(ob, "comment").Trim() : "",
+                    CollectorOpenedAt = hasOb ? EpochMsToBeijing(ReadLongNullable(ob, "orderTime")) : null,
                     orderTime = hasOb ? EpochMsToBeijingString(ReadLongNullable(ob, "orderTime")) : null,
                     checkoutTime = hasOb ? EpochMsToBeijingString(ReadLongNullable(ob, "checkoutTime")) : null,
                     currentVersion = ReadInt(item, "version") is int v and > 0 ? v : 1,
@@ -574,19 +585,13 @@ namespace SnowmeetApi.Services.Fnb
 
         static decimal FenToYuan(decimal fen) => decimal.Round(fen / 100m, 2);
 
-        static string? EpochMsToBeijingString(long? ms)
+        static string? EpochMsToBeijingString(long? ms) =>
+            EpochMsToBeijing(ms)?.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+
+        static DateTimeOffset? EpochMsToBeijing(long? ms)
         {
-            if (!ms.HasValue || ms.Value <= 0) return null;
-            try
-            {
-                return DateTimeOffset.FromUnixTimeMilliseconds(ms.Value)
-                    .ToOffset(TimeSpan.FromHours(8))
-                    .ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-            }
-            catch
-            {
-                return null;
-            }
+            if (ms is not > 0 or > 253402271999999L) return null;
+            return DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).ToOffset(TimeSpan.FromHours(8));
         }
 
         static string ReadString(JsonElement el, string prop)

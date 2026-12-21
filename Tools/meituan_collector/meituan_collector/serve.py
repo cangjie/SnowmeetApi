@@ -311,6 +311,8 @@ async def _one_round(session: BrowserSession, main, orders: OrderCollector, stat
         summary = _round_summary(round_result, warnings, ok=not warnings)
         if trigger is not None:
             trigger.last_round = summary
+            if summary.get("ok") and round_result is not None:
+                trigger.last_successful_round_at = datetime.now(dish_out_stock.BEIJING).isoformat(timespec="seconds")
         return summary
     except NeedLogin:
         log.warning("美团管家登录已失效，等人在浏览器窗口里重新登录。")

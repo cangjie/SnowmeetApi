@@ -136,6 +136,7 @@ class TriggerServer:
         self.waiting_login = False
         self.backfill_pending = 0
         self.last_round: dict[str, Any] | None = None
+        self.last_successful_round_at: str | None = None
         self.last_trigger: dict[str, Any] | None = None
         self.last_dish_out_stock: dict[str, Any] | None = None
         self.last_dish_out_stock_realtime: dict[str, Any] | None = None
@@ -363,6 +364,8 @@ class TriggerServer:
                     "normalized_table": _normalize_table(table_raw),
                     "fetched_at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
                     "last_round_at": (self.last_round or {}).get("at"),
+                    "last_round_ok": (self.last_round or {}).get("ok", False),
+                    "last_successful_round_at": self.last_successful_round_at,
                     "round_running": self.round_running,
                     "waiting_login": self.waiting_login,
                     "orders": orders,

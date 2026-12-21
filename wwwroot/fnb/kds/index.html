@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#161b18">
+  <title>后厨工作台</title>
+  <link rel="stylesheet" href="kds.css?v=matrix3">
+  <script src="kds.js?v=matrix3" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <a href="./index.html" class="brand" aria-label="后厨工作台首页">
+      <span class="brand-icon" aria-hidden="true">灶</span>
+      <h1>后厨工作台</h1>
+    </a>
+    <div class="connection" id="connection" role="status">正在连接美团</div>
+    <button type="button" class="refresh" id="refresh">刷新</button>
+  </header>
+  <main>
+    <div class="overview">
+      <h2>菜品 × 桌台</h2>
+      <span id="summary"></span>
+    </div>
+    <div class="legend" id="legend" aria-label="出品状态颜色"></div>
+    <p class="gesture-hint">点击推进一份，长按确认回退。合锅从菜品行发起。</p>
+    <div id="notice" class="notice" role="alert" hidden></div>
+    <section id="board" class="matrix-wrap" aria-label="菜品桌台矩阵" tabindex="0"></section>
+  </main>
+  <dialog id="actions" aria-labelledby="action-title">
+    <div class="dialog-heading">
+      <h2 id="action-title"></h2>
+      <form method="dialog"><button type="submit" class="refresh">关闭</button></form>
+    </div>
+    <div id="action-notice" class="notice" role="alert" hidden></div>
+    <div id="action-body"></div>
+  </dialog>
+</body>
+</html>

@@ -95,6 +95,10 @@ namespace SnowmeetApi
             services.AddSingleton(sp => SnowmeetApi.Services.Fnb.MeituanCollectorMonitor.Create(
                 sp.GetRequiredService<IServiceScopeFactory>()));
             services.AddSingleton<SnowmeetApi.Services.Fnb.MeituanCollectorTriggerClient>();
+            services.AddSingleton<SnowmeetApi.Services.Fnb.Kds.KdsSnapshotSource>();
+            services.AddSingleton<SnowmeetApi.Services.Fnb.Kds.IKdsStateStore>(
+                _ => new SnowmeetApi.Services.Fnb.Kds.SqlServerKdsStateStore(conStr));
+            services.AddSingleton<SnowmeetApi.Services.Fnb.Kds.KdsBoardService>();
             services.AddScoped<SnowmeetApi.Services.Fnb.MeituanOrderSyncService>();
             services.AddScoped<SnowmeetApi.Services.Fnb.MeituanDishOutStockSyncService>();
             services.AddScoped<SnowmeetApi.Services.Fnb.MeituanDishStockService>();

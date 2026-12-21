@@ -1,0 +1,309 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+
+namespace SnowmeetApi.Services.Fnb.Kds;
+
+public sealed record KdsDishView(KdsDish Dish, decimal Pending, decimal Prepared, decimal Cooking, decimal Ready,
+    decimal Served, int Version, bool CanServe, IReadOnlyList<KdsCompletion> Completions);
+public sealed record KdsOrderView(string Key, string TableNo, DateTimeOffset? OpenedAt, IReadOnlyList<KdsDishView> Dishes);
+public sealed record KdsBatchPortion(string DishKey, string TableNo, decimal Quantity);
+public sealed record KdsBatchView(Guid Id, string Name, string Unit, IReadOnlyList<KdsBatchPortion> Portions);
+public sealed record KdsBoard(string State, DateTimeOffset? LastSuccessfulCollectionAt,
+    IReadOnlyList<KdsOrderView> Orders, IReadOnlyList<KdsBatchView> Batches);
+public sealed record KdsPortion(string DishKey, decimal Quantity, int Version);
+public sealed record KdsDishCommand(Guid RequestId, string Action, KdsPortion Portion, string? Stage = null);
+public sealed record KdsBatchCommand(Guid RequestId, IReadOnlyList<KdsPortion>? Portions = null, Guid? BatchId = null);
+
+public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = null)
+{
+    static readonly TimeSpan CompletionRetention = TimeSpan.FromMinutes(5);
+    readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
+    sealed record Line(KdsOrder Order, KdsDish Dish, KdsDishProgress Progress);
+
+    public KdsBoard View(KdsSnapshot snapshot) => store.Update(state =>
+    {
+        var now = _clock.GetUtcNow();
+        var fresh = snapshot.State == "ready" && snapshot.LastSuccessfulCollectionAt >= (state.LastSnapshotAt ?? DateTimeOffset.MinValue);
+        var lines = ReadLines(state, snapshot, fresh, now);
+        if (fresh) Cleanup(state, snapshot.LastSuccessfulCollectionAt!.Value);
+        var currentKeys = lines.Select(line => line.Dish.Key).ToHashSet();
+        var visible = lines.Select(line => (OrderKey: line.Order.Key, line.Order.TableNo, line.Order.OpenedAt,
+                Dish: ToView(line.Dish, line.Progress, CanServe(line, lines), now)))
+            .Concat(state.Dishes.Values
+                .Where(progress => progress.LineInfo != null && !currentKeys.Contains(progress.LineInfo.Dish.Key) &&
+                    progress.Completions.Any(completion => completion.ExpiresAt > now))
+                .Select(progress =>
+                {
+                    var info = progress.LineInfo!;
+                    return (info.OrderKey, info.TableNo, info.OpenedAt,
+                        Dish: new KdsDishView(info.Dish, 0, 0, 0, 0, progress.Served, progress.Version, false,
+                            progress.Completions.Where(completion => completion.ExpiresAt > now).ToArray()));
+                }));
+        var orders = visible.Where(item => item.Dish.Pending + item.Dish.Prepared + item.Dish.Cooking + item.Dish.Ready > 0 ||
+                item.Dish.Completions.Count > 0)
+            .GroupBy(item => (item.OrderKey, item.TableNo, item.OpenedAt))
+            .OrderBy(group => group.Key.OpenedAt ?? DateTimeOffset.MaxValue)
+            .Select(group => new KdsOrderView(group.Key.OrderKey, group.Key.TableNo, group.Key.OpenedAt,
+                group.Select(item => item.Dish).ToArray())).ToArray();
+        var batches = lines.SelectMany(line => line.Progress.Cooking.Select(batch => (line, batch)))
+            .GroupBy(entry => entry.batch.Key)
+            .Select(entries => new KdsBatchView(entries.Key, entries.First().line.Dish.Name,
+                entries.First().line.Dish.Unit, entries.Select(entry => new KdsBatchPortion(
+                    entry.line.Dish.Key, entry.line.Order.TableNo, entry.batch.Value)).ToArray())).ToArray();
+        return new KdsBoard(fresh ? "ready" : snapshot.State == "unavailable" ? "unavailable" : "stale",
+            snapshot.LastSuccessfulCollectionAt, orders, batches);
+    });
+
+    public string? Move(KdsSnapshot snapshot, KdsDishCommand command) =>
+        Apply(snapshot, command.RequestId, command, lines =>
+        {
+            var line = FindPortion(lines, command.Portion);
+            if (line == null) return "菜品或数量已变化，请刷新后再操作";
+            var progress = line.Progress;
+            var quantity = command.Portion.Quantity;
+            switch (command.Action)
+            {
+                case "advance":
+                case "rollback":
+                    var error = Step(line, lines, command, quantity);
+                    if (error != null) return error;
+                    break;
+                case "prepare" when progress.Pending >= quantity:
+                    progress.Pending -= quantity;
+                    progress.Prepared += quantity;
+                    break;
+                case "ready" when (line.Dish.Station is "cold" or "direct") && progress.Prepared >= quantity:
+                    progress.Prepared -= quantity;
+                    progress.Ready += quantity;
+                    break;
+                case "serve" when progress.Ready >= quantity:
+                    if (!CanServe(line, lines)) return "请先确认这桌凉菜已上齐";
+                    progress.Ready -= quantity;
+                    progress.Served += quantity;
+                    AddCompletion(progress, "served", quantity, _clock.GetUtcNow());
+                    break;
+                default:
+                    return "当前状态不支持此操作";
+            }
+            progress.Version++;
+            return null;
+        });
+
+    string? Step(Line line, Line[] lines, KdsDishCommand command, decimal quantity)
+    {
+        var progress = line.Progress;
+        var isCooked = line.Dish.Station == "cook";
+        var isDirect = line.Dish.Station is "cold" or "direct";
+        var forward = command.Action == "advance";
+        switch (command.Stage, forward)
+        {
+            case ("pending", true) when progress.Pending >= quantity:
+                progress.Pending -= quantity;
+                progress.Prepared += quantity;
+                break;
+            case ("prepared", true) when progress.Prepared >= quantity && (isCooked || isDirect):
+                progress.Prepared -= quantity;
+                if (isCooked) progress.Cooking.Add(command.RequestId, quantity);
+                else progress.Ready += quantity;
+                break;
+            case ("cooking", true) when isCooked && progress.Cooking.Values.Sum() >= quantity:
+                RemoveCooking(progress, quantity);
+                progress.Ready += quantity;
+                break;
+            case ("ready", true) when progress.Ready >= quantity:
+                if (!CanServe(line, lines)) return "请先确认这桌凉菜已上齐";
+                progress.Ready -= quantity;
+                progress.Served += quantity;
+                AddCompletion(progress, "served", quantity, _clock.GetUtcNow());
+                break;
+            case ("prepared", false) when progress.Prepared >= quantity:
+                progress.Prepared -= quantity;
+                progress.Pending += quantity;
+                break;
+            case ("cooking", false) when isCooked && progress.Cooking.Values.Sum() >= quantity:
+                RemoveCooking(progress, quantity);
+                progress.Prepared += quantity;
+                break;
+            case ("ready", false) when progress.Ready >= quantity && (isCooked || isDirect):
+                progress.Ready -= quantity;
+                if (isCooked) progress.Cooking.Add(command.RequestId, quantity);
+                else progress.Prepared += quantity;
+                break;
+            case ("served", false) when progress.Served >= quantity:
+                var now = _clock.GetUtcNow();
+                if (progress.Completions.Where(item => item.Status == "served" && item.ExpiresAt > now)
+                    .Sum(item => item.Quantity) < quantity)
+                    return "已超出上菜回退时限";
+                RemoveServedCompletions(progress, quantity, now);
+                progress.Served -= quantity;
+                progress.Ready += quantity;
+                break;
+            default:
+                return "当前状态无法推进或回退";
+        }
+        return null;
+    }
+
+    static void RemoveCooking(KdsDishProgress progress, decimal quantity)
+    {
+        foreach (var id in progress.Cooking.Keys.ToArray())
+        {
+            var removed = Math.Min(quantity, progress.Cooking[id]);
+            progress.Cooking[id] -= removed;
+            if (progress.Cooking[id] == 0) progress.Cooking.Remove(id);
+            quantity -= removed;
+            if (quantity == 0) break;
+        }
+    }
+
+    public string? Batch(KdsSnapshot snapshot, KdsBatchCommand command) =>
+        Apply(snapshot, command.RequestId, command, lines =>
+        {
+            if (command.BatchId is { } batchId)
+            {
+                if (command.Portions != null) return "一次只能开炒或出锅";
+                var cooking = lines.Where(line => line.Progress.Cooking.ContainsKey(batchId)).ToArray();
+                if (cooking.Length == 0) return "这锅已完成或所选菜品已退单";
+                foreach (var line in cooking)
+                {
+                    line.Progress.Cooking.Remove(batchId, out var quantity);
+                    line.Progress.Ready += quantity;
+                    line.Progress.Version++;
+                }
+                return null;
+            }
+
+            var portions = command.Portions;
+            if (portions == null || portions.Count == 0 ||
+                portions.Select(portion => portion.DishKey).Distinct().Count() != portions.Count)
+                return "请为每条菜品选择一次份数";
+            var selected = portions.Select(portion => (Portion: portion, Line: FindPortion(lines, portion))).ToArray();
+            var matchKey = selected[0].Line?.Dish.MatchKey;
+            if (selected.Any(entry => entry.Line == null || entry.Line.Dish.Station != "cook" ||
+                entry.Line.Dish.MatchKey != matchKey || entry.Line.Progress.Prepared < entry.Portion.Quantity))
+                return "规格或已配菜份数已变化，请重新选锅";
+            foreach (var (portion, line) in selected)
+            {
+                line!.Progress.Prepared -= portion.Quantity;
+                line.Progress.Cooking.Add(command.RequestId, portion.Quantity);
+                line.Progress.Version++;
+            }
+            return null;
+        });
+
+    string? Apply<T>(KdsSnapshot snapshot, Guid requestId, T command, Func<Line[], string?> action)
+    {
+        if (requestId == Guid.Empty) return "缺少操作编号";
+        return store.Update(state =>
+        {
+            var payload = JsonSerializer.Serialize(command);
+            if (state.Receipts.TryGetValue(requestId, out var receipt))
+                return receipt.Payload == payload ? null : "操作编号已使用，请刷新后重试";
+            if (snapshot.State != "ready" || snapshot.LastSuccessfulCollectionAt is not { } capturedAt ||
+                capturedAt < state.LastSnapshotAt)
+                return "美团数据未更新，请等采集恢复";
+            var lines = ReadLines(state, snapshot, true, _clock.GetUtcNow());
+            var error = action(lines);
+            if (error == null) state.Receipts[requestId] = new(payload, DateTimeOffset.UtcNow);
+            Cleanup(state, capturedAt);
+            return error;
+        });
+    }
+
+    static Line? FindPortion(Line[] lines, KdsPortion portion) => portion.Quantity <= 0 ? null :
+        lines.FirstOrDefault(line => line.Dish.Key == portion.DishKey && line.Progress.Version == portion.Version);
+
+    static bool CanServe(Line line, Line[] lines)
+    {
+        if (line.Dish.Station is "cold" or "direct") return true;
+        if (line.Dish.Station != "cook" || string.IsNullOrWhiteSpace(line.Order.TableNo)) return false;
+        return !lines.Any(other => other.Order.TableNo == line.Order.TableNo &&
+            (other.Dish.Station is "cold" or "unknown") && other.Progress.Served < other.Dish.Quantity);
+    }
+
+    static KdsDishView ToView(KdsDish dish, KdsDishProgress progress, bool canServe, DateTimeOffset now) =>
+        new(dish, progress.Pending, progress.Prepared, progress.Cooking.Values.Sum(), progress.Ready,
+            progress.Served, progress.Version, canServe,
+            progress.Completions.Where(completion => completion.ExpiresAt > now).ToArray());
+
+    static void AddCompletion(KdsDishProgress progress, string status, decimal quantity, DateTimeOffset now) =>
+        progress.Completions.Add(new(status, quantity, now + CompletionRetention));
+
+    static void Reconcile(KdsDishProgress progress, decimal quantity, DateTimeOffset now)
+    {
+        var returned = progress.Total - quantity;
+        var servedBefore = progress.Served;
+        progress.Reconcile(quantity);
+        progress.Version++;
+        if (returned <= 0) return;
+
+        RemoveServedCompletions(progress, servedBefore - progress.Served, now);
+        AddCompletion(progress, "returned", returned, now);
+    }
+
+    static void RemoveServedCompletions(KdsDishProgress progress, decimal quantity, DateTimeOffset now)
+    {
+        for (var i = progress.Completions.Count - 1; i >= 0 && quantity > 0; i--)
+        {
+            var completion = progress.Completions[i];
+            if (completion.Status != "served" || completion.ExpiresAt <= now) continue;
+            var removed = Math.Min(quantity, completion.Quantity);
+            quantity -= removed;
+            if (removed == completion.Quantity) progress.Completions.RemoveAt(i);
+            else progress.Completions[i] = completion with { Quantity = completion.Quantity - removed };
+        }
+    }
+
+    static Line[] ReadLines(KdsProgressState state, KdsSnapshot snapshot, bool fresh, DateTimeOffset now)
+    {
+        var lines = new List<Line>();
+        var seenAt = snapshot.LastSuccessfulCollectionAt ?? DateTimeOffset.MinValue;
+        foreach (var order in snapshot.Orders)
+        {
+            foreach (var dish in order.Dishes)
+            {
+                if (!state.Dishes.TryGetValue(dish.Key, out var progress))
+                {
+                    if (fresh && dish.PreviewKey is { } previous && state.Dishes.Remove(previous, out var saved))
+                        progress = saved;
+                    else
+                        progress = new KdsDishProgress { Pending = dish.Quantity, LastSeen = seenAt };
+                    if (fresh) state.Dishes.Add(dish.Key, progress);
+                }
+                if (fresh)
+                {
+                    if (progress.Total != dish.Quantity) Reconcile(progress, dish.Quantity, now);
+                    progress.LastSeen = seenAt;
+                    progress.LineInfo = new(order.Key, order.TableNo, order.OpenedAt, dish);
+                }
+                lines.Add(new Line(order, dish, progress));
+            }
+        }
+        if (fresh)
+        {
+            var activeOrders = snapshot.Orders.Select(order => order.Key).ToHashSet();
+            var currentKeys = lines.Select(line => line.Dish.Key).ToHashSet();
+            foreach (var (key, progress) in state.Dishes)
+            {
+                progress.Completions.RemoveAll(completion => completion.ExpiresAt <= now);
+                // Disappearing orders may be settled. A disappearing line within an active order is a return.
+                if (progress.LineInfo != null && activeOrders.Contains(progress.LineInfo.OrderKey) &&
+                    !currentKeys.Contains(key) && progress.Total > 0)
+                    Reconcile(progress, 0, now);
+            }
+            state.LastSnapshotAt = seenAt;
+        }
+        return lines.ToArray();
+    }
+
+    static void Cleanup(KdsProgressState state, DateTimeOffset seenAt)
+    {
+        foreach (var key in state.Dishes.Where(entry => entry.Value.LastSeen < seenAt.AddDays(-7)).Select(entry => entry.Key).ToArray())
+            state.Dishes.Remove(key);
+        foreach (var key in state.Receipts.Where(entry => entry.Value.At < seenAt.AddDays(-1)).Select(entry => entry.Key).ToArray())
+            state.Receipts.Remove(key);
+    }
+}

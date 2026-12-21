@@ -1,0 +1,436 @@
+"use strict";
+
+const board = document.querySelector("#board");
+const connection = document.querySelector("#connection");
+const notice = document.querySelector("#notice");
+const dialog = document.querySelector("#actions");
+const actionBody = document.querySelector("#action-body");
+const actionNotice = document.querySelector("#action-notice");
+const time = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit"
+});
+const tableSort = new Intl.Collator("zh-CN", { numeric: true });
+const stages = [
+  ["pending", "待配菜"], ["prepared", "已配菜"], ["cooking", "炒制中"],
+  ["ready", "已出菜"], ["served", "已上菜"], ["returned", "已退菜"]
+];
+let snapshot;
+let state = "loading";
+let preview = false;
+let busy = false;
+let request;
+let timer;
+let lastRender;
+let nextExpiry = Infinity;
+let selection;
+let model = { tables: [], dishes: [] };
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function button(text, handler, className = "action", disabled = busy || state !== "ready") {
+  const node = element("button", className, text);
+  node.type = "button";
+  node.disabled = disabled;
+  node.addEventListener("click", handler);
+  return node;
+}
+
+function field(max, label) {
+  const input = element("input", "qty");
+  Object.assign(input, {
+    type: "number", inputMode: "decimal", min: "0", max: String(max), step: "any",
+    value: String(max), disabled: busy || state !== "ready"
+  });
+  input.setAttribute("aria-label", label);
+  return input;
+}
+
+function showNotice(text = "") {
+  const target = dialog.open ? actionNotice : notice;
+  target.textContent = text;
+  target.hidden = !text;
+}
+
+function details(dish) {
+  return [dish.specs, dish.attributes, dish.note].filter(Boolean).join(" · ");
+}
+
+function badge(stage, text) {
+  return element("span", `stage ${stage}`, text);
+}
+
+function waitTime(openedAt) {
+  const node = element("time", "wait-time");
+  if (openedAt) {
+    node.dateTime = openedAt;
+    node.title = `开单 ${time.format(new Date(openedAt))}`;
+  }
+  return node;
+}
+
+function tick() {
+  const now = Date.now();
+  if (now >= nextExpiry) {
+    lastRender = null;
+    render();
+    return;
+  }
+  for (const node of document.querySelectorAll(".wait-time")) {
+    const opened = Date.parse(node.dateTime);
+    const minutes = Math.max(0, Math.floor((now - opened) / 60000));
+    const label = !Number.isFinite(opened) ? "开单时间未知" :
+      minutes < 1 ? "已等 <1 分钟" : `已等 ${minutes} 分钟`;
+    if (node.textContent !== label) node.textContent = label;
+  }
+}
+
+function buildModel() {
+  const tables = new Map();
+  const dishes = new Map();
+  const now = Date.now();
+  nextExpiry = Infinity;
+  for (const order of snapshot?.orders || []) {
+    if (!order.dishes.length) continue;
+    const tableKey = order.tableNo || order.key;
+    const table = tables.get(tableKey) || { key: tableKey, label: order.tableNo || "桌台待确认" };
+    for (const source of order.dishes) {
+      const line = { ...source, served: 0, returned: 0 };
+      for (const completion of source.completions || []) {
+        const expiry = Date.parse(completion.expiresAt);
+        if (!(expiry > now) || !["served", "returned"].includes(completion.status)) continue;
+        nextExpiry = Math.min(nextExpiry, expiry);
+        line[completion.status] += completion.quantity;
+      }
+      if (stages.every(([stage]) => line[stage] <= 0)) continue;
+      tables.set(tableKey, table);
+      const key = line.dish.matchKey;
+      const row = dishes.get(key) || { key, dish: line.dish, cells: new Map(), entries: [] };
+      const entry = { order, table, line };
+      const cell = row.cells.get(tableKey) || [];
+      cell.push(entry);
+      row.cells.set(tableKey, cell);
+      row.entries.push(entry);
+      dishes.set(key, row);
+    }
+  }
+  return {
+    tables: [...tables.values()].sort((a, b) => tableSort.compare(a.label, b.label)),
+    dishes: [...dishes.values()].sort((a, b) =>
+      Number(b.dish.station === "cold") - Number(a.dish.station === "cold"))
+  };
+}
+
+function totals(entries) {
+  return stages.map(([key, label]) => [key, label, entries.reduce((sum, { line }) => sum + line[key], 0)])
+    .filter(([, , count]) => count > 0);
+}
+
+function earliest(entries) {
+  return entries.map(({ order }) => order.openedAt).filter(Boolean)
+    .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+}
+
+function dishStep(entries, stage, reverse) {
+  if (busy || state !== "ready") return;
+  const entry = entries.find(({ line }) => line[stage] > 0 &&
+    (reverse || stage !== "ready" || line.canServe)) || entries.find(({ line }) => line[stage] > 0);
+  if (!entry) return;
+  const { line, table } = entry;
+  if (stage === "returned") return showNotice("已退菜由美团更新。");
+  if (reverse && stage === "pending") return showNotice("待配菜已经是第一个状态。");
+  if (!reverse && stage === "served") return showNotice("这份菜已上桌，长按可以回退。");
+  if (!reverse && stage === "ready" && !line.canServe) return showNotice("请先确认这桌凉菜已上齐。");
+  if (stage === "prepared" && !reverse && line.dish.station === "unknown")
+    return showNotice("请先确认这道菜的分类。");
+
+  const item = portion(line, Math.min(1, line[stage]));
+  if (!reverse) {
+    post("DishProgress", { action: "advance", stage, portion: item });
+    return;
+  }
+
+  const previous = {
+    prepared: "待配菜", cooking: "已配菜", ready: line.dish.station === "cook" ? "炒制中" : "已配菜",
+    served: "已出菜"
+  };
+  selection = { undo: true, label: `${table.label} · ${line.dish.name}`, stage,
+    previous: previous[stage], portion: item };
+  actionNotice.hidden = true;
+  renderActions();
+  dialog.showModal();
+}
+
+function bindGestures(node, entries, defaultStage) {
+  let hold;
+  let origin;
+  let ignoreClick = false;
+  const chooseStage = event => event.target.closest("[data-stage]")?.dataset.stage || defaultStage;
+  const cancelHold = () => { clearTimeout(hold); hold = undefined; origin = undefined; };
+
+  node.addEventListener("pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    cancelHold();
+    ignoreClick = false;
+    origin = { x: event.clientX, y: event.clientY };
+    const stage = chooseStage(event);
+    hold = setTimeout(() => {
+      ignoreClick = true;
+      cancelHold();
+      dishStep(entries, stage, true);
+    }, 550);
+  });
+  node.addEventListener("pointermove", event => {
+    if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 10) {
+      ignoreClick = true;
+      cancelHold();
+    }
+  });
+  for (const type of ["pointerup", "pointercancel", "pointerleave"]) node.addEventListener(type, cancelHold);
+  node.addEventListener("click", event => {
+    if (ignoreClick) {
+      ignoreClick = false;
+      if (event.detail !== 0) return;
+    }
+    dishStep(entries, chooseStage(event), false);
+  });
+  node.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    if (ignoreClick) return;
+    cancelHold();
+    ignoreClick = true;
+    dishStep(entries, chooseStage(event), true);
+  });
+  node.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || !event.shiftKey) return;
+    event.preventDefault();
+    dishStep(entries, chooseStage(event), true);
+  });
+}
+
+function matrixCell(row, table) {
+  const entries = row.cells.get(table.key);
+  if (!entries) return element("td", "empty-cell", "—");
+  const cell = element("td", "filled-cell");
+  const counts = totals(entries);
+  const pending = entries.filter(({ line }) => line.pending + line.prepared + line.cooking + line.ready > 0);
+  const control = element("div", `cell-button tone-${counts[0][0]}`);
+  const defaultStage = counts.find(([key]) => !["served", "returned"].includes(key))?.[0] || counts[0][0];
+  control.append(waitTime(earliest(pending.length ? pending : entries)));
+  const labels = element("div", "cell-stages");
+  for (const [key, label, count] of counts) {
+    const target = element("button", `stage stage-control ${key}`, `${label} ${count}`);
+    target.type = "button";
+    target.disabled = busy || state !== "ready";
+    target.dataset.stage = key;
+    target.setAttribute("aria-label", `${table.label}，${row.dish.name}，${label} ${count}`);
+    labels.append(target);
+  }
+  control.append(labels);
+  if (entries.some(({ line }) => line.ready > 0 && !line.canServe && line.dish.station === "cook")) {
+    control.append(element("span", "cell-warning", "等凉菜"));
+  }
+  if (row.dish.station === "unknown") control.append(element("span", "cell-warning", "分类待确认"));
+  bindGestures(control, entries, defaultStage);
+  cell.append(control);
+  return cell;
+}
+
+function renderMatrix() {
+  const { tables, dishes } = model;
+  if (!dishes.length) {
+    const message = state === "loading" ? "正在读取未结算菜品…" : state === "ready"
+      ? "当前无未结算菜品" : "暂未取得订单，页面会自动重试。";
+    board.replaceChildren(element("p", "empty", message));
+    return;
+  }
+  const table = element("table", "matrix");
+  const header = element("tr");
+  const corner = element("th", "row-heading", "菜品 / 桌号");
+  corner.scope = "col";
+  header.append(corner);
+  for (const item of tables) {
+    const heading = element("th", "column-heading", item.label);
+    heading.scope = "col";
+    header.append(heading);
+  }
+  table.createTHead().append(header);
+  const body = table.createTBody();
+  for (const row of dishes) {
+    const tr = element("tr");
+    const heading = element("th", "row-heading");
+    heading.scope = "row";
+    heading.append(element("strong", "dish-name", row.dish.name));
+    const description = [row.dish.category, details(row.dish)].filter(Boolean).join(" · ");
+    if (description) heading.append(element("div", "detail", description));
+    const prepared = row.entries.reduce((sum, { line }) => sum + line.prepared, 0);
+    if (row.dish.station === "cook" && row.entries.some(({ line }) => line.prepared || line.cooking)) {
+      heading.append(button(prepared > 0 ? `炒制 · ${prepared}${row.dish.unit || "份"}已配` : "查看炒制",
+        () => openActions(row.key), "batch-link", false));
+    }
+    tr.append(heading, ...tables.map(item => matrixCell(row, item)));
+    body.append(tr);
+  }
+  board.replaceChildren(table);
+}
+
+function openActions(dishKey) {
+  selection = { dishKey };
+  notice.hidden = true;
+  actionNotice.hidden = true;
+  renderActions();
+  if (!dialog.open) dialog.showModal();
+}
+
+function portion(line, quantity) {
+  return { dishKey: line.dish.key, quantity, version: line.version };
+}
+
+function batchActions(row) {
+  const result = [];
+  const keys = new Set(row.entries.map(({ line }) => line.dish.key));
+  for (const batch of snapshot?.batches || []) {
+    if (!batch.portions.some(entry => keys.has(entry.dishKey))) continue;
+    const block = element("article", "action-block");
+    const header = element("div", "step-row");
+    header.append(badge("cooking", "炒制中"), button("出锅完成", () => post("CookBatch", { batchId: batch.id })));
+    block.append(header);
+    for (const entry of batch.portions) {
+      const line = element("div", "step-row");
+      line.append(element("strong", "", entry.tableNo || "桌台待确认"),
+        element("span", "", `${entry.quantity}${batch.unit || "份"}`));
+      block.append(line);
+    }
+    result.push(block);
+  }
+
+  const prepared = row.entries.filter(({ line }) => line.prepared > 0)
+    .sort((a, b) => Number(b.line.canServe) - Number(a.line.canServe));
+  if (prepared.length) {
+    const block = element("article", "action-block");
+    block.append(element("p", "batch-instruction", "选要下锅的份数，跳过的桌填 0。"));
+    const fields = prepared.map(({ table, line }) => {
+      const entry = element("div", "step-row");
+      const info = element("div");
+      info.append(element("strong", "", table.label),
+        element("p", "detail", `已配 ${line.prepared}${line.dish.unit || "份"} · ${line.canServe ? "可上热菜" : "凉菜未上齐"}`));
+      const input = field(line.prepared, `${table.label}下锅份数`);
+      entry.append(info, input);
+      block.append(entry);
+      return { line, input };
+    });
+    const footer = element("div", "batch-footer");
+    footer.append(button("按所选份数开炒", () => {
+      if (fields.some(({ line, input }) => !(input.valueAsNumber >= 0 && input.valueAsNumber <= line.prepared))) {
+        return showNotice("请输入有效份数。");
+      }
+      const portions = fields.filter(({ input }) => input.valueAsNumber > 0)
+        .map(({ line, input }) => portion(line, input.valueAsNumber));
+      if (!portions.length) return showNotice("至少选一份菜下锅。");
+      post("CookBatch", { portions });
+    }));
+    block.append(footer);
+    result.push(block);
+  }
+  return result;
+}
+
+function renderActions() {
+  if (!selection) return;
+  const title = document.querySelector("#action-title");
+  dialog.querySelector("form button").textContent = selection.undo ? "取消" : "关闭";
+  if (selection.undo) {
+    const current = selection;
+    title.textContent = "确认回退";
+    const text = element("p", "dialog-message",
+      `将${current.label}的 ${current.portion.quantity} 份从「${stages.find(([key]) => key === current.stage)[1]}」退回「${current.previous}」？`);
+    const footer = element("div", "batch-footer");
+    footer.append(button("确认回退", async () => {
+      const ok = await post("DishProgress", { action: "rollback", stage: current.stage, portion: current.portion });
+      if (ok && selection === current) dialog.close();
+    }));
+    actionBody.replaceChildren(text, footer);
+    return;
+  }
+  const row = model.dishes.find(item => item.key === selection.dishKey);
+  title.textContent = row?.dish.name || "菜品已移出看板";
+  const controls = row ? batchActions(row) : [];
+  actionBody.replaceChildren(...(controls.length ? controls : [element("p", "empty", "当前没有可操作份数")]));
+}
+
+function render() {
+  const collectedAt = snapshot?.lastSuccessfulCollectionAt;
+  const collected = collectedAt ? ` · 采集 ${time.format(new Date(collectedAt))}` : "";
+  connection.className = `connection ${state}`;
+  connection.textContent = (state === "ready" ? (preview ? "演示数据" : "美团已连接") :
+    state === "loading" ? "正在连接美团" : snapshot?.orders.length ? "数据未更新" : "暂未取得订单") + collected;
+  const signature = JSON.stringify([busy, state, snapshot?.orders, snapshot?.batches]);
+  if (signature === lastRender) return;
+  lastRender = signature;
+  model = buildModel();
+  document.querySelector("#summary").textContent = model.tables.length
+    ? `${model.tables.length} 桌 · ${model.dishes.length} 道菜品` : "";
+  renderMatrix();
+  if (dialog.open) renderActions();
+  tick();
+}
+
+async function refresh() {
+  if (request) return request;
+  clearTimeout(timer);
+  request = (async () => {
+    try {
+      const result = await fetch("/api/Kds/Orders", { cache: "no-store", signal: AbortSignal.timeout(14000) });
+      if (!result.ok) throw new Error();
+      const next = await result.json();
+      preview = result.headers.get("X-Kds-Preview") === "fixture";
+      state = next.state;
+      if (!snapshot || state === "ready") snapshot = next;
+    } catch {
+      state = "unavailable";
+    } finally {
+      render();
+      timer = setTimeout(refresh, 10000);
+    }
+  })();
+  try { await request; } finally { request = null; }
+}
+
+async function post(endpoint, payload) {
+  if (busy || state !== "ready") return;
+  busy = true;
+  showNotice();
+  render();
+  let success = false;
+  try {
+    const result = await fetch(`/api/Kds/${endpoint}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: crypto.randomUUID(), ...payload }), signal: AbortSignal.timeout(14000)
+    });
+    success = result.ok;
+    if (!result.ok) {
+      const error = await result.json().catch(() => ({}));
+      showNotice(error.message || "操作未完成，请刷新后再试。");
+    }
+  } catch {
+    showNotice("连接中断，正在重新读取菜品状态。");
+  } finally {
+    if (request) await request;
+    busy = false;
+    await refresh();
+  }
+  return success;
+}
+
+document.querySelector("#legend").append(...stages.map(([key, label]) => badge(key, label)));
+document.querySelector("#refresh").addEventListener("click", refresh);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); refresh(); } });
+dialog.addEventListener("close", () => { selection = null; });
+if (["#prep", "#cook", "#serve"].includes(location.hash)) history.replaceState(null, "", location.pathname + location.search);
+setInterval(tick, 1000);
+render();
+refresh();
