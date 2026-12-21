@@ -241,7 +241,7 @@ function matrixCell(row, table) {
     control.append(element("span", "cell-warning", "等凉菜"));
   }
   if (row.dish.station === "unknown") control.append(element("span", "cell-warning", "分类待确认"));
-  bindGestures(control, entries, defaultStage);
+  bindGestures(cell, entries, defaultStage);
   cell.append(control);
   return cell;
 }
@@ -371,6 +371,7 @@ function batchActions(row) {
 function renderActions() {
   if (!selection) return;
   const title = document.querySelector("#action-title");
+  dialog.classList.toggle("undo-gesture", Boolean(selection.undo));
   dialog.querySelector("form button").textContent = selection.undo ? "取消" : "关闭";
   if (selection.undo) {
     const current = selection;
@@ -508,6 +509,9 @@ async function post(endpoint, payload) {
 document.querySelector("#legend").append(...stages.map(([key, label]) => badge(key, label)));
 refreshButton.addEventListener("click", refreshFromMeituan);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { tick(); refresh(); } });
+dialog.addEventListener("contextmenu", event => {
+  if (selection?.undo) event.preventDefault();
+});
 dialog.addEventListener("close", () => { selection = null; });
 if (["#prep", "#cook", "#serve"].includes(location.hash)) history.replaceState(null, "", location.pathname + location.search);
 setInterval(tick, 1000);

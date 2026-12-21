@@ -141,7 +141,12 @@ dialog::backdrop { background: #0b0f0bcc; }
   .dish-name { font-size: 15px; }
 }
 .gesture-hint { color: var(--muted); font-size: 13px; margin: -5px 0 12px; }
-.cell-button { cursor: pointer; user-select: none; touch-action: manipulation; }
+.filled-cell, .undo-gesture {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.cell-button { cursor: pointer; touch-action: manipulation; }
 .stage-control { min-height: 28px; border: 1px solid transparent; touch-action: manipulation; }
 .stage-control:not(:disabled):hover { border-color: currentColor; }
 .stage-control:disabled { opacity: 1; }
