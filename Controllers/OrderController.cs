@@ -2184,7 +2184,7 @@ namespace SnowmeetApi.Controllers
         private Task<bool> SelfPayChosenAmountAsync(int paymentId)
             => _db.restaurantSelfPaySession.AsNoTracking().AnyAsync(s => s.payment_id == paymentId);
 
-        private static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
+        internal static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
         {
             if (order?.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource) return null;
             if (order.availablePayments.Any(p => p.refunds.Any(r => r.state != 1))) return "退款结果尚未确认，请先核查";

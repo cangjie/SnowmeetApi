@@ -685,8 +685,8 @@ namespace SnowmeetApi.Controllers
                                 .Select(o => new { o.member_id, o.order_source, o.source_order_no }).FirstOrDefaultAsync();
                             bool isGuestSelfPay = orderInfo != null
                                 && orderInfo.order_source == Models.RestaurantOrder.OrderSource
-                                && orderInfo.source_order_no != null
-                                && orderInfo.source_order_no.StartsWith("rs_a", StringComparison.Ordinal)
+                                && ((orderInfo.source_order_no ?? "").StartsWith("rs_a", StringComparison.Ordinal)
+                                    || await _db.restaurantSelfPaySession.AnyAsync(s => s.payment_id == payment.id))
                                 && orderInfo.member_id == null
                                 && payment.member_id == null;
                             if (!isGuestSelfPay && !string.IsNullOrEmpty(payerOpenId)

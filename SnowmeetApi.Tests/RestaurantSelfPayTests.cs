@@ -822,4 +822,80 @@ public class RestaurantSelfPayTests
         Assert.Equal(1, R(await C(f).MarkOrderOnAccount(new() { orderId = orderId }, "session-1")).code);
         Assert.Equal(1, (await Set(f, orderId, lineId, 80m)).code);
     }
+    // 2026-12-22：订单详情页「去支付」和自助收款用同一种码、同一个顾客页面，挂账也一样，多付少付都行
+    [Theory]
+    [InlineData(false, 100, 0)]
+    [InlineData(false, 130, 0)]
+    [InlineData(false, 60, 40)]
+    [InlineData(true, 130, 0)]
+    [InlineData(true, 60, 40)]
+    public async Task OrderDetailCodeUsesTheSelfPayPageAndCustomerChoosesTheAmount(bool onAccount, int amount, int remaining)
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, _) = await PreCreated(f);
+        if (onAccount) Assert.Equal(0, R(await C(f).MarkOrderOnAccount(new() { orderId = orderId }, "session-1")).code);
+        // 挂账单的会员是 B，扫码付款的是 A
+        await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.member_id, onAccount ? CoachFixture.StudentB : (int?)null));
+        var before = await f.NewContext().order.SingleAsync(o => o.id == orderId);
+        var oldSession = await f.NewContext().restaurantSelfPaySession.SingleAsync();
+
+        var issued = View(R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1")));
+        var code = issued.GetProperty("code").GetString()!;
+        Assert.StartsWith("rs_v", code); Assert.NotEqual(oldSession.code, code);
+        Assert.Equal(100m, issued.GetProperty("billAmount").GetDecimal());
+        Assert.Equal("waiting_scan", issued.GetProperty("stage").GetString());
+        Assert.StartsWith("DISC", issued.GetProperty("meituanOrderNo").GetString());
+        Assert.True((await f.NewContext().restaurantSelfPaySession.SingleAsync(s => s.id == oldSession.id)).stopped);
+        // 没扫过的码再点一次还是同一个
+        Assert.Equal(code, View(R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1"))).GetProperty("code").GetString());
+
+        Assert.Equal("ready", View(R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "session-3"))).GetProperty("stage").GetString());
+        // 先填别的金额再改
+        Assert.Equal(0, R(await C(f).Submit(new() { code = code, totalAmount = 11m }, "session-3")).code);
+        var submitted = R(await C(f).Submit(new() { code = code, totalAmount = amount }, "session-3"));
+        Assert.True(submitted.code == 0, submitted.message);
+        var paymentId = View(submitted).GetProperty("paymentId").GetInt32();
+        var payment = await f.NewContext().orderPayment.SingleAsync(p => p.order_id == orderId && p.valid == 1);
+        Assert.Equal(paymentId, payment.id); Assert.Equal(amount, payment.amount); Assert.Equal(onAccount, payment.is_proxy_pay);
+
+        await MarkPaid(f, orderId, paymentId);
+        var staffView = View(R(await C(f).StaffStatus(issued.GetProperty("id").GetInt32(), "session-1")));
+        Assert.Equal("paid", staffView.GetProperty("stage").GetString());
+        Assert.True(staffView.GetProperty("orderReady").GetBoolean());
+        var after = await new OrderController(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() }).GetOrder(orderId);
+        Assert.Equal(remaining, after.paying_amount ?? 0, 2);
+        Assert.Equal(remaining > 0 ? 0 : 1, after.dealed);
+        Assert.Equal(before.total_amount, after.total_amount); Assert.Equal(before.source_order_no, after.source_order_no);
+        Assert.Equal(onAccount ? CoachFixture.StudentB : CoachFixture.StudentA, after.member_id);
+        if (onAccount) Assert.Equal(remaining > 0 ? "挂账部分结" : "挂账已结", after.orderStatus);
+
+        var again = R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1"));
+        if (remaining == 0) { Assert.Equal("本单无需在线支付", again.message); return; }
+        // 付了一部分的，剩下的还能再出码收
+        Assert.Equal((decimal)remaining, View(again).GetProperty("billAmount").GetDecimal());
+        var code2 = View(again).GetProperty("code").GetString()!;
+        await C(f).Scan(new() { code = code2, flowVersion = 2 }, "session-3");
+        var second = R(await C(f).Submit(new() { code = code2, totalAmount = remaining }, "session-3"));
+        Assert.True(second.code == 0, second.message);
+        await MarkPaid(f, orderId, View(second).GetProperty("paymentId").GetInt32());
+        Assert.Equal(1, (await f.NewContext().order.SingleAsync(o => o.id == orderId)).dealed);
+    }
+    [Fact]
+    public async Task OrderDetailCodeStopsWhenAmountChangesAndSupportsAlipay()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await new RestaurantOrderService(f.NewContext()).CreateAsync(new RestaurantOrderRequest {
+            requestId = Guid.NewGuid().ToString(), tableNo = "厅1", amount = 100m }, 9);
+        Assert.Equal("没有权限", R(await C(f).CreateForOrder(new() { orderId = order.id }, "session-3")).message);
+        Assert.Equal("订单不存在或已关闭", R(await C(f).CreateForOrder(new() { orderId = 999999 }, "session-1")).message);
+        var wechat = View(R(await C(f).CreateForOrder(new() { orderId = order.id }, "session-1")));
+        var alipay = View(R(await C(f).CreateForOrder(new() { orderId = order.id, payChannel = "alipay" }, "session-1")));
+        Assert.StartsWith("rs_a", alipay.GetProperty("code").GetString());
+        Assert.Contains("restaurant_self_pay", alipay.GetProperty("qrText").GetString());
+        // 换成支付宝后，微信那个码作废
+        Assert.Contains("已失效", R(await C(f).Scan(new() { code = wechat.GetProperty("code").GetString()!, flowVersion = 2 }, "session-3")).message);
+        Assert.Contains("订单详情", R(await C(f).SelectTables(new() { id = alipay.GetProperty("id").GetInt32(), independent = true, tables = new() { new() { tableNo = "厅2" } } }, "session-1")).message);
+        await f.NewContext().order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s.SetProperty(o => o.total_amount, 120d));
+        Assert.Equal("expired", View(R(await C(f).StaffStatus(alipay.GetProperty("id").GetInt32(), "session-1"))).GetProperty("stage").GetString());
+    }
 }
