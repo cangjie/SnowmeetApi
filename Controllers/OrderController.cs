@@ -4386,6 +4386,8 @@ namespace SnowmeetApi.Controllers
                 {
                     care.biz_type = "非雪季养护";
                 }
+                // 非雪季养护项目固定（与开单页 CalcCareCharge 同口径）
+                CarePricingRules.NormalizeSummerServices(care);
                 // 刮蜡 / 封板收敛到合法组合（与开单页 CalcCareCharge 同口径）：有热蜡二选一、默认刮蜡，不能封板的清零。
                 // 封板的装备取板后才发开板刮蜡券，所以落库的 seal_board 必须是服务端认的值
                 CareSealRules.Normalize(care);

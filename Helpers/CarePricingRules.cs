@@ -41,6 +41,34 @@ namespace SnowmeetApi.Helpers
         /// <summary>先双项、晚点寄存：这次做的是双项，寄存留到下次凭券来。</summary>
         public const string SummerLater = "later";
 
+        /// <summary>
+        /// 非雪季养护的项目是固定的，收敛到合法组合：「先双项」必带修刃 + 热蜡 + 刮蜡，「直接寄存」不带单项服务，都没有立等。
+        /// 不能只靠「点了非雪季」那一次请求的联动：开单页连续操作时那次响应会被丢弃，
+        /// 曾出现选了先双项却只剩修刃、按单项 ¥170 收款（WF_YH_261221_00010，2026-12-22）。
+        /// 所以每次计价（CalcCareCharge）和下单（PlaceCareOrder）定价前都要调；普通养护不动。
+        /// </summary>
+        public static void NormalizeSummerServices(Care care)
+        {
+            if (care == null)
+            {
+                return;
+            }
+            string summer = (care.summer ?? "").Trim();
+            if (summer != SummerNow && summer != SummerLater)
+            {
+                return;
+            }
+            int on = summer == SummerLater ? 1 : 0;
+            care.need_edge = on;
+            care.need_wax = on;
+            care.need_unwax = on;
+            care.urgent = 0;
+            if (string.IsNullOrWhiteSpace(care.edge_degree))
+            {
+                care.edge_degree = "89";
+            }
+        }
+
         private const string TwoItems = "双项";
         private const string OneItem = "单项";
         private const string UrgentSuffix = "加急";

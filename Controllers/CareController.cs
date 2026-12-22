@@ -818,26 +818,7 @@ namespace SnowmeetApi.Controllers
                 case "summer":
                     care.seal_board = 0;
                     care.maintain_board = 0;
-                    if (care.summer == "later")
-                    {
-                        care.need_edge = 1;
-                        care.need_wax = 1;
-                        care.need_unwax = 1;
-                    }
-                    else if (care.summer == "now")
-                    {
-                        care.need_edge = 0;
-                        care.need_wax = 0;
-                        care.need_unwax = 0;
-                    }
-                    if (care.summer != null)
-                    {
-                        care.urgent = 0;
-                        if (string.IsNullOrWhiteSpace(care.edge_degree))
-                        {
-                            care.edge_degree = "89";
-                        }
-                    }
+                    CarePricingRules.NormalizeSummerServices(care);
                     break;
             }
         }
@@ -892,6 +873,8 @@ namespace SnowmeetApi.Controllers
                 // 普通界面操作：按本次改动字段应用服务联动
                 ApplyServiceLinkage(care, req.changedField.Trim());
             }
+            // 非雪季养护项目固定：每次计价都收敛，不依赖 changedField（那次响应可能被开单页丢弃）
+            CarePricingRules.NormalizeSummerServices(care);
             // 刮蜡 / 封板 收敛到合法组合（有热蜡时二选一、默认刮蜡；不能封板的清零），响应里的 care 以此为准
             CareSealRules.Normalize(care);
             // 只选了刮蜡：一口价不叠加任何优惠，已选的券 / 会员卡 / 学员卡先摘掉（前端据 benefitsCleared 同步清除并提示）。
