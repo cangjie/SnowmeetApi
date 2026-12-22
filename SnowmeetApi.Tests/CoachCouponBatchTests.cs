@@ -11,6 +11,7 @@ namespace SnowmeetApi.Tests;
 
 // 分销商「制作优惠券」改成批次分享（用户 2026-11-18）：每做一次 = 一个批次（规定张数、一个二维码 / 小程序卡片），
 // 创建批次时不生成券，顾客领取时才生成；领满不能再领；每个 openid 每天只能领一次、同一批次也只能领一次；没人领取过的批次可删除。
+// 2026-12-13 起分销商不再自己建批次，这里只保留停用前分享出去的旧批次仍在用的部分：领取、查看和开单计价。
 public class CoachCouponBatchTests
 {
     private const string Wl = "万龙服务中心";
@@ -29,9 +30,14 @@ public class CoachCouponBatchTests
             await f.Db.SaveChangesAsync();
         }
         f.Db.ChangeTracker.Clear();
-        var admin = new CoachAdminController(f.NewContext(), f.Config);
-        Assert.Equal(0, (await admin.SetCouponFloors("session-1", new CoachAdminController.SetCouponFloorsInput(f.Coach2Id, new() { new(Wl, "单项", 60, 0.7, 30), new(Wl, "双项", null, 0.7, null) }))).code);
-        Assert.Equal(0, (await admin.SetCouponFloors("session-1", new CoachAdminController.SetCouponFloorsInput(f.CoachId, new() { new(Wl, "单项", null, null, 50), new(Wl, "双项", null, null, 50) }))).code);
+        // 设底价的接口 2026-12-13 已停用，这里直接写数据，用来造出停用前的旧批次
+        f.Db.coachCouponFloor.AddRange(
+            new CoachCouponFloor { coach_id = f.Coach2Id, shop = Wl, tier = "单项", min_fixed = 60, min_rate = 0.7, max_off = 30 },
+            new CoachCouponFloor { coach_id = f.Coach2Id, shop = Wl, tier = "双项", min_rate = 0.7 },
+            new CoachCouponFloor { coach_id = f.CoachId, shop = Wl, tier = "单项", max_off = 50 },
+            new CoachCouponFloor { coach_id = f.CoachId, shop = Wl, tier = "双项", max_off = 50 });
+        await f.Db.SaveChangesAsync();
+        f.Db.ChangeTracker.Clear();
         return f;
     }
 
@@ -60,76 +66,6 @@ public class CoachCouponBatchTests
     }
 
     private static Task<int> TicketCount(CoachFixture f) => f.NewContext().ticket.AsNoTracking().CountAsync(t => t.channel == CoachCouponMakerService.Channel);
-
-    // ---------- 创建批次：不生成券 ----------
-
-    [Fact]
-    public async Task Creating_a_batch_records_the_size_and_share_token_but_makes_no_tickets()
-    {
-        await using var f = await NewFixture();
-        var batch = await Batch(f, count: 10);
-        Assert.Equal((10, 0, 1), (batch.total_count, batch.claimed_count, batch.valid));
-        Assert.Matches("^[0-9a-f]{24}$", batch.token);
-        Assert.Equal(0, await TicketCount(f));                                                           // 创建时不生成券
-        Assert.Equal(0, await f.NewContext().coachCouponGrant.AsNoTracking().CountAsync());
-        var tpl = await f.NewContext().ticketTemplate.AsNoTracking().SingleAsync(t => t.id == batch.template_id);
-        Assert.Equal((1, 0, "养护券"), (tpl.hide, tpl.sharable, tpl.type));                                // 隐藏的养护券模板
-        Assert.Equal("测试券", tpl.name);                                                                   // 券名是分销商自己起的
-        Assert.Contains("万龙服务中心单项养护：养护服务费按68元收取", tpl.memo);
-        Assert.Equal(1, await f.NewContext().productTicketTemplate.AsNoTracking().CountAsync(r => r.ticket_template_id == tpl.id && r.fixed_price == 68));
-        Assert.Equal(1, await f.NewContext().coreDataModLog.AsNoTracking().CountAsync(l => l.table_name == "coach_coupon_batch" && l.key_value == batch.id));
-    }
-
-    [Fact]
-    public async Task Batch_prices_are_held_to_the_admins_coupon_floors_and_inputs_are_checked()
-    {
-        await using var f = await NewFixture();
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        async Task<string> Bad(string? shop, string? tier, string? mode, double value, int count, string? req = "x", string? name = "测试券")
-            => (await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(coach, intro, new(name, new() { new(shop, tier, mode, value) }, count, req), DateTime.Now))).Message;
-        Assert.Contains("不能低于", await Bad(Wl, "单项", "fixed", 59, 5));
-        Assert.Contains("不能低于", await Bad(Wl, "单项", "rate", 0.6, 5));
-        Assert.Contains("不能超过", await Bad(Wl, "单项", "off", 31, 5));
-        Assert.Contains("没有开放", await Bad("崇礼旗舰店", "单项", "fixed", 100, 5));                         // 管理员没给这一格设底价
-        Assert.Contains("只能用于", await Bad("南山", "单项", "fixed", 100, 5));
-        Assert.Contains("1～", await Bad(Wl, "单项", "fixed", 68, 0));
-        Assert.Contains("1～", await Bad(Wl, "单项", "fixed", 68, CoachCouponBatchService.MaxBatchSize + 1));
-        Assert.Contains("请求编号", await Bad(Wl, "单项", "fixed", 68, 5, " "));
-        Assert.Equal(0, await f.NewContext().coachCouponBatch.AsNoTracking().CountAsync());
-        // 教练只开放了减免：一口价不行
-        var (c1, i1) = await Own(f, f.CoachId);
-        Assert.Contains("没有开放一口价", (await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(c1, i1, One("单项", "fixed", 100, 5, "x"), DateTime.Now))).Message);
-        Assert.Equal(0, (await Svc(f).CreateAsync(c1, i1, One("单项", "off", 50, 5, "x"), DateTime.Now)).batch.claimed_count);
-    }
-
-    [Fact]
-    public async Task Resubmitting_the_same_request_id_returns_the_same_batch()
-    {
-        await using var f = await NewFixture();
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        var first = await Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 5, "same"), DateTime.Now);
-        var again = await Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 5, "same"), DateTime.Now);
-        Assert.False(first.repeated); Assert.True(again.repeated);
-        Assert.Equal(first.batch.id, again.batch.id);
-        Assert.Equal(1, await f.NewContext().coachCouponBatch.AsNoTracking().CountAsync());
-    }
-
-    [Fact]
-    public async Task Batches_of_the_same_price_share_one_template_and_the_remaining_capacity_is_capped()
-    {
-        await using var f = await NewFixture();
-        var a = await Batch(f, 100, "a"); var b = await Batch(f, 100, "b");
-        Assert.Equal(a.template_id, b.template_id);
-        Assert.Equal(1, await f.NewContext().ticketTemplate.AsNoTracking().CountAsync(t => t.id == a.template_id));
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        await Batch(f, 500, "c"); await Batch(f, 300, "d");                                              // 剩余合计 1000
-        var full = await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 1, "e"), DateTime.Now));
-        Assert.Contains("合计上限", full.Message);
-        // 领走或删掉一些就腾出额度
-        Assert.Equal(CouponBatchState.ClaimedByMe, (await Claim(f, a, CoachFixture.StudentA)).state);
-        await Svc(f).DeleteAsync(coach, intro, b.id, DateTime.Now);
-        Assert.Equal(0, (await Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 101, "e"), DateTime.Now)).batch.claimed_count);
-    }
 
     // ---------- 一张券适用于多个服务（和做会员卡选项目一样）----------
 
@@ -181,66 +117,6 @@ public class CoachCouponBatchTests
         var listed = J((await Dist(f).GetMyCouponMaker("session-6")).data).GetProperty("batches").EnumerateArray().Single(x => x.GetProperty("id").GetInt32() == batch.id);
         var item = listed.GetProperty("items").EnumerateArray().Single();
         Assert.Equal((Wl, "单项", mode, value), (item.GetProperty("shop").GetString(), item.GetProperty("tier").GetString(), item.GetProperty("mode").GetString(), item.GetProperty("value").GetDouble()));
-    }
-
-    [Fact]
-    public async Task Every_service_in_the_coupon_is_checked_against_its_own_floor_and_all_problems_are_reported_together()
-    {
-        await using var f = await NewFixture();
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        async Task<string> Bad(params CoachCouponMakerService.CouponItemInput[] items)
-            => (await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(coach, intro, new("券", items.ToList(), 5, "x"), DateTime.Now))).Message;
-        // 单项一口价低于底价 + 双项只开放折扣却填了一口价：两条都要说出来
-        string both = await Bad(Item("单项", "fixed", 59), Item("双项", "fixed", 100));
-        Assert.Contains("不能低于", both); Assert.Contains("没有开放", both); Assert.Contains("；", both);
-        // 一格有问题整批都不创建；好的格子单独没问题
-        Assert.Contains("不能低于", await Bad(Item("单项", "fixed", 68), Item("双项", "rate", 0.6)));
-        Assert.Equal(0, await f.NewContext().coachCouponBatch.AsNoTracking().CountAsync());
-        Assert.Equal(0, (await Svc(f).CreateAsync(coach, intro, new("券", new() { Item("单项", "fixed", 60), Item("双项", "rate", 0.7) }, 5, "ok"), DateTime.Now)).batch.claimed_count);   // 刚好等于底价
-    }
-
-    [Fact]
-    public async Task The_service_list_must_not_be_empty_duplicated_or_unknown()
-    {
-        await using var f = await NewFixture();
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        async Task<string> Bad(List<CoachCouponMakerService.CouponItemInput>? items)
-            => (await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(coach, intro, new("券", items, 5, "x"), DateTime.Now))).Message;
-        Assert.Contains("至少给一个服务", await Bad(null));
-        Assert.Contains("至少给一个服务", await Bad(new()));
-        Assert.Contains("重复", await Bad(new() { Item("单项", "fixed", 68), Item("单项", "fixed", 70) }));
-        Assert.Contains("太多", await Bad(new() { Item("单项", "fixed", 68), Item("双项", "rate", 0.8), Item("单项", "fixed", 68, "崇礼旗舰店"), Item("双项", "fixed", 90, "崇礼旗舰店"), Item("单项", "off", 10) }));
-        Assert.Contains("只能用于", await Bad(new() { Item("单项", "fixed", 68, "南山") }));
-        Assert.Equal(0, await f.NewContext().coachCouponBatch.AsNoTracking().CountAsync());
-    }
-
-    [Theory]
-    [InlineData("", "请填写券名")]
-    [InlineData("   ", "请填写券名")]
-    [InlineData("养护体验券🎿", "特殊符号")]
-    [InlineData("养护券¥68", "特殊符号")]
-    [InlineData("一二三四五六七八九十一二三四五六七八九十一二三四五", "最多 24 个汉字")]     // 25 个汉字 = 50 字节
-    public async Task The_coupon_name_is_required_short_and_plain(string name, string error)
-    {
-        await using var f = await NewFixture();
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        var e = await Assert.ThrowsAsync<CoachException>(() => Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 5, "x", name), DateTime.Now));
-        Assert.Contains(error, e.Message);
-        // 24 个汉字刚好可以
-        var ok = await Svc(f).CreateAsync(coach, intro, One("单项", "fixed", 68, 5, "y", "一二三四五六七八九十一二三四五六七八九十一二三四"), DateTime.Now);
-        Assert.Equal(0, ok.batch.claimed_count);
-    }
-
-    [Fact]
-    public async Task Batches_with_the_same_name_and_prices_share_a_template_but_different_names_or_services_do_not()
-    {
-        await using var f = await NewFixture();
-        var a = await Batch(f, 5, "a"); var b = await Batch(f, 5, "b");
-        Assert.Equal(a.template_id, b.template_id);
-        var (coach, intro) = await Own(f, f.Coach2Id);
-        var otherService = (await Svc(f).CreateAsync(coach, intro, One("双项", "rate", 0.8, 5, "c"), DateTime.Now)).batch;     // 同名、不同服务
-        Assert.NotEqual(a.template_id, otherService.template_id);
-        Assert.Equal(2, await f.NewContext().ticketTemplate.AsNoTracking().CountAsync(t => t.name == "测试券"));
     }
 
     // ---------- 领取：这时才生成券 ----------
@@ -416,35 +292,15 @@ public class CoachCouponBatchTests
     // ---------- 删除批次 ----------
 
     [Fact]
-    public async Task A_batch_nobody_claimed_can_be_deleted_and_then_its_link_stops_working()
+    public async Task The_link_of_a_deleted_batch_no_longer_works()
     {
         await using var f = await NewFixture();
         var (coach, intro) = await Own(f, f.Coach2Id);
         var batch = await Batch(f, 3);
-        var res = await Dist(f).DeleteMyCouponBatch("session-6", new DistributorController.DeleteCouponBatchInput(batch.id));
-        Assert.Equal(0, res.code);
-        var row = await f.NewContext().coachCouponBatch.AsNoTracking().SingleAsync(b => b.id == batch.id);
-        Assert.Equal(0, row.valid); Assert.NotNull(row.deleted_at);                                       // 软删除：行还在
+        await Svc(f).DeleteAsync(coach, intro, batch.id, DateTime.Now);
         Assert.Equal(CouponBatchState.Invalid, (await Claim(f, batch, CoachFixture.StudentA)).state);
+        Assert.Equal(0, await TicketCount(f));
         Assert.Empty(await Svc(f).ListAsync(coach));
-        Assert.Equal(1, await f.NewContext().coreDataModLog.AsNoTracking().CountAsync(l => l.table_name == "coach_coupon_batch" && l.key_value == batch.id && l.scene == "机构删除优惠券批次"));
-        Assert.NotEqual(0, (await Dist(f).DeleteMyCouponBatch("session-6", new DistributorController.DeleteCouponBatchInput(batch.id))).code);   // 再删：已经没有
-    }
-
-    [Fact]
-    public async Task A_batch_somebody_claimed_cannot_be_deleted_and_only_the_owner_can_delete()
-    {
-        await using var f = await NewFixture();
-        var batch = await Batch(f, 3);
-        await Claim(f, batch, CoachFixture.StudentA);
-        var refused = await Dist(f).DeleteMyCouponBatch("session-6", new DistributorController.DeleteCouponBatchInput(batch.id));
-        Assert.Equal(1, refused.code); Assert.Contains("领取过", refused.message);
-        Assert.Equal(1, (await f.NewContext().coachCouponBatch.AsNoTracking().SingleAsync(b => b.id == batch.id)).valid);
-        var other = await Batch(f, 3, "r2", coachId: null);
-        // 别的分销商、普通会员、没登录都删不了
-        foreach (var session in new[] { "session-2", "session-3", "nope" })
-            Assert.NotEqual(0, (await Dist(f).DeleteMyCouponBatch(session, new DistributorController.DeleteCouponBatchInput(other.id))).code);
-        Assert.Equal(1, (await f.NewContext().coachCouponBatch.AsNoTracking().SingleAsync(b => b.id == other.id)).valid);
     }
 
     // ---------- 分销商看批次 ----------
@@ -474,19 +330,6 @@ public class CoachCouponBatchTests
         Assert.Equal(CoachCouponBatchService.MaxBatchSize, view.GetProperty("maxBatchSize").GetInt32());
     }
 
-    [Fact]
-    public async Task Batch_tickets_do_not_count_as_the_distributors_own_outstanding_stock_and_the_old_generate_endpoint_still_works()
-    {
-        await using var f = await NewFixture();
-        var batch = await Batch(f, 5);
-        await Claim(f, batch, CoachFixture.StudentA);
-        var view = J((await Dist(f).GetMyCouponMaker("session-6")).data);
-        Assert.Equal(0, view.GetProperty("outstanding").GetInt32());                                      // 领走的券已经是顾客的
-        var made = await Dist(f).MakeMyCoupons("session-6", new DistributorController.MakeCouponsInput(Wl, "双项", "rate", 0.8, 3, "old1"));   // 旧版小程序的一次性生成（用双项：SQLite 测试库里同一个商品只能挂一个券模板的规则）
-        Assert.Equal(0, made.code);
-        Assert.Equal(3, J(J(made.data).GetProperty("maker")).GetProperty("outstanding").GetInt32());
-    }
-
     // ---------- 领取页接口 ----------
 
     [Fact]
@@ -510,41 +353,5 @@ public class CoachCouponBatchTests
         Assert.False(claimed.GetProperty("needMember").GetBoolean());
         Assert.Equal("claimed_by_me", claimed.GetProperty("view").GetProperty("state").GetString());
         Assert.False(string.IsNullOrEmpty(claimed.GetProperty("view").GetProperty("code").GetString()));
-    }
-
-    // ---------- 分享二维码 ----------
-
-    private static MiniStaffBookingQrService Qr(MiniTicketQrTests.Handler handler) => new(new MiniTicketQrTests.Tokens(), new HttpClient(handler));
-
-    [Fact]
-    public async Task The_batch_qr_encodes_only_the_batch_token_and_lands_on_the_coupon_claim_page()
-    {
-        await using var f = await NewFixture();
-        var batch = await Batch(f, 3);
-        var handler = new MiniTicketQrTests.Handler();
-        var response = Assert.IsType<FileContentResult>(await Dist(f).GetCouponBatchQr("session-6", batch.id, Qr(handler)));
-        Assert.Equal("image/png", response.ContentType);
-        var body = JsonDocument.Parse(handler.Requests.Single()).RootElement;
-        Assert.Equal("pages/coach/coupon_claim/coupon_claim", body.GetProperty("page").GetString());
-        Assert.Equal("c=" + batch.token, body.GetProperty("scene").GetString());
-        Assert.True(body.GetProperty("scene").GetString()!.Length <= 32);
-    }
-
-    [Fact]
-    public async Task The_batch_qr_is_only_for_the_owner_and_not_for_deleted_batches()
-    {
-        await using var f = await NewFixture();
-        var batch = await Batch(f, 3);
-        var handler = new MiniTicketQrTests.Handler(); var qr = Qr(handler);
-        Assert.IsType<BadRequestObjectResult>(await Dist(f).GetCouponBatchQr("nope", batch.id, qr));
-        Assert.IsType<BadRequestObjectResult>(await Dist(f).GetCouponBatchQr("session-3", batch.id, qr));    // 不是分销商
-        Assert.IsType<BadRequestObjectResult>(await Dist(f).GetCouponBatchQr("session-2", batch.id, qr));    // 别的分销商
-        Assert.IsType<BadRequestObjectResult>(await Dist(f).GetCouponBatchQr("session-6", batch.id + 999, qr));
-        Assert.Equal(0, handler.Calls);
-        await Dist(f).DeleteMyCouponBatch("session-6", new DistributorController.DeleteCouponBatchInput(batch.id));
-        Assert.IsType<BadRequestObjectResult>(await Dist(f).GetCouponBatchQr("session-6", batch.id, qr));
-        Assert.Equal(0, handler.Calls);
-        foreach (var bad in new[] { "", "short", "has space in token 1234567", new string('a', 31) })
-            await Assert.ThrowsAsync<ArgumentException>(() => qr.GetForCouponBatchAsync(bad));
     }
 }
