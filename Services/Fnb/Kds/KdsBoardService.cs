@@ -90,7 +90,7 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
                     progress.Ready += quantity;
                     break;
                 case "serve" when progress.Ready >= quantity:
-                    if (!CanServe(line, lines)) return "请先确认这桌凉菜已上齐";
+                    if (!CanServe(line, lines)) return "请先上这桌的凉菜";
                     progress.Ready -= quantity;
                     progress.Served += quantity;
                     AddCompletion(progress, "served", quantity, _clock.GetUtcNow());
@@ -124,7 +124,7 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
                 progress.Ready += quantity;
                 break;
             case ("ready", true) when progress.Ready >= quantity:
-                if (!CanServe(line, lines)) return "请先确认这桌凉菜已上齐";
+                if (!CanServe(line, lines)) return "请先上这桌的凉菜";
                 progress.Ready -= quantity;
                 progress.Served += quantity;
                 AddCompletion(progress, "served", quantity, _clock.GetUtcNow());
@@ -230,8 +230,10 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
     {
         if (line.Dish.Station is "cold" or "direct") return true;
         if (line.Dish.Station != "cook" || string.IsNullOrWhiteSpace(line.Order.TableNo)) return false;
-        return !lines.Any(other => other.Order.TableNo == line.Order.TableNo &&
-            (other.Dish.Station is "cold" or "unknown") && other.Progress.Served < other.Dish.Quantity);
+        // 同桌有凉菜时，任意一道凉菜上了桌，热菜就能上（同桌多单合并判断）
+        var cold = lines.Where(other => other.Order.TableNo == line.Order.TableNo &&
+            other.Dish.Station is "cold" or "unknown").ToArray();
+        return cold.Length == 0 || cold.Any(other => other.Progress.Served > 0);
     }
 
     static KdsDishView ToView(KdsDish dish, KdsDishProgress progress, bool canServe, DateTimeOffset now) =>

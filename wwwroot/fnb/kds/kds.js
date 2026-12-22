@@ -157,7 +157,7 @@ function dishStep(entries, stage, reverse) {
   if (stage === "returned") return showNotice("已退菜由美团更新。");
   if (reverse && stage === "pending") return showNotice("待配菜已经是第一个状态。");
   if (!reverse && stage === "served") return showNotice("这份菜已上桌，长按可以回退。");
-  if (!reverse && stage === "ready" && !line.canServe) return showNotice("请先确认这桌凉菜已上齐。");
+  if (!reverse && stage === "ready" && !line.canServe) return showNotice("请先上这桌的凉菜。");
   if (stage === "prepared" && !reverse && line.dish.station === "unknown")
     return showNotice("请先确认这道菜的分类。");
 
@@ -359,7 +359,7 @@ function batchActions(row) {
       const entry = element("div", "step-row");
       const info = element("div");
       info.append(element("strong", "", table.label),
-        element("p", "detail", `已配 ${line.prepared}${line.dish.unit || "份"} · ${line.canServe ? "可上热菜" : "凉菜未上齐"}`));
+        element("p", "detail", `已配 ${line.prepared}${line.dish.unit || "份"} · ${line.canServe ? "可上热菜" : "凉菜未上"}`));
       const input = field(line.prepared, `${table.label}下锅份数`);
       entry.append(info, input);
       block.append(entry);

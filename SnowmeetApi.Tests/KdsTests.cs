@@ -28,7 +28,7 @@ public sealed class KdsTests : IDisposable
     public KdsTests() => _board = new KdsBoardService(new KdsStateStore(Path.Combine(_directory, "state.sqlite")), _clock);
 
     [Fact]
-    public void BatchPreservesTablesAndBlocksHotUntilAllColdDishesAreServed()
+    public void BatchPreservesTablesAndBlocksHotUntilColdDishIsServed()
     {
         var snapshot = Snapshot(Order("cold", "A", Dish("cold-dish", "cold")),
             Order("first", "A", Dish("rice-a")), Order("second", "B", Dish("rice-b", quantity: 2)));
@@ -51,6 +51,21 @@ public sealed class KdsTests : IDisposable
         Move(snapshot, "cold-dish", "serve");
         Move(snapshot, "rice-a", "serve");
         Assert.Equal(1, Line(snapshot, "rice-a").Served);
+    }
+
+    [Fact]
+    public void HotCanServeOnceAnyColdDishOnTheTableIsServed()
+    {
+        var snapshot = Snapshot(Order("a", "A", Dish("cold-1", "cold"), Dish("hot")),
+            Order("b", "A", Dish("cold-2", "cold")), Order("c", "B", Dish("hot-b")));
+        Assert.False(Line(snapshot, "hot").CanServe);
+        Assert.True(Line(snapshot, "hot-b").CanServe);
+        Move(snapshot, "cold-2", "prepare");
+        Move(snapshot, "cold-2", "ready");
+        Assert.False(Line(snapshot, "hot").CanServe);
+        Move(snapshot, "cold-2", "serve");
+        Assert.True(Line(snapshot, "hot").CanServe);
+        Assert.Equal(0, Line(snapshot, "cold-1").Served);
     }
 
     [Fact]
