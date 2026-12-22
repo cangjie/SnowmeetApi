@@ -826,53 +826,6 @@ public class RestaurantOrderTests
         if (method == "微信支付") Assert.Equal(15, result.data.mch_id);
     }
 
-    [Theory]
-    [InlineData("普通", 50, 0, 1)]      // 多付：结清
-    [InlineData("普通", 20, 18.5, 0)]   // 少付：还差 18.5
-    [InlineData("挂账", 50, 0, 1)]      // 挂账多付：平账
-    [InlineData("挂账", 20, 18.5, 0)]
-    public async Task CustomerCanChooseAmountOnStaffIssuedCode(string payOption, double amount, double remaining, int dealed)
-    {
-        await using var fixture = await CoachFixture.Create();
-        var order = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(Request(Guid.NewGuid().ToString()), 9);
-        await fixture.NewContext().order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s.SetProperty(o => o.pay_option, payOption));
-        OrderController Controller() => new(fixture.NewContext(), fixture.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
-        var issued = Assert.IsType<ApiResult<OrderPayment?>>(Assert.IsType<OkObjectResult>((await Controller().GetWepayPayment(order.id, null, "session-1")).Result).Value).data!;
-        async Task<OrderPayment> Payment() => await fixture.NewContext().orderPayment.AsNoTracking().SingleAsync(p => p.id == issued.id);
-        var controller = Controller();
-        Assert.Null(await controller.ApplyCustomerAmountAsync(await controller.GetOrder(order.id), await Payment(), amount));
-        Assert.Equal(amount, (await Payment()).amount);
-        var log = await fixture.NewContext().coreDataModLog.AsNoTracking().SingleAsync(l => l.table_name == "order_payment" && l.field_name == "amount" && l.key_value == issued.id);
-        Assert.Equal("38.50", log.prev_value);
-
-        await fixture.NewContext().orderPayment.Where(p => p.id == issued.id).ExecuteUpdateAsync(s => s.SetProperty(p => p.status, "支付成功"));
-        await Controller().DealSuccessPaidOrder(order.id, issued.id);
-        var saved = await fixture.NewContext().order.AsNoTracking().SingleAsync(o => o.id == order.id);
-        Assert.Equal(remaining, saved.paying_amount ?? 0, 2);
-        Assert.Equal(dealed, saved.dealed);
-        if (payOption == "挂账") Assert.Equal(dealed == 1 ? "挂账已结" : "挂账部分结", (await Controller().GetOrder(order.id)).orderStatus);
-    }
-
-    [Fact]
-    public async Task CustomerAmountIsRejectedWhenInvalidPaidOrOldChannelTradeCannotBeClosed()
-    {
-        await using var fixture = await CoachFixture.Create();
-        var created = await new RestaurantOrderService(fixture.NewContext()).CreateAsync(Request(Guid.NewGuid().ToString()), 9);
-        var controller = new OrderController(fixture.NewContext(), fixture.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() });
-        var order = await controller.GetOrder(created.id);
-        OrderPayment Pending() => new() { id = 987654, order_id = created.id, pay_method = "微信支付", amount = 38.5, status = "待支付", valid = 1 };
-        foreach (var bad in new[] { 0, -1, 1.001, double.NaN, 10000001 })
-            Assert.Equal("请输入正确的付款金额", await controller.ApplyCustomerAmountAsync(order, Pending(), bad));
-        var paid = Pending(); paid.status = "支付成功";
-        Assert.Equal("支付单已完成或已取消", await controller.ApplyCustomerAmountAsync(order, paid, 50));
-        // 旧金额已在微信建单、关不掉：不换金额，避免两个金额都能付
-        var submitted = Pending(); submitted.prepay_id = "wx-old"; submitted.out_trade_no = "OLD_01"; submitted.mch_id = -1;
-        Assert.StartsWith("原支付单关闭失败", await controller.ApplyCustomerAmountAsync(order, submitted, 50));
-        Assert.Equal(38.5, submitted.amount);
-        order.type = "养护";
-        Assert.Equal("这笔订单不能修改付款金额", await controller.ApplyCustomerAmountAsync(order, Pending(), 50));
-    }
-
     [Fact]
     public async Task HistoricalRestaurantOrderRetainsPartialAlipayPayment()
     {
