@@ -1977,6 +1977,42 @@ namespace SnowmeetApi.Controllers
             await _db.SaveChangesAsync();
             return discounts;
         }
+        // 到微信/支付宝那边把这笔待支付的单关掉；没在渠道建过单的直接算关掉
+        private async Task<bool> CloseChannelPaymentAsync(Models.Order order, OrderPayment payment)
+        {
+            AliController _aliHelper = new AliController(_db, _config, _http);
+            TenpayController _weHelper = new TenpayController(_db, _config, _http);
+            bool canceled = true;
+            if (payment.pay_method != null)
+            {
+                string pm = payment.pay_method.Trim();
+                bool restaurant = order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource;
+                if (pm.Equals("支付宝") && restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))
+                {
+                    // 小程序 trade.create 即使超时也可能已在渠道建单，必须先按商户单号确认关闭。
+                    try
+                    {
+                        var close = new Aop.Api.Request.AlipayTradeCloseRequest();
+                        close.SetBizModel(new Aop.Api.Domain.AlipayTradeCloseModel { OutTradeNo = payment.out_trade_no });
+                        var client = string.IsNullOrWhiteSpace(payment.ali_qr_code) ? _getAlipayMiniClientForOrder() : _aliHelper.client;
+                        var response = client.CertificateExecute(close);
+                        canceled = (!response.IsError && response.Code == "10000")
+                            || string.Equals(response.SubCode, "ACQ.TRADE_NOT_EXIST", StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch { canceled = false; }
+                }
+                else if (pm.Equals("支付宝") && payment.ali_qr_code != null)
+                {
+                    canceled = await _aliHelper.ClosePayment(payment);
+                }
+                else if (pm.Equals("微信支付") && (payment.prepay_id != null || (restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))))
+                {
+                    try { canceled = await _weHelper.ClosePayment(payment); }
+                    catch { canceled = false; }
+                }
+            }
+            return canceled;
+        }
         [NonAction]
         public async Task<bool> InvalidatePendingOrderPayments(Models.Order order, int? staffId, string scene, int? onlyPaymentId = null)
         {
@@ -1988,40 +2024,10 @@ namespace SnowmeetApi.Controllers
             {
                 return true;
             }
-            AliController _aliHelper = new AliController(_db, _config, _http);
-            TenpayController _weHelper = new TenpayController(_db, _config, _http);
             for (int i = 0; i < pendings.Count; i++)
             {
                 OrderPayment payment = pendings[i];
-                bool canceled = true;
-                if (payment.pay_method != null)
-                {
-                    string pm = payment.pay_method.Trim();
-                    bool restaurant = order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource;
-                    if (pm.Equals("支付宝") && restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))
-                    {
-                        // 小程序 trade.create 即使超时也可能已在渠道建单，必须先按商户单号确认关闭。
-                        try
-                        {
-                            var close = new Aop.Api.Request.AlipayTradeCloseRequest();
-                            close.SetBizModel(new Aop.Api.Domain.AlipayTradeCloseModel { OutTradeNo = payment.out_trade_no });
-                            var client = string.IsNullOrWhiteSpace(payment.ali_qr_code) ? _getAlipayMiniClientForOrder() : _aliHelper.client;
-                            var response = client.CertificateExecute(close);
-                            canceled = (!response.IsError && response.Code == "10000")
-                                || string.Equals(response.SubCode, "ACQ.TRADE_NOT_EXIST", StringComparison.OrdinalIgnoreCase);
-                        }
-                        catch { canceled = false; }
-                    }
-                    else if (pm.Equals("支付宝") && payment.ali_qr_code != null)
-                    {
-                        canceled = await _aliHelper.ClosePayment(payment);
-                    }
-                    else if (pm.Equals("微信支付") && (payment.prepay_id != null || (restaurant && !string.IsNullOrWhiteSpace(payment.out_trade_no))))
-                    {
-                        try { canceled = await _weHelper.ClosePayment(payment); }
-                        catch { canceled = false; }
-                    }
-                }
+                bool canceled = await CloseChannelPaymentAsync(order, payment);
                 if (!canceled)
                 {
                     return false;
@@ -2183,6 +2189,34 @@ namespace SnowmeetApi.Controllers
         // 自助收款由顾客自己填付款金额，可以多付（预付）或少付，不要求等于待付金额
         private Task<bool> SelfPayChosenAmountAsync(int paymentId)
             => _db.restaurantSelfPaySession.AsNoTracking().AnyAsync(s => s.payment_id == paymentId);
+
+        // 店员从订单详情页出的餐饮付款码，顾客付款时可以自己改金额：多付、少付都行，挂账单也一样（2026-12-22 用户定）。
+        // 换金额前先把按旧金额建的渠道单关掉，免得两个金额都能付。返回错误提示，成功返回 null
+        [NonAction]
+        public async Task<string?> ApplyCustomerAmountAsync(Models.Order? order, OrderPayment payment, double amount)
+        {
+            if (order?.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource) return "这笔订单不能修改付款金额";
+            if (!double.IsFinite(amount) || amount <= 0 || amount > 10000000
+                || Math.Abs(Math.Round(amount, 2, MidpointRounding.AwayFromZero) - amount) > 0.000001) return "请输入正确的付款金额";
+            if (payment.valid != 1 || payment.status?.Trim() != OrderPayment.PaymentStatus.待支付.ToString()) return "支付单已完成或已取消";
+            if (Math.Abs(payment.amount - amount) < 0.000001) return null;
+            if (await SelfPayChosenAmountAsync(payment.id)) return "请在自助收款页修改金额";
+            if (!await CloseChannelPaymentAsync(order, payment)) return "原支付单关闭失败，请稍后重试或联系店员";
+            _db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("order_payment", "amount", payment.id, "顾客修改付款金额",
+                payment.member_id, null, payment.amount.ToString("0.00"), amount.ToString("0.00"), null));
+            payment.amount = amount;
+            payment.prepay_id = null;
+            payment.timestamp = null;
+            payment.nonce = null;
+            payment.sign = null;
+            payment.ali_trade_no = null;
+            payment.ali_qr_code = null;
+            payment.response_data = null;
+            payment.update_date = DateTime.Now;
+            _db.orderPayment.Entry(payment).State = EntityState.Modified;
+            await _db.SaveChangesAsync();
+            return null;
+        }
 
         private static string? RestaurantOnlinePaymentError(Models.Order? order, double? amount)
         {
@@ -2383,11 +2417,11 @@ namespace SnowmeetApi.Controllers
         }
         [HttpGet("{paymentId}")]
         public async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPayment(int paymentId,
-            string sessionKey, string sessionType = "wechat_mini_openid")
-            => await WithRestaurantPaymentIdLock(paymentId, () => WechatPayByOrderPaymentCore(paymentId, sessionKey, sessionType));
+            string sessionKey, string sessionType = "wechat_mini_openid", double? amount = null)
+            => await WithRestaurantPaymentIdLock(paymentId, () => WechatPayByOrderPaymentCore(paymentId, sessionKey, sessionType, amount));
 
         private async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPaymentCore(int paymentId,
-            string sessionKey, string sessionType)
+            string sessionKey, string sessionType, double? amount)
         {
             var selfPayAccess = await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey);
             if (!selfPayAccess.allowed)
@@ -2421,8 +2455,13 @@ namespace SnowmeetApi.Controllers
             Models.Order order = await GetOrder(payment.order_id);
             if (order?.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource && payment.status?.Trim() != OrderPayment.PaymentStatus.待支付.ToString())
                 return Ok(new ApiResult<OrderPayment?> { code = 1, message = "支付单已完成或已取消" });
-            var restaurantError = RestaurantOnlinePaymentError(order, await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
+            var restaurantError = RestaurantOnlinePaymentError(order, amount != null || await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
             if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
+            if (amount != null)
+            {
+                var amountError = await ApplyCustomerAmountAsync(order, payment, amount.Value);
+                if (amountError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = amountError });
+            }
             ///////正式上线时去掉注释
             var careCardError = await CareCardSaleService.PaymentErrorAsync(_db, order, payment.amount, "微信支付", member.id, true);
             if (careCardError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careCardError, data = null });
@@ -2634,10 +2673,10 @@ namespace SnowmeetApi.Controllers
         }
 
         [HttpGet("{paymentId}")]
-        public async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPayment(int paymentId, string sessionKey)
-            => await WithRestaurantPaymentIdLock(paymentId, () => AlipayPayByOrderPaymentCore(paymentId, sessionKey));
+        public async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPayment(int paymentId, string sessionKey, double? amount = null)
+            => await WithRestaurantPaymentIdLock(paymentId, () => AlipayPayByOrderPaymentCore(paymentId, sessionKey, amount));
 
-        private async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPaymentCore(int paymentId, string sessionKey)
+        private async Task<ActionResult<ApiResult<OrderPayment?>>> AlipayPayByOrderPaymentCore(int paymentId, string sessionKey, double? amount)
         {
             if (!(await RestaurantSelfPayAccess.Check(_db, paymentId, sessionKey)).allowed)
                 return Ok(new ApiResult<OrderPayment?> { code = 1, message = "请使用扫码的支付宝支付" });
@@ -2677,8 +2716,13 @@ namespace SnowmeetApi.Controllers
                 return Ok(new ApiResult<OrderPayment?>() { code = 1, message = "订单已支付或已取消", data = null });
             }
             Models.Order order = await GetOrder(payment.order_id);
-            var restaurantError = RestaurantOnlinePaymentError(order, await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
+            var restaurantError = RestaurantOnlinePaymentError(order, amount != null || await SelfPayChosenAmountAsync(payment.id) ? null : payment.amount);
             if (restaurantError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = restaurantError });
+            if (amount != null)
+            {
+                var amountError = await ApplyCustomerAmountAsync(order, payment, amount.Value);
+                if (amountError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = amountError });
+            }
             var careStateError = CareOrderPaymentStateError(order);
             if (careStateError != null) return Ok(new ApiResult<OrderPayment?> { code = 1, message = careStateError });
 
