@@ -694,82 +694,24 @@ namespace SnowmeetApi.Controllers
         [NonAction]
         public string GetAccessToken(bool forceRefresh = false)
         {
-            string tokenFilePath = $"{Environment.CurrentDirectory}";
-            tokenFilePath = tokenFilePath + "/access_token.official_account";
-            if (forceRefresh && System.IO.File.Exists(tokenFilePath))
+            string tokenFilePath = $"{Environment.CurrentDirectory}" + "/access_token.official_account";
+            // 读写缓存文件（加锁、覆盖写、坏文件自动丢弃重取）都在 AccessTokenFileCache 里，
+            // 见它的说明：2026-12-15 并发追加写坏了文件，之后 8 天取不到 token。
+            return Helpers.AccessTokenFileCache.GetOrFetch(tokenFilePath, forceRefresh, () =>
             {
+                string getTokenUrl = "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid="
+                    + _settings.appId.Trim() + "&secret=" + _settings.appSecret.Trim();
                 try
                 {
-                    System.IO.File.Delete(tokenFilePath);
+                    string ret = Util.GetWebContent(getTokenUrl);
+                    AccessToken at = JsonConvert.DeserializeObject<AccessToken>(ret);
+                    return at?.access_token?.Trim() ?? "";
                 }
                 catch
                 {
-                }
-            }
-            string token = "";
-            string tokenTime = Util.GetLongTimeStamp(DateTime.Parse("1970-1-1"));
-            string nowTime = Util.GetLongTimeStamp(DateTime.Now);
-            bool fileExists = false;
-            if (System.IO.File.Exists(tokenFilePath))
-            {
-                fileExists = true;
-                using (StreamReader sr = new StreamReader(tokenFilePath))
-                {
-                    try
-                    {
-                        token = sr.ReadLine();
-                    }
-                    catch
-                    {
-
-                    }
-                    try
-                    {
-                        tokenTime = sr.ReadLine();
-                    }
-                    catch
-                    {
-
-                    }
-                    sr.Close();
-                }
-                long timeDiff = long.Parse(nowTime) - long.Parse(tokenTime);
-                TimeSpan ts = new TimeSpan(0, 0, 0, 0, (int)timeDiff);
-                if (ts.TotalSeconds > 3600)
-                {
-                    token = "";
-                    if (fileExists)
-                    {
-                        System.IO.File.Delete(tokenFilePath);
-                    }
-                }
-                else
-                {
-                    return token.Trim();
-                }
-            }
-            string getTokenUrl = "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid="
-                + _settings.appId.Trim() + "&secret=" + _settings.appSecret.Trim();
-            try
-            {
-                string ret = Util.GetWebContent(getTokenUrl);
-                AccessToken at = JsonConvert.DeserializeObject<AccessToken>(ret);
-                if (!at.access_token.Trim().Equals(""))
-                {
-                    System.IO.File.AppendAllText(tokenFilePath, at.access_token + "\r\n" + nowTime);
-                    return at.access_token.Trim();
-                    //return "";
-                }
-                else
-                {
                     return "";
                 }
-            }
-            catch
-            {
-                return "";
-            }
-
+            });
         }
         [NonAction]
         public async Task<WebApiLog> PerformRequest(string url, string header, string payload,
