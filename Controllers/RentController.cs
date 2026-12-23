@@ -9357,7 +9357,10 @@ namespace SnowmeetApi.Controllers
                 .ThenInclude(o => o.order).ThenInclude(o => o.staff)
                 .Where(c => c.valid == 1 && c.name != null && c.name.ToLower().IndexOf(key) >= 0)
                 .AsNoTracking().ToListAsync();
-            List<Models.RentItem> items = await _db.rentItem.Where(r => r.name != null && r.name.ToLower().IndexOf(key) >= 0 && r.valid == 1)
+            // 老数据编号写在 name，新发放的装备编号存在 code（name 为空），两处都要比对。
+            List<Models.RentItem> items = await _db.rentItem.Where(r => r.valid == 1
+                    && ((r.name != null && r.name.ToLower().IndexOf(key) >= 0)
+                        || (r.code != null && r.code.ToLower().IndexOf(key) >= 0)))
                 .Include(r => r.rental).ThenInclude(o => o.order).ThenInclude(o => o.staff)
                 .AsNoTracking().ToListAsync();
             List<Models.Order> orders = new List<Models.Order>();
