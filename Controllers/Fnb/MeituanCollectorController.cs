@@ -662,7 +662,7 @@ namespace SnowmeetApi.Controllers.Fnb
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             if (string.IsNullOrWhiteSpace(dishCode))
                 return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 1, message = "dishCode 不能为空", data = null });
-            var res = await _dishStock.GetDishHistoryAsync(dishCode, dishTag, days, ct);
+            var res = await _dishStock.GetDishHistoryAsync(dishCode, dishTag, days, includeTestLinks, ct);
             return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 0, message = "", data = res });
         }
 

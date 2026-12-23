@@ -594,6 +594,38 @@ namespace SnowmeetApi.Services.Fnb
             return DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).ToOffset(TimeSpan.FromHours(8));
         }
 
+        public sealed record DishTimeLine(decimal Qty, DateTime ItemTime, DateTime? ReturnTime);
+
+        /// <summary>订单原文里某个菜的每一笔：点单时间对应沽清扣减；退菜会把那一笔的修改时间更新成退菜时间，对应沽清退库。</summary>
+        public static List<DishTimeLine> ReadDishTimeLines(string? latestJson, string dishCode)
+        {
+            var lines = new List<DishTimeLine>();
+            if (string.IsNullOrWhiteSpace(latestJson)) return lines;
+            try
+            {
+                using var doc = JsonDocument.Parse(latestJson);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object
+                    || !doc.RootElement.TryGetProperty("detail", out var detail) || detail.ValueKind != JsonValueKind.Object
+                    || !detail.TryGetProperty("itemList", out var items) || items.ValueKind != JsonValueKind.Array)
+                    return lines;
+                foreach (var item in items.EnumerateArray())
+                {
+                    if (ReadString(item, "spuId").Trim() != dishCode) continue;
+                    if (ReadLongNullable(item, "createdTime") is not long created || created <= 0) continue;
+                    DateTime? returned = ReadInt(item, "status") == 3
+                        ? BeijingTime(ReadLongNullable(item, "modifyTime") is long m && m > 0 ? m : created)
+                        : null;
+                    lines.Add(new DishTimeLine(ReadDecimalNullable(item, "count") ?? 1m, BeijingTime(created), returned));
+                }
+            }
+            catch (JsonException)
+            {
+            }
+            return lines;
+        }
+
+        static DateTime BeijingTime(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(TimeSpan.FromHours(8)).DateTime;
+
         static string ReadString(JsonElement el, string prop)
         {
             if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(prop, out var v)) return "";

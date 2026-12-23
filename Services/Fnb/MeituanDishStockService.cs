@@ -46,6 +46,9 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? anchor_qty { get; set; }
             public decimal deduct_qty { get; set; }
             public decimal return_qty { get; set; }
+            /// <summary>上一个营业日（所选日期前一天 9 点到当天 9 点）的扣减和退库</summary>
+            public decimal prev_deduct_qty { get; set; }
+            public decimal prev_return_qty { get; set; }
             public decimal? theoretical_qty { get; set; }
             public decimal? saved_actual_qty { get; set; }
             public decimal? saved_diff_qty { get; set; }
@@ -69,6 +72,7 @@ namespace SnowmeetApi.Services.Fnb
         {
             public string date { get; set; } = "";
             public string as_of_time { get; set; } = "";
+            public string prev_date { get; set; } = "";
             public bool is_today { get; set; }
             public bool is_realtime { get; set; }
             public string categories { get; set; } = "";
@@ -254,6 +258,8 @@ namespace SnowmeetApi.Services.Fnb
                 .GroupBy(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()))
                 .ToDictionary(g => g.Key, g => g.ToList());
 
+            DateTime prevEnd = date.AddHours(9);
+            DateTime prevStart = prevEnd.AddDays(-1);
             var items = new List<DishStockSnapshotItem>();
             foreach (var kv in metaByKey)
             {
@@ -287,6 +293,10 @@ namespace SnowmeetApi.Services.Fnb
                     theoretical = latestOp.set_qty!.Value - deduct + ret;
                 }
 
+                var prevDay = deltasByKey.TryGetValue(key, out var all)
+                    ? all.Where(d => d.window_start >= prevStart && d.window_start < prevEnd).ToList()
+                    : new List<MeituanDishOutStockDelta>();
+
                 MeituanDishStocktakeLine? savedLine = null;
                 savedLineMap?.TryGetValue(key, out savedLine);
 
@@ -303,6 +313,8 @@ namespace SnowmeetApi.Services.Fnb
                     anchor_qty = tracked ? latestOp!.set_qty : null,
                     deduct_qty = deduct,
                     return_qty = ret,
+                    prev_deduct_qty = prevDay.Sum(d => d.deduct_qty),
+                    prev_return_qty = prevDay.Sum(d => d.return_qty),
                     theoretical_qty = theoretical,
                     saved_actual_qty = savedLine?.actual_qty,
                     saved_diff_qty = savedLine?.diff_qty,
@@ -348,6 +360,7 @@ namespace SnowmeetApi.Services.Fnb
             {
                 date = date.ToString("yyyy-MM-dd"),
                 as_of_time = asOfTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                prev_date = prevStart.ToString("yyyy-MM-dd"),
                 is_today = isToday,
                 is_realtime = isRealtime,
                 categories = normalizedCats,
@@ -564,6 +577,18 @@ namespace SnowmeetApi.Services.Fnb
             public string? note { get; set; }
         }
 
+        /// <summary>小程序订单关联的美团单里的这个菜，一笔一条：item_time 点单（对应扣减），return_time 退菜（对应退库）</summary>
+        public sealed class DishOrderLine
+        {
+            public int order_id { get; set; }
+            public string order_code { get; set; } = "";
+            public string meituan_order_no { get; set; } = "";
+            public string table_name { get; set; } = "";
+            public decimal qty { get; set; }
+            public string item_time { get; set; } = "";
+            public string? return_time { get; set; }
+        }
+
         public sealed class DishStockHistoryResponse
         {
             public string dish_code { get; set; } = "";
@@ -574,12 +599,14 @@ namespace SnowmeetApi.Services.Fnb
             public bool tracked { get; set; }
             public decimal? current_stock { get; set; }
             public List<DishStockHistoryEvent> events { get; set; } = new();
+            public List<DishOrderLine> order_lines { get; set; } = new();
         }
 
         public async Task<DishStockHistoryResponse> GetDishHistoryAsync(
             string dishCode,
             string? dishTag = null,
             int days = 30,
+            bool includeTest = false,
             CancellationToken ct = default)
         {
             string code = (dishCode ?? "").Trim();
@@ -735,8 +762,48 @@ namespace SnowmeetApi.Services.Fnb
                 unit_name = unitName,
                 tracked = tracked,
                 current_stock = runningStock,
-                events = events
+                events = events,
+                order_lines = await LoadLinkedOrderLinesAsync(code, cutoff, includeTest, ct)
             };
+        }
+
+        async Task<List<DishOrderLine>> LoadLinkedOrderLinesAsync(string code, DateTime? cutoff, bool includeTest, CancellationToken ct)
+        {
+            // 跨营业日的单按开单时间多往前取两天，再按每一笔的时间精确筛
+            DateTime? orderFrom = cutoff?.AddDays(-2);
+            var rows = await (from l in _db.meituanOrderLink.AsNoTracking()
+                              join o in _db.order.AsNoTracking() on l.order_id equals o.id
+                              join m in _db.meituanOrder.AsNoTracking() on l.meituan_order_id equals m.id
+                              where l.active && o.valid == 1 && (o.is_test == 0 || (includeTest && o.is_test == 1))
+                                    && (orderFrom == null || m.order_time == null || m.order_time >= orderFrom)
+                                    && m.latest_json.Contains(code)
+                              orderby l.id
+                              select new { l.meituan_order_id, o.id, o.code, m.order_no, m.table_no, m.raw_table_name, m.latest_json })
+                .ToListAsync(ct);
+
+            var result = new List<DishOrderLine>();
+            // 一张美团单关联多张小程序单（分开付款）时只算一次，单号都列出来
+            foreach (var g in rows.GroupBy(x => x.meituan_order_id))
+            {
+                var first = g.First();
+                string codes = string.Join("、", g.Select(x => (x.code ?? "").Trim()).Where(x => x.Length > 0).Distinct());
+                string table = string.IsNullOrWhiteSpace(first.table_no) ? MeituanOrderSyncService.NormalizeTableNo(first.raw_table_name) : first.table_no!;
+                foreach (var line in MeituanOrderViewService.ReadDishTimeLines(first.latest_json, code))
+                {
+                    if (cutoff.HasValue && line.ItemTime < cutoff.Value && !(line.ReturnTime >= cutoff.Value)) continue;
+                    result.Add(new DishOrderLine
+                    {
+                        order_id = first.id,
+                        order_code = codes,
+                        meituan_order_no = first.order_no,
+                        table_name = table,
+                        qty = line.Qty,
+                        item_time = line.ItemTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                        return_time = line.ReturnTime?.ToString("yyyy-MM-dd HH:mm:ss")
+                    });
+                }
+            }
+            return result.OrderBy(x => x.item_time, StringComparer.Ordinal).ToList();
         }
     }
 }
