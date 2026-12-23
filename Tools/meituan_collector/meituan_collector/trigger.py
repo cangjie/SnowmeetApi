@@ -15,7 +15,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
-from . import categories, tables
+from . import categories, dish_orders, tables
 from .config import Config
 from .log import log
 from .storage import read_json
@@ -384,6 +384,16 @@ class TriggerServer:
                     "captured_at": (doc or {}).get("capturedAt"),
                     "tables": (doc or {}).get("tables") or [],
                 })
+                return
+
+            if path == "/dish-orders":
+                if method != "GET":
+                    await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
+                    return
+                code = (query.get("code", [""])[0] or "").strip()
+                days_raw = query.get("days", ["30"])[0]
+                orders = await asyncio.to_thread(dish_orders.find, self.out_dir, code, int(days_raw) if days_raw.isdigit() else 30)
+                await self._send_json(writer, 200, {"ok": True, "orders": orders})
                 return
 
             if path == "/trigger/today":

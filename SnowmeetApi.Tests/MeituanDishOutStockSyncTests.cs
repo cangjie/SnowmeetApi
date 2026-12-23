@@ -190,6 +190,58 @@ public class MeituanDishOutStockSyncTests
     }
 
     [Fact]
+    public async Task Snapshot_shows_the_last_query_time_even_when_nothing_was_deducted()
+    {
+        await using var f = await CoachFixture.Create();
+        string tmpDir = Path.Combine(Path.GetTempPath(), "mt_query_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        string prevWorking = Util.workingPath;
+        Util.workingPath = tmpDir;
+        try
+        {
+            File.WriteAllText(Path.Combine(tmpDir, "config.meituanCollectorToken"), "secret-token-123");
+            string statePath = Path.Combine(tmpDir, "state.json");
+            MeituanCollectorMonitor Monitor() => new(_ => Task.FromResult(true), () => new DateTime(2026, 12, 23, 11, 35, 0), statePath); // 北京 19:35
+            MeituanCollectorController Ctrl(string token = "secret-token-123")
+            {
+                var ctrl = new MeituanCollectorController(Monitor(), new MeituanCollectorTriggerClient(), f.Db)
+                {
+                    ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+                };
+                ctrl.ControllerContext.HttpContext.Request.Headers["X-Collector-Token"] = token;
+                return ctrl;
+            }
+            async Task Sync(string start, string end, decimal deduct = 0, string token = "secret-token-123")
+            {
+                var slice = new MeituanDishOutStockSyncService.SyncDeltaSlice { window_start = start, window_end = end };
+                if (deduct > 0) slice.items.Add(new() { dish_code = "101", dish_name = "椰子水", category_name = "饮料", deduct_qty = deduct });
+                await Ctrl(token).SyncDishOutStockRealtime(new() { deltas = new() { slice } });
+            }
+            // 每次都用新的 monitor 读，等于服务重启后也还在
+            async Task<string?> Shown()
+            {
+                var ok = Assert.IsType<OkObjectResult>((await Ctrl().DishStockSnapshot(sessionKey: "session-7")).Result);
+                return Assert.IsType<ApiResult<MeituanDishStockService.DishStockSnapshotResponse?>>(ok.Value).data!.last_sync_at;
+            }
+
+            Assert.Null(await Shown());
+            await Sync("2026-12-23 19:09:14", "2026-12-23 19:15:00", deduct: 1);
+            Assert.Equal("2026-12-23 19:15:00", await Shown());
+            await Sync("2026-12-23 19:15:01", "2026-12-23 19:30:49");                        // 没有新扣减
+            Assert.Equal("2026-12-23 19:30:49", await Shown());
+            await Sync("2026-12-20 09:00:00", "2026-12-20 12:00:00", deduct: 2);             // 补查历史
+            await Sync("2026-12-23 19:30:50", "2026-12-24 08:00:00");                        // 时间不对（未来）
+            await Sync("2026-12-23 19:30:50", "2026-12-23 19:34:00", token: "bad");          // 未授权
+            Assert.Equal("2026-12-23 19:30:49", await Shown());
+        }
+        finally
+        {
+            Util.workingPath = prevWorking;
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task RealtimeSync_And_DishStockSnapshot_CalculatesResetAndHistoryCorrectly()
     {
         await using var f = await CoachFixture.Create();

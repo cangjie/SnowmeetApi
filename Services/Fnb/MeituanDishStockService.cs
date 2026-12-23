@@ -600,6 +600,8 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? current_stock { get; set; }
             public List<DishStockHistoryEvent> events { get; set; } = new();
             public List<DishOrderLine> order_lines { get; set; } = new();
+            /// <summary>没有关联小程序订单的美团单里这道菜的每一笔，只用来显示桌号；null 表示没查到采集机。</summary>
+            public List<DishOrderLine>? unlinked_lines { get; set; }
         }
 
         public async Task<DishStockHistoryResponse> GetDishHistoryAsync(

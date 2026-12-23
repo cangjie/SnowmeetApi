@@ -63,6 +63,8 @@ namespace SnowmeetApi.Services.Fnb
             public string? error_last_message { get; set; }
             public DateTime? offline_alerted_utc { get; set; }
             public DateTime? stalled_alerted_utc { get; set; }
+            /// <summary>沽清数据最近一次成功查到美团的哪个时刻（北京时间），没有新扣减也会往前走。</summary>
+            public DateTime? dish_stock_queried_at { get; set; }
         }
 
         public static bool IsIgnorableErrorMessage(string? message) =>
@@ -105,6 +107,25 @@ namespace SnowmeetApi.Services.Fnb
                 File.Move(tmp, _statePath, true);
             }
             catch { }
+        }
+
+        /// <summary>采集机上报一次沽清查询后调用。只往前走：补查历史时段不会把时间改回去。</summary>
+        public async Task RecordDishStockQueryAsync(MeituanDishOutStockSyncService.SyncRealtimeRequest body)
+        {
+            DateTime limit = _utcNow() + Beijing + TimeSpan.FromMinutes(5);
+            DateTime? end = null;
+            foreach (var slice in body.deltas ?? new List<MeituanDishOutStockSyncService.SyncDeltaSlice>())
+                if (DateTime.TryParse(slice?.window_end?.Trim(), out var we) && we <= limit && (end == null || we > end))
+                    end = we;
+            if (end == null) return;
+            await _gate.WaitAsync();
+            try
+            {
+                if (Current.dish_stock_queried_at >= end) return;
+                Current.dish_stock_queried_at = end;
+                Save();
+            }
+            finally { _gate.Release(); }
         }
 
         static string Bj(DateTime? utc) => utc == null ? "未知" : (utc.Value + Beijing).ToString("MM-dd HH:mm");

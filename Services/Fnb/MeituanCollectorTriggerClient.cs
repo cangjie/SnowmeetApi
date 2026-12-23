@@ -102,6 +102,33 @@ namespace SnowmeetApi.Services.Fnb
             return _tables;
         }
 
+        /// <summary>采集机上全部订单里这道菜的每一笔（含没关联小程序订单的）。采集机连不上或版本旧时返回 null。</summary>
+        public async Task<List<MeituanDishStockService.DishOrderLine>?> GetDishOrderLinesAsync(string dishCode, int days, CancellationToken ct = default)
+        {
+            string code = dishCode.Trim();
+            var res = await SendAsync(HttpMethod.Get, $"/dish-orders?code={Uri.EscapeDataString(code)}&days={days}", TimeSpan.FromSeconds(6), ct);
+            if (!res.Ok || res.Data is not JsonElement root || root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("orders", out var orders) || orders.ValueKind != JsonValueKind.Array)
+                return null;
+            static string Text(JsonElement el, string name) =>
+                el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+            var lines = new List<MeituanDishStockService.DishOrderLine>();
+            foreach (var order in orders.EnumerateArray())
+            {
+                if (order.ValueKind != JsonValueKind.Object || !order.TryGetProperty("items", out var items)) continue;
+                foreach (var line in MeituanOrderViewService.ReadDishTimeLines($"{{\"detail\":{{\"itemList\":{items.GetRawText()}}}}}", code))
+                    lines.Add(new MeituanDishStockService.DishOrderLine
+                    {
+                        meituan_order_no = Text(order, "order_no"),
+                        table_name = MeituanOrderSyncService.NormalizeTableNo(Text(order, "table")),
+                        qty = line.Qty,
+                        item_time = line.ItemTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                        return_time = line.ReturnTime?.ToString("yyyy-MM-dd HH:mm:ss")
+                    });
+            }
+            return lines;
+        }
+
         static TableList? ParseTables(JsonElement root)
         {
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("tables", out var rows) || rows.ValueKind != JsonValueKind.Array) return null;

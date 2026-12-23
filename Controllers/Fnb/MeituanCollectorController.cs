@@ -550,6 +550,7 @@ namespace SnowmeetApi.Controllers.Fnb
             try
             {
                 var res = await _dishOutStockSync.SyncRealtimeAsync(body, ct);
+                await _monitor.RecordDishStockQueryAsync(body);
                 return Ok(new ApiResult<MeituanDishOutStockSyncService.SyncRealtimeResult?> { code = 0, message = "", data = res });
             }
             catch (ArgumentException ex)
@@ -590,6 +591,9 @@ namespace SnowmeetApi.Controllers.Fnb
 
             var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct);
             snapshot.refresh_warning = refreshWarning;
+            // 显示最近一次成功查询美团的时间；明细表只在有扣减时才有新行，不能代表查询时间
+            if (_monitor.Current.dish_stock_queried_at is DateTime queriedAt)
+                snapshot.last_sync_at = queriedAt.ToString("yyyy-MM-dd HH:mm:ss");
             return Ok(new ApiResult<MeituanDishStockService.DishStockSnapshotResponse?> { code = 0, message = "", data = snapshot });
         }
 
@@ -662,7 +666,11 @@ namespace SnowmeetApi.Controllers.Fnb
             var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
             if (string.IsNullOrWhiteSpace(dishCode))
                 return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 1, message = "dishCode 不能为空", data = null });
+            // 没关联的美团单不入库，桌号要到采集机上查；查不到就不显示桌号
+            var allLines = _trigger.GetDishOrderLinesAsync(dishCode, days, ct);
             var res = await _dishStock.GetDishHistoryAsync(dishCode, dishTag, days, includeTestLinks, ct);
+            var linkedNos = res.order_lines.Select(x => x.meituan_order_no).ToHashSet();
+            res.unlinked_lines = (await allLines)?.Where(x => !linkedNos.Contains(x.meituan_order_no)).ToList();
             return Ok(new ApiResult<MeituanDishStockService.DishStockHistoryResponse?> { code = 0, message = "", data = res });
         }
 

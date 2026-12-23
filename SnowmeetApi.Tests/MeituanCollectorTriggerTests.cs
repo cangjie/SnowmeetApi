@@ -115,6 +115,47 @@ public class MeituanCollectorTriggerTests
     }
 
     [Fact]
+    public async Task DishStockHistory_没关联的美团单带桌号_已关联的不重复_采集机连不上时为空()
+    {
+        await using var f = await CoachFixture.Create();
+        var at = DateTime.Today.AddDays(-1).AddHours(18);
+        long ms = new DateTimeOffset(at, TimeSpan.FromHours(8)).ToUnixTimeMilliseconds();
+        string item = $$"""{"spuId":101,"count":2,"status":3,"createdTime":{{ms}},"modifyTime":{{ms + 60000}}}""";
+        var linked = new MeituanOrder { order_no = "N1", raw_table_name = "【卡2】", order_time = at, latest_json = $$$"""{"detail":{"itemList":[{{{item}}}]}}""" };
+        var mini = new Order { code = "QJ_A", valid = 1, shop = "x", type = "餐饮" };
+        f.Db.AddRange(linked, mini);
+        await f.Db.SaveChangesAsync();
+        f.Db.meituanOrderLink.Add(new MeituanOrderLink { meituan_order_id = linked.id, meituan_order_no = "N1", order_id = mini.id, active = true });
+        await f.Db.SaveChangesAsync();
+
+        bool online = true;
+        var handler = new StubHandler(_ => online
+            ? new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"ok":true,"orders":[{"order_no":"N1","table":"【卡2】","items":[{{item}}]},{"order_no":"N2","table":"【厅6】","items":[{{item}}]}]}""", Encoding.UTF8, "application/json")
+            }
+            : throw new HttpRequestException("refused"));
+        var ctrl = new MeituanCollectorController(new MeituanCollectorMonitor(_ => Task.FromResult(true)), new MeituanCollectorTriggerClient(new HttpClient(handler), Cfg), f.NewContext())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        async Task<MeituanDishStockService.DishStockHistoryResponse> Get() =>
+            Assert.IsType<ApiResult<MeituanDishStockService.DishStockHistoryResponse?>>(Assert.IsType<OkObjectResult>((await ctrl.DishStockHistory("101", sessionKey: "session-7")).Result).Value).data!;
+
+        var res = await Get();
+        Assert.Equal("/dish-orders?code=101&days=30", handler.Requests.Single().RequestUri!.PathAndQuery);
+        Assert.Equal("N1", Assert.Single(res.order_lines).meituan_order_no);
+        var line = Assert.Single(res.unlinked_lines!);
+        Assert.Equal(("N2", "厅6", 2m, at.ToString("yyyy-MM-dd HH:mm:ss"), at.AddMinutes(1).ToString("yyyy-MM-dd HH:mm:ss")),
+            (line.meituan_order_no, line.table_name, line.qty, line.item_time, line.return_time));
+
+        online = false;
+        res = await Get();
+        Assert.Null(res.unlinked_lines);
+        Assert.Single(res.order_lines);
+    }
+
+    [Fact]
     public async Task Tables_去掉书名括号_缓存_采集机连不上时沿用上一次()
     {
         await using var f = await CoachFixture.Create();
