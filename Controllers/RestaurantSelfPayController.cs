@@ -344,12 +344,35 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             : JsonSerializer.Serialize(new { version = 2, tables }), null);
     }
 
+    private sealed record TableOpenOrder(string MeituanOrderNo, decimal Receivable);
+
+    // 该桌还没付款、美团也没结账的小程序订单。出码时没带美团单号（店员手动填金额）就沿用它，免得同一笔账建两张单（用户 2026-12-23 定）。
+    // 同桌不止一张时不猜，照旧按新单处理。
+    private async Task<TableOpenOrder?> FindTableOpenOrderAsync(string tableNo, bool isTest)
+    {
+        var table = MeituanOrderSyncService.NormalizeTableNo(tableNo);
+        if (table.Length == 0) return null;
+        var since = DateTime.Now.AddDays(-1);
+        var test = isTest ? 1 : 0;
+        var rows = await (
+            from l in db.meituanOrderLink.AsNoTracking()
+            join m in db.meituanOrder.AsNoTracking() on l.meituan_order_id equals m.id
+            join o in db.order.AsNoTracking() on l.order_id equals o.id
+            where l.active && m.status == 200 && m.table_no == table
+                && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.create_date >= since
+                && o.valid == 1 && o.closed == 0 && o.dealed == 0 && o.is_test == test && (o.pay_option == null || o.pay_option != "挂账")
+                && !db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
+            select new { l.meituan_order_no, m.receivable }).Distinct().Take(2).ToListAsync();
+        return rows.Count == 1 ? new TableOpenOrder(rows[0].meituan_order_no, rows[0].receivable) : null;
+    }
+
     [HttpPost]
     public async Task<ActionResult<ApiResult<object?>>> Create([FromBody] CreateBody body, string sessionKey)
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
         string? selection = null;
+        TableOpenOrder? reused = null;
         if (body?.tables != null)
         {
             if (body.flowVersion < 2) return Ok(Error("请更新小程序后重试"));
@@ -357,6 +380,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             if (tableError != null) return Ok(Error(tableError));
             var (json, modeError) = IndependentSelection(tables, body.allocationMode);
             if (modeError != null) return Ok(Error(modeError));
+            if (string.IsNullOrWhiteSpace(body.meituanOrderNo) && tables.Length == 1)
+            {
+                reused = await FindTableOpenOrderAsync(tables[0].tableNo, DefaultTestForStaff(staff.id));
+                if (reused != null) body.meituanOrderNo = reused.MeituanOrderNo;
+            }
             selection = AttachMeituanOrderNo(json!, body.meituanOrderNo);
             try
             {
@@ -381,7 +409,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var bill = body.billAmount!.Value;
             var normalizedDiscounts = RestaurantDiscountService.ValidateAndNormalize(body.discounts);
             decimal? mtReceivable = body.meituanReceivable ??
-                (MeituanUnpaidSnapshotCache.TryGet(mtNo, out var cachedSnap) && cachedSnap != null ? cachedSnap.receivable : (decimal?)null);
+                (MeituanUnpaidSnapshotCache.TryGet(mtNo, out var cachedSnap) && cachedSnap != null ? cachedSnap.receivable : reused?.Receivable);
             bool isTest = DefaultTestForStaff(staff.id);
             var fullSelection = AttachPreCreatedMeta(selection, mtReceivable, true);
             var (cleanTables, _) = CleanTables(body.tables);
@@ -422,6 +450,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 {
                     return Ok(Error("该美团订单已处理，请前往订单明细查看"));
                 }
+                // 前一位顾客扫了旧码没付完，留下的支付单要先作废，否则扫新码的顾客会被拦住
+                if (reused != null && !await new OrderController(db, config, http).InvalidatePendingOrderPayments(existingOrder, staff.id, "餐饮自助收款沿用原单重新出码"))
+                    return Ok(Error("原收款未能取消，请先核查支付状态"));
 
                 var activeSessions = await db.restaurantSelfPaySession.AsTracking()
                     .Where(x => x.order_id == existingOrder.id && !x.stopped)
@@ -448,7 +479,19 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 existingOrder.update_date = DateTime.Now;
                 await db.SaveChangesAsync();
 
-                await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(existingOrder.id, bill, normalizedDiscounts, staff.id);
+                // 手动填的金额正好是原单应付、又没另选优惠：原单上的优惠保留
+                var keepDiscounts = false;
+                if (reused != null && normalizedDiscounts.Count == 0)
+                {
+                    var current = await db.order.AsNoTracking().Include(o => o.discounts).SingleAsync(o => o.id == existingOrder.id);
+                    keepDiscounts = Math.Round((decimal)current.totalCharge, 2, MidpointRounding.AwayFromZero) == bill;
+                    if (keepDiscounts)
+                        fullSelection = AttachDiscounts(fullSelection, current.discounts!
+                            .Where(d => d.valid == 1 && d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType).OrderBy(d => d.id)
+                            .Select(d => new SelfPayDiscountItem(d.biz_type ?? "", (decimal)d.amount, d.memo)).ToList());
+                }
+                if (!keepDiscounts)
+                    await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(existingOrder.id, bill, normalizedDiscounts, staff.id);
 
                 if (!amountChanged && latestSession != null && latestSession.scan_date == null && PayChannel(latestSession) == channel)
                 {
