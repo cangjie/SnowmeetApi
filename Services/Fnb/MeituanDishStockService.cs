@@ -49,6 +49,10 @@ namespace SnowmeetApi.Services.Fnb
             /// <summary>上一个营业日（所选日期前一天 9 点到当天 9 点）的扣减和退库</summary>
             public decimal prev_deduct_qty { get; set; }
             public decimal prev_return_qty { get; set; }
+            /// <summary>按时间段查询时才有：期内入库（总数调高）、出库（扣减 + 总数调低）、退库（退菜）；从没设过总数的菜为 null</summary>
+            public decimal? in_qty { get; set; }
+            public decimal? out_qty { get; set; }
+            public decimal? period_return_qty { get; set; }
             public decimal? theoretical_qty { get; set; }
             public decimal? saved_actual_qty { get; set; }
             public decimal? saved_diff_qty { get; set; }
@@ -71,6 +75,8 @@ namespace SnowmeetApi.Services.Fnb
         public sealed class DishStockSnapshotResponse
         {
             public string date { get; set; } = "";
+            /// <summary>按时间段查询时的统计起点</summary>
+            public string? period_start { get; set; }
             public string as_of_time { get; set; } = "";
             public string prev_date { get; set; } = "";
             public bool is_today { get; set; }
@@ -157,27 +163,77 @@ namespace SnowmeetApi.Services.Fnb
             _ => 2
         };
 
+        /// <summary>营业日从早上 9 点算到次日 9 点</summary>
+        const int BizStartHour = 9;
+
+        static DateTime BizDayStart(DateTime time) => time.AddHours(-BizStartHour).Date.AddHours(BizStartHour);
+
+        // 期内出入库。和库存推算同一口径：只有设了总数的时候扣减才算数。
+        // 取消设置后再设总数，和取消前最后的库存比，不把整个总数都算成入库。
+        static (decimal? In, decimal? Out, decimal? Return) PeriodFlow(
+            IEnumerable<MeituanDishOutStockOp> ops, IEnumerable<MeituanDishOutStockDelta> deltas, DateTime start, DateTime end)
+        {
+            var timeline = ops.Where(o => o.op_time <= end)
+                .Select(o => (Time: o.op_time, Order: 0, Id: o.id, Op: (MeituanDishOutStockOp?)o, Delta: (MeituanDishOutStockDelta?)null))
+                .Concat(deltas.Where(d => d.window_start <= end)
+                    .Select(d => (Time: d.window_start, Order: 1, Id: d.id, Op: (MeituanDishOutStockOp?)null, Delta: (MeituanDishOutStockDelta?)d)))
+                .OrderBy(x => x.Time).ThenBy(x => x.Order).ThenBy(x => x.Id);
+            bool tracked = false, everTracked = false;
+            decimal stock = 0m, inQty = 0m, outQty = 0m, returnQty = 0m;
+            foreach (var x in timeline)
+            {
+                decimal add = 0m, sub, ret = 0m;
+                if (x.Op != null)
+                {
+                    tracked = string.Equals(x.Op.plan_type.Trim(), "按总数设置", StringComparison.Ordinal) && x.Op.set_qty.HasValue;
+                    if (!tracked) continue;
+                    everTracked = true;
+                    decimal change = x.Op.set_qty!.Value - stock;
+                    add = Math.Max(change, 0m);
+                    sub = Math.Max(-change, 0m);
+                }
+                else
+                {
+                    if (!tracked) continue;
+                    ret = x.Delta!.return_qty;
+                    sub = x.Delta.deduct_qty;
+                }
+                stock += add - sub + ret;
+                if (x.Time < start) continue;
+                inQty += add;
+                outQty += sub;
+                returnQty += ret;
+            }
+            return everTracked ? (inQty, outQty, returnQty) : (null, null, null);
+        }
+
+        /// <param name="rangeStart">给了就按时间段查：从这天 9 点到 targetDate 次日 9 点（没到就算到现在）</param>
         public async Task<DishStockSnapshotResponse> GetSnapshotAsync(
             DateTime? targetDate = null,
             TimeSpan? targetTime = null,
             string? categoriesCsv = null,
             int? stocktakeId = null,
             DateTime? nowOverride = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            DateTime? rangeStart = null)
         {
             DateTime now = nowOverride ?? DateTime.Now;
             DateTime date = (targetDate ?? now.Date).Date;
-            bool isToday = date == now.Date;
+            DateTime? firstDate = rangeStart?.Date;
+            if (firstDate > date) firstDate = date;
+            DateTime rangeEnd = date.AddDays(1).AddHours(BizStartHour);
+            bool isToday = firstDate.HasValue ? rangeEnd > now : date == now.Date;
+            DateTime listFrom = firstDate ?? date;
 
             var dayStocktakes = await _db.meituanDishStocktake.AsNoTracking()
-                .Where(x => x.stocktake_date == date)
+                .Where(x => x.stocktake_date >= listFrom && x.stocktake_date <= date)
                 .OrderByDescending(x => x.id)
                 .ToListAsync(ct);
 
             MeituanDishStocktake? selected = null;
             if (stocktakeId.HasValue)
                 selected = dayStocktakes.FirstOrDefault(x => x.id == stocktakeId.Value);
-            else if (!isToday && !targetTime.HasValue && dayStocktakes.Count > 0)
+            else if (!firstDate.HasValue && !isToday && !targetTime.HasValue && dayStocktakes.Count > 0)
                 selected = dayStocktakes[0];
 
             DateTime asOfTime;
@@ -185,6 +241,11 @@ namespace SnowmeetApi.Services.Fnb
             if (selected != null)
             {
                 asOfTime = selected.as_of_time;
+            }
+            else if (firstDate.HasValue)
+            {
+                isRealtime = isToday;
+                asOfTime = isToday ? now : rangeEnd.AddSeconds(-1);
             }
             else if (targetTime.HasValue)
             {
@@ -199,6 +260,10 @@ namespace SnowmeetApi.Services.Fnb
             {
                 asOfTime = date.AddHours(9);
             }
+
+            DateTime? periodStart = firstDate?.AddHours(BizStartHour);
+            // 以前半夜存的盘点记在自然日上，盘点时刻早于当天 9 点，从那个营业日算起
+            if (selected != null && periodStart > asOfTime) periodStart = BizDayStart(asOfTime);
 
             var filterCats = ParseCategories(categoriesCsv, out string normalizedCats);
 
@@ -252,7 +317,7 @@ namespace SnowmeetApi.Services.Fnb
 
             var opsByKey = ops
                 .GroupBy(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()))
-                .ToDictionary(g => g.Key, g => g.Last());
+                .ToDictionary(g => g.Key, g => g.ToList());
 
             var deltasByKey = deltas
                 .GroupBy(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()))
@@ -268,7 +333,8 @@ namespace SnowmeetApi.Services.Fnb
                 if (filterCats != null && !filterCats.Contains(meta.Cat))
                     continue;
 
-                opsByKey.TryGetValue(key, out var latestOp);
+                opsByKey.TryGetValue(key, out var opList);
+                var latestOp = opList?[^1];
                 bool tracked = latestOp != null &&
                                string.Equals(latestOp.plan_type.Trim(), "按总数设置", StringComparison.Ordinal) &&
                                latestOp.set_qty.HasValue;
@@ -297,6 +363,10 @@ namespace SnowmeetApi.Services.Fnb
                     ? all.Where(d => d.window_start >= prevStart && d.window_start < prevEnd).ToList()
                     : new List<MeituanDishOutStockDelta>();
 
+                var flow = periodStart.HasValue
+                    ? PeriodFlow(opList ?? new(), all ?? new(), periodStart.Value, asOfTime)
+                    : (In: null, Out: null, Return: null);
+
                 MeituanDishStocktakeLine? savedLine = null;
                 savedLineMap?.TryGetValue(key, out savedLine);
 
@@ -315,6 +385,9 @@ namespace SnowmeetApi.Services.Fnb
                     return_qty = ret,
                     prev_deduct_qty = prevDay.Sum(d => d.deduct_qty),
                     prev_return_qty = prevDay.Sum(d => d.return_qty),
+                    in_qty = flow.In,
+                    out_qty = flow.Out,
+                    period_return_qty = flow.Return,
                     theoretical_qty = theoretical,
                     saved_actual_qty = savedLine?.actual_qty,
                     saved_diff_qty = savedLine?.diff_qty,
@@ -359,6 +432,7 @@ namespace SnowmeetApi.Services.Fnb
             return new DishStockSnapshotResponse
             {
                 date = date.ToString("yyyy-MM-dd"),
+                period_start = periodStart?.ToString("yyyy-MM-dd HH:mm:ss"),
                 as_of_time = asOfTime.ToString("yyyy-MM-dd HH:mm:ss"),
                 prev_date = prevStart.ToString("yyyy-MM-dd"),
                 is_today = isToday,

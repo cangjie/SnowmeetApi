@@ -566,7 +566,8 @@ namespace SnowmeetApi.Controllers.Fnb
             string? categories = null,
             int? stocktakeId = null,
             bool refresh = false,
-            string? sessionKey = null)
+            string? sessionKey = null,
+            string? startDate = null)
         {
             var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
             if (!authorized) return Unauthorized();
@@ -582,14 +583,21 @@ namespace SnowmeetApi.Controllers.Fnb
                 targetTime = parsedTime;
 
             string? refreshWarning = null;
-            if (refresh && (!targetDate.HasValue || targetDate.Value == DateTime.Today))
+            // 带 startDate 时按时间段查（startDate 9 点 到 date 次日 9 点），旧版小程序不带
+            DateTime? rangeStart = null;
+            if (targetDate.HasValue && DateTime.TryParse(startDate?.Trim(), out var parsedStart))
+                rangeStart = parsedStart.Date;
+
+            bool coversNow = !targetDate.HasValue || targetDate.Value == DateTime.Today
+                || (rangeStart.HasValue && targetDate.Value.AddDays(1).AddHours(9) > DateTime.Now);
+            if (refresh && coversNow)
             {
                 var trig = await _trigger.TriggerDishOutStockSyncAsync(wait: true, ct: ct, timeout: TimeSpan.FromSeconds(40));
                 if (!trig.Ok)
                     refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近同步数据";
             }
 
-            var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct);
+            var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct, rangeStart: rangeStart);
             snapshot.refresh_warning = refreshWarning;
             // 显示最近一次成功查询美团的时间；明细表只在有扣减时才有新行，不能代表查询时间
             if (_monitor.Current.dish_stock_queried_at is DateTime queriedAt)
