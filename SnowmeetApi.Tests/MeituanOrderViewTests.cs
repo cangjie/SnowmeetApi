@@ -173,6 +173,81 @@ public class MeituanOrderViewTests
         Assert.Equal("换辣卤花生", parsed.Dishes[2].reason);
     }
 
+    static string Op(string time, string who, string text) => JsonSerializer.Serialize(new
+    {
+        operateTime = new DateTimeOffset(DateTime.Parse("2026-12-24 " + time), TimeSpan.FromHours(8)).ToUnixTimeMilliseconds(),
+        creatorName = who, description = text
+    });
+
+    static List<RestaurantOperationLog.Event> MeituanEvents(params string[] ops)
+    {
+        using var doc = JsonDocument.Parse("{\"opLogList\":[" + string.Join(",", ops.Reverse()) + "]}");
+        return RestaurantOperationLog.FromMeituan(doc.RootElement, new DateTime(2026, 12, 24, 18, 24, 18), null);
+    }
+
+    [Fact]
+    public void OperationLog_HidesOrderedDishesAndSkipsPrintingNoise()
+    {
+        var log = MeituanEvents(
+            Op("18:20:00", "收银员", "开台：【厅4】"),
+            Op("18:24:18", "顾客/系统", "接单"),
+            Op("18:24:18", "顾客/系统", "下单制作：帕斯雀牛肉披萨x1"),
+            Op("18:34:08", "收银员", "下单制作：沙棘饮x2"),
+            Op("18:34:29", "顾客/系统", "下单制作：沙葱炒羊肉x1"),
+            Op("18:34:40", "顾客/系统", "下单制作：米饭x1"),
+            Op("18:34:43", "收银员", "退菜-取消打印退菜单：沙棘饮x2"),
+            Op("18:34:48", "收银员", "退菜：沙棘饮x2（原因:多点)(￥12.00)"),
+            Op("18:40:00", "收银员", "转台：【厅4】转【厅1】"),
+            Op("20:20:00", "收银员", "打印小票：客单"),
+            Op("20:24:18", "收银员", "结账：订单金额:￥250.00,  优惠合计:-￥10.00，(赠菜：-￥10.00),支付合计:￥240.00 (挂账消费:￥240.00)"),
+            Op("20:25:00", "收银员", "反结账：更换结账方式"),
+            Op("20:25:01", "收银员", "退款：挂账消费:￥240.00"));
+        Assert.Equal(new[] { "开台|【厅4】", "顾客下单|", "收银员加菜|", "顾客加菜|", "收银员退菜|沙棘饮x2，多点，¥12.00", "转台|【厅4】转【厅1】",
+            "收银机结账|¥240.00", "反结账|更换结账方式", "收银机退款|挂账消费:¥240.00" }, log.Select(x => x.Name + "|" + x.Detail));
+        Assert.Equal(new DateTime(2026, 12, 24, 18, 24, 18), log[1].Time);
+    }
+
+    [Fact]
+    public void OperationLog_DropsAuxiliaryUnitFromReturnedDish() =>
+        Assert.Equal("豆腐牛腩x1，多点，¥78.00", MeituanEvents(Op("16:15:20", "收银员", "退菜：豆腐牛腩x1（原因:多点)(￥78.00)(辅助单位：0.0克)"))
+            .Single(x => x.Name == "收银员退菜").Detail);
+
+    [Fact]
+    public void OperationLog_FallsBackToOrderAndCheckoutTimes()
+    {
+        var opened = new DateTime(2026, 12, 24, 18, 0, 0);
+        var log = RestaurantOperationLog.FromMeituan(default, opened, opened.AddHours(1));
+        Assert.Equal(new[] { "下单", "收银机结账" }, log.Select(x => x.Name));
+    }
+
+    [Fact]
+    public async Task OperationLog_MergesMiniProgramStepsOnlyWhenAsked()
+    {
+        await using var f = await CoachFixture.Create();
+        var db = f.NewContext();
+        var t = new DateTime(2026, 12, 24, 20, 22, 26);
+        var order = new SnowmeetApi.Models.Order { code = "OPLOG", shop = "崇礼旗舰店", type = "餐饮", create_date = t };
+        db.order.Add(order);
+        var mt = new MeituanOrder { order_no = "MT_LOG", business_date = t.Date, kind = "店内", status = 300, order_time = t.AddHours(-2),
+            checkout_time = t.AddMinutes(2), latest_json = "{\"detail\":{}}" };
+        db.meituanOrder.Add(mt);
+        await db.SaveChangesAsync();
+        db.meituanOrderLink.Add(new MeituanOrderLink { meituan_order_id = mt.id, meituan_order_no = mt.order_no, order_id = order.id, match_tier = "L1", active = true });
+        db.restaurantSelfPaySession.Add(new RestaurantSelfPaySession { code = "rs_log", staff_id = 1, order_id = order.id, create_date = t.AddMilliseconds(200),
+            scan_date = t.AddSeconds(50), expire_date = t.AddHours(1) });
+        db.orderPayment.AddRange(
+            new OrderPayment { order_id = order.id, pay_method = "微信支付", amount = 240, status = "支付成功", paid_date = t.AddSeconds(70) },
+            new OrderPayment { order_id = order.id, pay_method = "微信支付", amount = 1, status = "待支付" });
+        await db.SaveChangesAsync();
+
+        var svc = new MeituanOrderViewService(f.NewContext());
+        var log = Assert.Single(await svc.GetByOrderIdAsync(order.id, includeOperations: true)).operations;
+        Assert.Equal(new[] { "下单", "店员出收款码", "顾客扫码", "微信支付成功", "收银机结账" }, log.Select(x => x.name));
+        Assert.Equal("2026-12-24 20:23:36", log[3].time);
+        Assert.Equal("¥240.00", log[3].detail);
+        Assert.Empty(Assert.Single(await svc.GetByOrderIdAsync(order.id)).operations);
+    }
+
     [Fact]
     public async Task ViewService_BuildsListSummariesAndLineDetailViews()
     {

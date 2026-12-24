@@ -104,6 +104,8 @@ namespace SnowmeetApi.Services.Fnb
             public List<MeituanDiscountView> discounts { get; set; } = new();
             public bool isPreCreatedUnpaid { get; set; }
             public List<SelfPayDiscountItem> miniDiscounts { get; set; } = new();
+            // 只有店员看订单时才填，见 GetByOrderIdAsync 的 includeOperations
+            public List<RestaurantOperationLog.Entry> operations { get; set; } = new();
         }
 
         // 收款页弹窗用：小程序订单是否已经了结（已支付 / 已挂账 / 已招待 / 已完成 / 已关闭），没了结的是未支付、部分支付
@@ -309,7 +311,7 @@ namespace SnowmeetApi.Services.Fnb
             return map;
         }
 
-        public async Task<List<MeituanOrderDetailView>> GetByOrderIdAsync(int orderId, CancellationToken ct = default)
+        public async Task<List<MeituanOrderDetailView>> GetByOrderIdAsync(int orderId, CancellationToken ct = default, bool includeOperations = false)
         {
             if (_db == null) throw new InvalidOperationException("Database context is required");
             if (orderId <= 0) return new List<MeituanOrderDetailView>();
@@ -321,12 +323,16 @@ namespace SnowmeetApi.Services.Fnb
                 .ThenBy(l => l.id)
                 .ToListAsync(ct);
 
+            var miniEvents = includeOperations && links.Count > 0
+                ? await RestaurantOperationLog.FromMiniOrderAsync(_db, orderId, ct)
+                : new List<RestaurantOperationLog.Event>();
             var result = new List<MeituanOrderDetailView>(links.Count);
             foreach (var link in links)
             {
                 var mo = link.meituanOrder;
                 if (mo == null) continue;
                 ParsedDetail parsed = new(null, new List<MeituanDishView>(), new List<MeituanDiscountView>(), 0, 0);
+                List<RestaurantOperationLog.Event>? meituanEvents = null;
                 if (!string.IsNullOrWhiteSpace(mo.latest_json))
                 {
                     try
@@ -336,6 +342,7 @@ namespace SnowmeetApi.Services.Fnb
                             doc.RootElement.TryGetProperty("detail", out var detailEl))
                         {
                             parsed = ParseDetail(detailEl);
+                            if (includeOperations) meituanEvents = RestaurantOperationLog.FromMeituan(detailEl, mo.order_time, mo.checkout_time);
                         }
                     }
                     catch
@@ -343,8 +350,10 @@ namespace SnowmeetApi.Services.Fnb
                     }
                 }
 
+                if (includeOperations) meituanEvents ??= RestaurantOperationLog.FromMeituan(default, mo.order_time, mo.checkout_time);
                 result.Add(new MeituanOrderDetailView
                 {
+                    operations = includeOperations ? RestaurantOperationLog.Merge(meituanEvents!, miniEvents) : new(),
                     linkId = link.id,
                     meituanId = mo.id,
                     orderId = link.order_id,

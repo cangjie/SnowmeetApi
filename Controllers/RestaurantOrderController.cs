@@ -125,7 +125,7 @@ public class RestaurantOrderController(ApplicationDBContext db) : ControllerBase
     {
         var staff = await Util.GetStaffBySessionKey(db, sessionKey, sessionType);
         if (staff == null || staff.title_level < 100) return Ok(new ApiResult<List<SnowmeetApi.Services.Fnb.MeituanOrderViewService.MeituanOrderDetailView>?> { code = 1, message = "没有权限" });
-        var list = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(db).GetByOrderIdAsync(orderId, HttpContext?.RequestAborted ?? default);
+        var list = await new SnowmeetApi.Services.Fnb.MeituanOrderViewService(db).GetByOrderIdAsync(orderId, HttpContext?.RequestAborted ?? default, includeOperations: true);
         return Ok(new ApiResult<List<SnowmeetApi.Services.Fnb.MeituanOrderViewService.MeituanOrderDetailView>?> { code = 0, message = "", data = list });
     }
 
