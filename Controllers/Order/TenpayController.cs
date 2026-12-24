@@ -1100,15 +1100,14 @@ namespace SnowmeetApi.Controllers
         {
             WepayKey key = await _db.wepayKeys.Where(k => k.id == mchId)
                 .AsNoTracking().FirstOrDefaultAsync();
-            var certManager = WepayPlatformCertificates.CreateManager(key);
             var options = new WechatTenpayClientOptions()
             {
                 MerchantId = key.mch_id.Trim(),
                 MerchantV3Secret = "",
                 MerchantCertificateSerialNumber = key.key_serial.Trim(),
-                MerchantCertificatePrivateKey = key.private_key.Trim(),
-                PlatformCertificateManager = certManager
+                MerchantCertificatePrivateKey = key.private_key.Trim()
             };
+            WepayPlatformCertificates.ApplyRequestAuth(options, key);
             return new WechatTenpayClient(options);
         }
         [HttpGet]

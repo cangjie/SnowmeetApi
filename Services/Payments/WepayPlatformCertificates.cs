@@ -76,6 +76,25 @@ namespace SnowmeetApi.Services.Payments
             }
         }
 
+        /// <summary>
+        /// 主动调微信接口用（分账收款方姓名等敏感字段要加密）：商户配了微信支付公钥就用公钥加密，
+        /// 没配的老商户仍用平台证书（CreateManager，行为不变）。
+        /// </summary>
+        public static void ApplyRequestAuth(WechatTenpayClientOptions options, WepayKey key)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            ArgumentNullException.ThrowIfNull(key);
+            if (UsesPublicKey(key, key.pub_key_id))
+            {
+                options.PlatformAuthScheme = PlatformAuthScheme.PublicKey;
+                options.PlatformPublicKeyManager = CreatePublicKeyManager(key);
+            }
+            else
+            {
+                options.PlatformCertificateManager = CreateManager(key);
+            }
+        }
+
         public static bool UsesPublicKey(WepayKey key, string serial)
         {
             ArgumentNullException.ThrowIfNull(key);
