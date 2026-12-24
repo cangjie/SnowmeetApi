@@ -81,7 +81,7 @@
         link.click();
         document.body.removeChild(link);
     }
-    var tHeadTemplate = ['序号', '订单号', '订单类型', '商品名称', '起租日期', '退租日期', '结算日期', '租金', '人工分账', '系统分账', '分账成功', '剩余金额', '支付方式'];
+    var tHeadTemplate = ['序号', '订单号', '订单类型', '商品名称', '起租日期', '退租日期', '结算日期', '租金', '分账总计', '人工分账', '系统分账', '分账成功', '剩余金额', '支付方式'];
     var tHead = tHeadTemplate;
     var tData = [];
     render();
@@ -89,6 +89,11 @@
     var needToShare = 0;
     var sharedAmount = 0;
 
+
+    // 没有日期（比如还没分账成功）时显示 --，不显示 1970-01-01
+    function dateOrDash(value) {
+        return value && new Date(value).getFullYear() > 1970 ? formatDate(value) : '--';
+    }
 
     function getData() {
         //tHeadTemplate = ['序号', '门店', '日序号', '星期','订单日期', '支付时间', '订单号', '状态', '免押金', '押金', '招待', '姓名', '电话', '备注', '开单人' ,'支付方式', '商户订单号', '租金合计'];
@@ -150,7 +155,7 @@
                                         lineData[k] = formatDate(rental.realStartDate);
                                         break;
                                     case '退租日期':
-                                        lineData[k] = formatDate(rental.realEndDate);
+                                        lineData[k] = dateOrDash(rental.realEndDate);
                                         break;
                                     case '结算日期':
                                         lineData[k] = formatDate(order.close_date);
@@ -181,21 +186,24 @@
                                     lineSumData[k] = order.totalRentalSummaryAmount.toFixed(2);
                                     break;
                                 case 8:
+                                    lineSumData[k] = (shareAmounts.manual + shareAmounts.system).toFixed(2);
+                                    break;
+                                case 9:
                                     lineSumData[k] = shareAmounts.manual.toFixed(2);
                                     needToShare += parseFloat(lineSumData[k]);
                                     break;
-                                case 9:
+                                case 10:
                                     lineSumData[k] = shareAmounts.system.toFixed(2);
                                     needToShare += parseFloat(lineSumData[k]);
                                     break;
-                                case 10:
+                                case 11:
                                     lineSumData[k] = shareAmounts.success.toFixed(2);
                                     sharedAmount += shareAmounts.success;
                                     break;
-                                case 11:
+                                case 12:
                                     lineSumData[k] = shareAmounts.remaining.toFixed(2);
                                     break;
-                                case 12:
+                                case 13:
                                     lineSumData[k] = '--';
                                     break;
                                 default:
@@ -214,12 +222,12 @@
                                         for (var m = 0; m < tHead.length; m++) {
                                             switch (m) {
                                                 case 5:
-                                                    lineShareData[m] = formatDate(new Date(pShare.response_time));
+                                                    lineShareData[m] = dateOrDash(pShare.response_time);
                                                     break;
                                                 case 6:
                                                     lineShareData[m] = wlShareTradeLabel(order.orderShares[k], pShare);
                                                     break;
-                                                case 8:
+                                                case 9:
                                                     if (pShare.payment.pay_method != '微信支付' && pShare.payment.pay_method != '支付宝') {
                                                         lineShareData[m] = pShare.amount.toFixed(2);
                                                     }
@@ -227,7 +235,7 @@
                                                         lineShareData[m] = '--'
                                                     }
                                                     break;
-                                                case 9:
+                                                case 10:
                                                     if (pShare.payment.pay_method == '微信支付' || pShare.payment.pay_method == '支付宝') {
                                                         lineShareData[m] = pShare.amount.toFixed(2);
                                                     }
@@ -235,7 +243,7 @@
                                                         lineShareData[m] = '--'
                                                     }
                                                     break;
-                                                case 10:
+                                                case 11:
                                                     if (pShare.success == true) {
                                                         lineShareData[m] = pShare.amount.toFixed(2);
                                                     }
@@ -243,7 +251,7 @@
                                                         lineShareData[m] = '0.00'
                                                     }
                                                     break;
-                                                case 11:
+                                                case 12:
                                                     if (pShare.success != true) {
                                                         lineShareData[m] = pShare.amount.toFixed(2);
                                                     }
@@ -251,7 +259,7 @@
                                                         lineShareData[m] = '0.00'
                                                     }
                                                     break;
-                                                case 12:
+                                                case 13:
                                                     lineShareData[m] = pShare.payment.pay_method;
                                                     break;
                                                 default:
@@ -286,7 +294,7 @@
                                     lineData[k] = formatDate(order.biz_date);
                                     break;
                                 case '退租日期':
-                                    lineData[k] = formatDate(order.biz_date);
+                                    lineData[k] = dateOrDash(order.biz_date);
                                     break;
                                 case '结算日期':
                                     if (order.availableRefunds.length > 0) {
@@ -299,6 +307,11 @@
                                 case '租金':
                                     var amount = order.paidAmount - order.refundAmount;
                                     lineData[k] = amount.toFixed(2);
+                                    break;
+                                case '分账总计':
+                                    lineData[k] = (order.orderShares && order.orderShares.length
+                                        ? shareAmounts.manual + shareAmounts.system
+                                        : (order.paidAmount - order.refundAmount) * 0.5).toFixed(2);
                                     break;
                                 case '人工分账':
                                     var amount = order.paidAmount - order.refundAmount;
