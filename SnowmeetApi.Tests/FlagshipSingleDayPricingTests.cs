@@ -39,7 +39,7 @@ public class FlagshipSingleDayPricingTests
     }
 
     private static async Task<(int orderId, int rentalId, int itemId)> SeedPrecharged(CoachFixture f, bool useCoach = false,
-        double presetDiscount = 0, bool continueRental = true)
+        double presetDiscount = 0, bool continueRental = true, bool multiDay = false, bool manual = false)
     {
         var db = f.NewContext();
         var order = new Order { type = "租赁", shop = "崇礼旗舰店", valid = 1,
@@ -59,12 +59,13 @@ public class FlagshipSingleDayPricingTests
         db.rentItem.Add(item);
         string day = DateTime.Today.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
         db.rentalPricePreset.Add(new RentalPricePreset { rental_id = rental.id, rent_date = DateTime.Today,
-            rent_type = "日场", day_type = day, scene = "预约", price = 120, discount = presetDiscount });
+            rent_type = multiDay ? "多日" : "日场", day_type = day, scene = multiDay ? "门市" : "预约",
+            price = multiDay ? 130 : 120, discount = presetDiscount, manual = manual });
         foreach (string type in new[] { "平日", "周末" })
         {
             db.rentPrice.Add(new RentPrice { category_id = 31, shop_id = 2, day_type = type, rent_type = "日场", scene = "门市", price = 150, valid = 1 });
             db.rentPrice.Add(new RentPrice { category_id = 31, shop_id = 2, day_type = type, rent_type = "多日", scene = "门市", price = 130, valid = 1 });
-            db.rentPrice.Add(new RentPrice { category_id = 31, shop_id = 2, day_type = type, rent_type = "多日", scene = "预约", price = 100, valid = 1 });
+            if (!multiDay) db.rentPrice.Add(new RentPrice { category_id = 31, shop_id = 2, day_type = type, rent_type = "多日", scene = "预约", price = 100, valid = 1 });
         }
         await db.SaveChangesAsync();
         await Controller(f).EffectRental(rental.id, 9);
@@ -91,6 +92,48 @@ public class FlagshipSingleDayPricingTests
         Assert.Equal(150, today.amount);
         Assert.Equal("门市", today.scene);
         Assert.Equal(0, Assert.Single(rows, d => d.rental_date.Date == DateTime.Today.AddDays(1)).valid);
+    }
+
+    [Theory]
+    [InlineData(false, false, 150)]   // 续租前归还
+    [InlineData(true, false, 150)]    // 已预生成次日租金后归还
+    [InlineData(false, true, 130)]    // 店员手改过价的以店员为准
+    public async Task 选连租价_首日收多日价_当天归还恢复门市日场价(bool continued, bool manual, double expected)
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var s = await SeedPrecharged(f, continueRental: continued, multiDay: true, manual: manual);
+        var before = await f.NewContext().rentalDetail.AsNoTracking()
+            .Where(d => d.rental_id == s.rentalId && d.valid == 1 && d.charge_type == "租金").ToListAsync();
+        Assert.Equal(continued ? 2 : 1, before.Count);
+        Assert.All(before, d => { Assert.Equal(130, d.amount); Assert.Equal("门市", d.scene); });
+
+        var result = await Controller(f).SetRentItemStatus(s.itemId, "已归还", "session-1");
+
+        Assert.Equal(0, Assert.IsType<ApiResult<Rental>>(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(result.Result).Value).code);
+        var today = await f.NewContext().rentalDetail.SingleAsync(d => d.rental_id == s.rentalId && d.valid == 1 && d.charge_type == "租金");
+        Assert.Equal(DateTime.Today, today.rental_date.Date);
+        Assert.Equal(expected, today.amount);
+    }
+
+    [Fact]
+    public async Task 选连租价_学员卡优惠随单日价重算_改起租时间后仍按多日价()
+    {
+        await using var f = await CoachFixture.Create(withPricing: false);
+        var s = await SeedPrecharged(f, useCoach: true, continueRental: false, multiDay: true);
+        var rent = await f.NewContext().rental.SingleAsync(r => r.id == s.rentalId);
+        var next = DateTime.Today.AddHours(rent.start_date!.Value.Hour == 14 ? 15 : 14);
+        var changed = await Controller(f).ChangeRentalStartDateByStaff(s.rentalId,
+            new RentController.ChangeRentalStartDateRequest { expectedStart = rent.start_date, start = next }, "session-1");
+        Assert.Equal(0, Assert.IsType<ApiResult<Rental>>(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(changed.Result).Value).code);
+        var first = await f.NewContext().rentalDetail.SingleAsync(d => d.rental_id == s.rentalId && d.valid == 1 && d.charge_type == "租金");
+        Assert.Equal(130, first.amount);
+
+        var returned = await Controller(f).SetRentItemStatus(s.itemId, "已归还", "session-1");
+
+        Assert.Equal(0, Assert.IsType<ApiResult<Rental>>(Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(returned.Result).Value).code);
+        var db = f.NewContext();
+        Assert.Equal(150, (await db.rentalDetail.SingleAsync(d => d.id == first.id)).amount);
+        Assert.Equal(75, (await db.discount.SingleAsync(d => d.biz_id == s.rentalId && d.sub_biz_id == first.id && d.valid == 1)).amount);
     }
 
     [Fact]

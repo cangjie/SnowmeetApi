@@ -16,6 +16,12 @@ namespace SnowmeetApi.Helpers
         public const string FlagshipSingleDayMemo = "旗舰店单日门市价";
         public const string FlagshipSingleDayBaseline = "旗舰店单日价基准";
 
+        /// <summary>
+        /// 旗舰店开单选「连租价」（2026-12-25 用户要求）：第一天就按门市价目的多日价收，价格预设记 rent_type = 多日。
+        /// 当天归还只租了一天的，归还时恢复成门市日场价。
+        /// </summary>
+        public static bool IsMultiDayPreset(SnowmeetApi.Models.RentalPricePreset? preset) => (preset?.rent_type ?? "").Trim() == "多日";
+
         public static bool UsesMultiDayFromFirstDay(string? shop) => (shop ?? "").Trim() == MultiDayFromFirstDayShop;
     }
 }

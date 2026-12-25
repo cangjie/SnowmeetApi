@@ -5405,6 +5405,10 @@ namespace SnowmeetApi.Controllers
                     var presets = await _db.rentalPricePreset.AsTracking().Where(p => p.rental_id == rentalId).ToListAsync();
                     string priceScene = RentSceneRules.Normalize(presets.OrderBy(p => p.rent_date).FirstOrDefault()?.scene
                         ?? rows.OrderBy(d => d.rental_date).FirstOrDefault()?.scene);
+                    // 旗舰店开单选了「连租价」：改起租时间后只剩一天也仍按多日价，当天归还时再恢复单日价。
+                    var firstPreset = presets.OrderBy(p => p.rent_date).FirstOrDefault();
+                    bool multiDayChosen = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop)
+                        && firstPreset?.manual == false && ContinueRentRules.IsMultiDayPreset(firstPreset);
                     DateTime lastDay = rows.Where(d => d.valid == 1).Select(d => (DateTime?)d.rental_date.Date).Max()
                         ?? request.start.Date;
                     if (lastDay < request.start.Date) lastDay = request.start.Date;
@@ -5429,8 +5433,8 @@ namespace SnowmeetApi.Controllers
                         if (presets.Count(p => p.rent_date.Date == date) > 1) return Fail("存在重复价目，请先处理");
                         string dayType = presets.FirstOrDefault(p => p.rent_date.Date == date)?.day_type == "节假日"
                             ? "节假日" : date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday ? "周末" : "平日";
-                        bool flagshipSingleDay = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop) && chargeDays == 1 && date <= lastDay;
-                        string rentType = date != request.start.Date || (chargeDays >= 2 && ContinueRentRules.UsesMultiDayFromFirstDay(order.shop))
+                        bool flagshipSingleDay = ContinueRentRules.UsesMultiDayFromFirstDay(order.shop) && chargeDays == 1 && date <= lastDay && !multiDayChosen;
+                        string rentType = date != request.start.Date || multiDayChosen || (chargeDays >= 2 && ContinueRentRules.UsesMultiDayFromFirstDay(order.shop))
                             ? "多日" : request.start.Date != DateTime.Today ? "日场"
                             : request.start.Hour >= 16 ? "夜场" : request.start.Hour >= 13 ? "下午场" : "日场";
                         if (flagshipSingleDay) rentType = "日场";
@@ -6150,10 +6154,21 @@ namespace SnowmeetApi.Controllers
                 .OrderBy(d => d.rental_date).ToListAsync();
             var due = rows.Where(d => d.rental_date.Date <= now.Date).ToList();
             var future = rows.Where(d => d.rental_date.Date > now.Date).ToList();
-            if (due.Count != 1 || due[0].rental_date.Date != now.Date || future.Count == 0) return null;
+            if (due.Count != 1 || due[0].rental_date.Date != now.Date) return null;
             var first = due[0];
             var presets = await _db.rentalPricePreset.AsNoTracking().Where(p => p.rental_id == rental.id).ToListAsync();
             bool manual = presets.Any(p => p.manual);
+            if (future.Count == 0)
+            {
+                // 还没预生成次日租金：只有开单选了「连租价」的要恢复单日价；店员改过价的以店员为准。
+                if (manual || !ContinueRentRules.IsMultiDayPreset(presets.FirstOrDefault(p => p.rent_date.Date == first.rental_date.Date))
+                    || await _db.rentalBenefitDetailPreference.AsNoTracking().AnyAsync(p => p.rental_detail_id == first.id)
+                    || await _db.coreDataModLog.AsNoTracking().AnyAsync(l => l.key_value == first.id
+                        && (l.table_name == "rental_detail" || l.table_name == "RentalDetail" || l.table_name == "RentDetail")
+                        && (l.field_name == "amount" || l.field_name == "valid" || l.field_name == "scene" || l.field_name == "rent_price_id")
+                        && l.scene != ContinueRentRules.SystemContinueMemo && l.create_date >= first.create_date))
+                    return null;
+            }
             if (future.Any(d => d.memo != ContinueRentRules.SystemContinueMemo || d.rental_date.Date != now.Date.AddDays(1)))
                 return "存在人工或多日未来租金，请先核对租金明细";
             var ids = rows.Select(d => d.id).ToList();
