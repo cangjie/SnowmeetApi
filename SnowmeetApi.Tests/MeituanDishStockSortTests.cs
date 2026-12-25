@@ -18,7 +18,7 @@ public class MeituanDishStockSortTests
         var conn = new SqliteConnection("DataSource=:memory:");
         conn.Open();
         var options = new DbContextOptionsBuilder<ApplicationDBContext>()
-            .UseSqlite(conn)
+            .UseSqlite(conn).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking)
             .Options;
         var db = new ApplicationDBContext(options);
         db.Database.EnsureCreated();
@@ -136,8 +136,8 @@ public class MeituanDishStockSortTests
             Set("2026-12-20 10:00:00", 10), Set("2026-12-21 12:00:00", 20), Set("2026-12-22 12:00:00", 15),
             Set("2026-12-22 13:00:00", null), Set("2026-12-22 14:00:00", 16), Set("2026-12-21 12:00:00", null, "D2"));
         db.meituanDishOutStockDelta.AddRange(
-            Delta("2026-12-20 20:00:00", 3), Delta("2026-12-21 08:59:59", 1), // 算 12-20，剩 6
-            Delta("2026-12-21 09:00:00", 2, 1),                                // 剩 5，再设 20：入 15
+            Delta("2026-12-20 20:00:00", 3), Delta("2026-12-21 05:59:59", 1), // 算 12-20，剩 6
+            Delta("2026-12-21 06:00:00", 2, 1),                                // 剩 5，再设 20：入 15
             Delta("2026-12-22 01:00:00", 4),                                   // 半夜算 12-21，剩 16
             Delta("2026-12-22 15:00:00", 5));
         await db.SaveChangesAsync();
@@ -158,7 +158,7 @@ public class MeituanDishStockSortTests
         Assert.Equal((null, null, null, null), await Row(20, 22, "D2"));
 
         var past = await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), nowOverride: now, rangeStart: new DateTime(2026, 12, 20));
-        Assert.Equal(("2026-12-20 09:00:00", "2026-12-22 08:59:59", false), (past.period_start, past.as_of_time, past.is_realtime));
+        Assert.Equal(("2026-12-20 06:00:00", "2026-12-22 05:59:59", false), (past.period_start, past.as_of_time, past.is_realtime));
         // 半夜查前一天仍是实时
         var night = await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), nowOverride: new DateTime(2026, 12, 22, 1, 30, 0), rangeStart: new DateTime(2026, 12, 21));
         Assert.True(night.is_realtime);
@@ -174,7 +174,7 @@ public class MeituanDishStockSortTests
         db.meituanDishOutStockOp.Add(Set("2026-12-20 10:00:00", 10));
         db.meituanDishOutStockDelta.Add(Delta("2026-12-20 20:00:00", 3));
         await db.SaveChangesAsync();
-        var svc = new MeituanDishStockService(db);
+        var svc = new MeituanDishStockService(db) { AllowPastStocktake = () => true };
         // 旧版半夜存的，日期记的是自然日 12-21
         var saved = await svc.SaveStocktakeAsync(1, "店员", new MeituanDishStockService.SaveStocktakeRequest
         {
@@ -188,7 +188,219 @@ public class MeituanDishStockSortTests
         var picked = await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), stocktakeId: saved.id, nowOverride: now, rangeStart: new DateTime(2026, 12, 21));
         var d1 = picked.items.Single();
         Assert.Equal((10m, 3m, 7m, 6m), (d1.in_qty, d1.out_qty, d1.theoretical_qty, d1.saved_actual_qty));
-        Assert.Equal("2026-12-20 09:00:00", picked.period_start);
+        Assert.Equal("2026-12-20 06:00:00", picked.period_start);
+    }
+
+    [Fact]
+    public async Task Stocktake_RecordsDishesWhoseTotalDiffers()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        db.meituanDishPlace.AddRange(new MeituanDishPlace { name = "餐柜", sort_order = 1 }, new MeituanDishPlace { name = "餐库", sort_order = 2 });
+        await db.SaveChangesAsync();
+        var ids = db.meituanDishPlace.OrderBy(x => x.sort_order).Select(x => x.id).ToArray();
+        var svc = new MeituanDishStockService(db) { AllowPastStocktake = () => true };
+        MeituanDishStockService.SaveStocktakeLineInput Line(string code, decimal? theo, decimal a, decimal b) => new()
+        {
+            dish_code = code, dish_name = code, dish_tag = "店内", theoretical_qty = theo,
+            places = new() { new() { place_id = ids[0], qty = a, theoretical_qty = theo }, new() { place_id = ids[1], qty = b, theoretical_qty = 0 } }
+        };
+        Task<MeituanDishStockService.StocktakeBrief> Save(string time, params MeituanDishStockService.SaveStocktakeLineInput[] lines) =>
+            svc.SaveStocktakeAsync(9, "店员", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = time[..10], as_of_time = time, lines = lines.ToList() });
+        string Rows() => string.Join(" | ", db.meituanDishStocktakeDiff.AsNoTracking().Include(x => x.places).Where(x => x.valid == 1).OrderBy(x => x.id).ToList()
+            .Select(x => $"{x.stocktake_id} {x.dish_code} {x.as_of_time:MM-dd HH:mm} {x.theoretical_qty:0.#}/{x.actual_qty:0.#} " + string.Join(" ", x.places.OrderBy(p => p.place_id).Select(p => $"{p.place_name}{p.theoretical_qty:0.#}/{p.actual_qty:0.#}"))));
+
+        // D2 总数对得上（只是换了位置）、D3 没有理论值，都不记
+        var first = await Save("2026-12-21 22:00:00", Line("D1", 13, 5, 7), Line("D2", 6, 2, 4), Line("D3", null, 1, 0));
+        Assert.Equal($"{first.id} D1 12-21 22:00 13/12 餐柜13/5 餐库0/7", Rows());
+        // 旧小程序不分位置，只有总数
+        var old = await Save("2026-12-22 22:00:00", new MeituanDishStockService.SaveStocktakeLineInput { dish_code = "D4", dish_name = "D4", theoretical_qty = 3, actual_qty = 5 });
+        Assert.EndsWith($"{old.id} D4 12-22 22:00 3/5 ", Rows());
+        // 原样再存一次（连点、超时重发）：不多出盘点单，也不多出异常记录
+        var before = Rows();
+        db.ChangeTracker.Clear();
+        Assert.Equal(first.id, (await Save("2026-12-21 22:00:00", Line("D1", 13, 5, 7), Line("D2", 6, 2, 4), Line("D3", null, 1, 0))).id);
+        Assert.Equal((before, 2, 2), (Rows(), db.meituanDishStocktakeDiff.Count(), db.meituanDishStocktake.Count()));
+        // 不打开那张单、直接重盘：页面上的结余已经是盘过的 12，仍按第一次的理论值 13 比
+        db.ChangeTracker.Clear();
+        await Save("2026-12-21 22:00:00", Line("D1", 12, 5, 6));
+        Assert.EndsWith($"{first.id} D1 12-21 22:00 13/11 餐柜13/5 餐库0/6", Rows());
+        // 接着盘：D1 改对了，多盘了 D5，D2 清空；还是那一张单，没提到的 D3 留着
+        db.ChangeTracker.Clear();
+        var again = await svc.SaveStocktakeAsync(9, "店员", new MeituanDishStockService.SaveStocktakeRequest
+        {
+            stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00", categories = "酒水", remark = "补盘",
+            lines = new() { Line("D1", 13, 6, 7), Line("D5", 2, 1, 0) }, cleared = new() { new() { dish_code = "D2", dish_tag = "店内" } }
+        });
+        Assert.Equal((first.id, 3, 1, "全部", "补盘"), (again.id, again.total_items, again.diff_items, again.categories, again.remark));
+        Assert.Equal($"{old.id} D4 12-22 22:00 3/5  | {first.id} D5 12-21 22:00 2/1 餐柜2/1 餐库0/0", Rows());
+        db.ChangeTracker.Clear();
+        Assert.Equal("D1:6+7 D3:1+0 D5:1+0", string.Join(" ", db.meituanDishStocktakeLine.Include(l => l.places).Where(l => l.stocktake_id == first.id).ToList()
+            .OrderBy(l => l.dish_code).Select(l => l.dish_code + ":" + string.Join("+", l.places.OrderBy(p => p.place_id).Select(p => $"{p.qty:0.#}")))));
+        // 别人盘的另存一张
+        var other = await svc.SaveStocktakeAsync(10, "别人", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00", lines = new() { Line("D6", 1, 1, 0) } });
+        Assert.NotEqual(first.id, other.id);
+    }
+
+    [Fact]
+    public async Task Stocktake_ConcurrentSavesKeepOneSheet()
+    {
+        var path = System.IO.Path.GetTempFileName();
+        try
+        {
+            ApplicationDBContext Db() => new(new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite($"DataSource={path};Pooling=False").UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking).Options);
+            await using (var db = Db()) await db.Database.EnsureCreatedAsync();
+            var ids = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+            {
+                await using var db = Db();
+                return (await new MeituanDishStockService(db) { AllowPastStocktake = () => true }.SaveStocktakeAsync(9, "店员", new MeituanDishStockService.SaveStocktakeRequest
+                {
+                    stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00",
+                    lines = new() { new() { dish_code = "D1", dish_name = "D1", theoretical_qty = 3, actual_qty = 2 } }
+                })).id;
+            })));
+            await using var check = Db();
+            Assert.Equal((1, 1, 1, 1), (ids.Distinct().Count(), check.meituanDishStocktake.Count(), check.meituanDishStocktakeLine.Count(), check.meituanDishStocktakeDiff.Count()));
+        }
+        finally { System.IO.File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Snapshot_AllMeansDrinksOnly()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        MeituanDishOutStockOp Of(string code, string cat) { var op = Set("2026-12-20 10:00:00", 5, code); op.category_name = cat; return op; }
+        db.meituanDishOutStockOp.AddRange(Of("D1", "饮料"), Of("D2", "酒水"), Of("D3", "烧烤"));
+        await db.SaveChangesAsync();
+        foreach (var cats in new[] { "全部", "all", null })
+        {
+            var snap = await new MeituanDishStockService(db).GetSnapshotAsync(new DateTime(2026, 12, 21), categoriesCsv: cats);
+            Assert.Equal("D1,D2", string.Join(",", snap.items.Select(x => x.dish_code).Order()));
+            Assert.Equal(2, snap.available_categories.Count);
+        }
+    }
+
+    [Fact]
+    public async Task PastStocktake_IsRejectedUnlessTheSwitchIsOn()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        bool on = false;
+        var svc = new MeituanDishStockService(db) { AllowPastStocktake = () => on };
+        var now = DateTime.Now;
+        var today = now.AddHours(-MeituanDishStockService.BizStartHour).Date;
+        Task<MeituanDishStockService.StocktakeBrief> Save(DateTime date, DateTime asOf) => svc.SaveStocktakeAsync(1, "店员", new MeituanDishStockService.SaveStocktakeRequest
+        {
+            stocktake_date = date.ToString("yyyy-MM-dd"), as_of_time = asOf.ToString("yyyy-MM-dd HH:mm:ss"),
+            lines = new() { new() { dish_code = "D1", dish_name = "D1", theoretical_qty = 7, actual_qty = 6 } }
+        });
+        async Task<bool> Can(DateTime end, int? id = null) =>
+            (await svc.GetSnapshotAsync(end, stocktakeId: id, rangeStart: today.AddDays(-3))).can_stocktake;
+        var yesterdayEnd = today.AddHours(MeituanDishStockService.BizStartHour).AddSeconds(-1);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => Save(today.AddDays(-1), yesterdayEnd));
+        await Assert.ThrowsAsync<ArgumentException>(() => Save(today, yesterdayEnd)); // 截止日期是今天，但打开的是以前的盘点单
+        Assert.Empty(db.meituanDishStocktake);
+        await Save(today, now);
+        Assert.Equal((true, false), (await Can(today), await Can(today.AddDays(-1))));
+
+        on = true; // 打开后马上生效
+        var old = await Save(today.AddDays(-1), yesterdayEnd);
+        Assert.True(await Can(today.AddDays(-1)));
+        on = false;
+        Assert.False(await Can(today, old.id));
+    }
+
+    [Fact]
+    public async Task Stocktake_CarriesForwardByPlaceUntilTotalIsResetInMeituan()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        db.meituanDishOutStockOp.AddRange(Set("2026-12-20 10:00:00", 20), Set("2026-12-23 10:00:00", 30), Set("2026-12-23 11:00:00", 28), Set("2026-12-20 10:00:00", null, "D2"));
+        db.meituanDishOutStockDelta.AddRange(
+            Delta("2026-12-20 20:00:00", 3, 1),              // 剩 18
+            Delta("2026-12-21 20:00:00", 2),                 // 剩 16，盘到 餐柜 3、餐库 10、便柜 2 = 15
+            Delta("2026-12-22 20:00:00", 5), Delta("2026-12-22 21:00:00", 0, 1),
+            Delta("2026-12-22 22:00:00", 9, 0, "D2"));
+        db.meituanDishPlace.AddRange(new MeituanDishPlace { name = "餐柜", sort_order = 1 }, new MeituanDishPlace { name = "餐库", sort_order = 2 }, new MeituanDishPlace { name = "便柜", sort_order = 3 });
+        await db.SaveChangesAsync();
+        var ids = db.meituanDishPlace.OrderBy(x => x.sort_order).Select(x => x.id).ToArray();
+        List<MeituanDishStockService.PlaceQty> At(params decimal[] qtys) => qtys.Select((q, i) => new MeituanDishStockService.PlaceQty { place_id = ids[i], qty = q }).ToList();
+        var svc = new MeituanDishStockService(db) { AllowPastStocktake = () => true };
+        Task<MeituanDishStockService.StocktakeBrief> Save(string time, params MeituanDishStockService.SaveStocktakeLineInput[] lines) =>
+            svc.SaveStocktakeAsync(1, "店员", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = time[..10], as_of_time = time, lines = lines.ToList() });
+        var first = await Save("2026-12-21 22:00:00",
+            new MeituanDishStockService.SaveStocktakeLineInput { dish_code = "D1", dish_name = "D1", theoretical_qty = 16, places = At(3, 10, 2) },
+            new MeituanDishStockService.SaveStocktakeLineInput { dish_code = "D2", dish_name = "D2", actual_qty = 12 }); // 旧小程序不分位置
+        Assert.Equal((2, 1), (first.total_items, first.diff_items));
+
+        async Task<string> Row(int from, int to, string code = "D1", int? id = null)
+        {
+            var snap = await svc.GetSnapshotAsync(new DateTime(2026, 12, to), categoriesCsv: "全部", stocktakeId: id,
+                nowOverride: new DateTime(2026, 12, 23, 21, 0, 0), rangeStart: new DateTime(2026, 12, from));
+            var x = snap.items.Single(i => i.dish_code == code);
+            Assert.Equal(x.theoretical_qty, x.place_qtys?.Sum());
+            Assert.Equal(x.theoretical_qty, x.opening_qty + x.stock_in_qty - x.sale_qty + x.adjust_qty);
+            Assert.Equal(x.opening_qty, x.opening_place_qtys?.Sum());
+            string F(decimal? v) => v?.ToString("0.###") ?? "-";
+            return string.Join(" ", new[] { x.opening_qty, x.stock_in_qty, x.sale_qty, x.adjust_qty }.Concat((x.place_qtys ?? new List<decimal> { }).Select(q => (decimal?)q)).Append(x.theoretical_qty).Select(F))
+                + (id.HasValue ? $" | {string.Join(" ", x.saved_place_qtys!.Select(q => F(q)))} {F(x.saved_actual_qty)}" : "");
+        }
+
+        // 期初 入库 销售 差 餐柜 餐库 便柜 结余
+        Assert.Equal("0 20 2 0 18 0 0 18", await Row(20, 20));
+        Assert.Equal("18 0 2 -1 3 10 2 15", await Row(21, 21));
+        // 卖 5：餐柜 3 扣完再扣餐库 2；退的 1 回餐柜
+        Assert.Equal("15 0 4 0 1 8 2 11", await Row(22, 22));
+        // 期初分位置：盘点前全在默认位置，盘点后是盘到的数再减掉之后卖的
+        async Task<string> Opening(int day) => string.Join(" ", (await svc.GetSnapshotAsync(new DateTime(2026, 12, day), categoriesCsv: "全部",
+            nowOverride: new DateTime(2026, 12, 23, 21, 0, 0), rangeStart: new DateTime(2026, 12, day))).items.Single(i => i.dish_code == "D1").opening_place_qtys!.Select(q => q.ToString("0.###")));
+        Assert.Equal(new[] { "0 0 0", "18 0 0", "3 10 2", "1 8 2" }, new[] { await Opening(20), await Opening(21), await Opening(22), await Opening(23) });
+        // 美团重新设总数后以美团为准；调低算入库负数，不算销售
+        Assert.Equal("11 17 0 0 18 8 2 28", await Row(23, 23));
+        Assert.Equal("0 37 8 -1 18 8 2 28", await Row(20, 23));
+        // 看盘点单时，结余是盘点之前的，填的数另外给
+        Assert.Equal("18 0 2 0 16 0 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
+        // 没设总数的，盘点后也有结余；第一次盘到的算入库
+        Assert.Equal("0 12 0 0 12 0 0 12", await Row(21, 21, "D2"));
+        Assert.Equal("12 0 9 0 3 0 0 3", await Row(22, 22, "D2"));
+        Assert.Equal("- - - - - | 12 0 0 12", await Row(21, 21, "D2", first.id));
+
+        // 同一时刻另一个人又盘一次：以后一张为准，差异从前一张算起
+        var second = await svc.SaveStocktakeAsync(2, "另一个人", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00",
+            lines = new() { new() { dish_code = "D1", dish_name = "D1", theoretical_qty = 15, places = At(14, 0, 0) } } });
+        Assert.Equal("18 0 2 -1 3 10 2 15 | 14 0 0 14", await Row(21, 21, id: second.id));
+        Assert.Equal("18 0 2 0 16 0 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
+        Assert.Equal("18 0 2 -2 14 0 0 14", await Row(21, 21));
+
+        // 增减位置：餐库删掉后，盘在那里的算到默认位置；看以前那张单仍显示餐库这一列
+        async Task<string> Change(string items, params int[] removed)
+        {
+            try
+            {
+                var saved = await svc.SavePlacesAsync(1, "店长", new MeituanDishStockService.SaveDishPlacesRequest
+                {
+                    items = items.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Split(':')).Select(x => new MeituanDishStockService.SaveDishPlaceItem { id = int.Parse(x[0]), name = x[1] }).ToList(),
+                    removed_ids = removed.ToList()
+                });
+                return string.Join(",", saved.Select(x => x.name));
+            }
+            catch (ArgumentException ex) { db.ChangeTracker.Clear(); return ex.Message.Split(" (")[0]; }
+        }
+        Assert.Equal("至少要留一个位置", await Change("", ids));
+        Assert.Equal("位置「冰箱」重复了", await Change($"{ids[0]}:冰箱,0:冰箱"));
+        Assert.Equal("便柜,前台,冰箱", await Change($"{ids[2]}:便柜,{ids[0]}:前台,0:冰箱", ids[1]));
+        Assert.Equal("位置已被别人改过，请重新打开再改", await Change($"{ids[1]}:餐库"));
+        Assert.Equal("便柜,前台,冰箱", await Change("")); // 没提到的都留着
+        Assert.Equal("18 0 2 0 16 0 0 0 16 | 2 3 0 10 15", await Row(21, 21, id: first.id));
+        Assert.Equal("18 0 2 -2 0 14 0 14", await Row(21, 21));
+        var old = await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), stocktakeId: first.id, rangeStart: new DateTime(2026, 12, 21));
+        Assert.Equal("便柜,前台,冰箱,餐库*", string.Join(",", old.places.Select(x => x.name + (x.removed ? "*" : ""))));
+
+        var hist = await svc.GetDishHistoryAsync("D1", days: 0);
+        Assert.Equal(28m, hist.current_stock);
+        Assert.Equal(new[] { "28", "30", "10", "9", "14", "15", "16", "18", "20" }, hist.events.Select(e => e.stock_after?.ToString("0.###")).ToArray());
     }
 
     [Fact]

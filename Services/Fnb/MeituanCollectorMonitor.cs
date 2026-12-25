@@ -305,7 +305,7 @@ namespace SnowmeetApi.Services.Fnb
         /// <summary>提醒接收人：工作目录 config.meituanCollectorNotify，一行企业微信 UserId，多个用 | 分隔。未配置时默认发给苍杰。</summary>
         public static string? ReadReceivers() => ReadConfigLine("config.meituanCollectorNotify") ?? DefaultReceivers;
 
-        static string? ReadConfigLine(string fileName)
+        internal static string? ReadConfigLine(string fileName)
         {
             try
             {

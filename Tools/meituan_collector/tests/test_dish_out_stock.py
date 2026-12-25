@@ -188,8 +188,8 @@ class DishOutStockRealtimeTest(unittest.TestCase):
         ]
         slices = dish_out_stock.split_intervals_for_ops(s, e, ops)
         self.assertEqual(len(slices), 4)
-        self.assertEqual((slices[0][0].strftime("%m-%d %H:%M:%S"), slices[0][1].strftime("%m-%d %H:%M:%S"), slices[0][2]), ("12-13 18:00:00", "12-14 08:59:59", False))
-        self.assertEqual((slices[1][0].strftime("%m-%d %H:%M:%S"), slices[1][1].strftime("%m-%d %H:%M:%S"), slices[1][2]), ("12-14 09:00:00", "12-14 17:02:10", False))
+        self.assertEqual((slices[0][0].strftime("%m-%d %H:%M:%S"), slices[0][1].strftime("%m-%d %H:%M:%S"), slices[0][2]), ("12-13 18:00:00", "12-14 05:59:59", False))
+        self.assertEqual((slices[1][0].strftime("%m-%d %H:%M:%S"), slices[1][1].strftime("%m-%d %H:%M:%S"), slices[1][2]), ("12-14 06:00:00", "12-14 17:02:10", False))
         self.assertEqual((slices[2][0].strftime("%m-%d %H:%M:%S"), slices[2][1].strftime("%m-%d %H:%M:%S"), slices[2][2]), ("12-14 17:02:11", "12-14 17:04:08", True))
         self.assertEqual((slices[3][0].strftime("%m-%d %H:%M:%S"), slices[3][1].strftime("%m-%d %H:%M:%S"), slices[3][2]), ("12-14 17:04:09", "12-14 18:30:00", True))
 

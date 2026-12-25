@@ -19,6 +19,19 @@ namespace SnowmeetApi.Services.Fnb
             _db = db;
         }
 
+        /// <summary>
+        /// 测试开关：能不能盘点以前的日期。工作目录 config.allowPastStocktake 内容为 1 时打开，没有这个文件或是别的内容都算关闭。
+        /// 每次请求现读，改了马上生效，不用重启后端，也不用改小程序。
+        /// </summary>
+        public Func<bool> AllowPastStocktake { get; set; } = () => MeituanCollectorMonitor.ReadConfigLine("config.allowPastStocktake") == "1";
+
+        /// <summary>开关关闭时只能盘当前营业日：日期和盘点时刻都不能早于它（打开以前的盘点单再保存，时刻是以前的，也不行）</summary>
+        bool CanStocktake(DateTime date, DateTime asOf, DateTime now)
+        {
+            var today = BizDayStart(now);
+            return (date.Date >= today.Date && asOf >= today) || AllowPastStocktake();
+        }
+
         public sealed class StocktakeBrief
         {
             public int id { get; set; }
@@ -46,20 +59,63 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? anchor_qty { get; set; }
             public decimal deduct_qty { get; set; }
             public decimal return_qty { get; set; }
-            /// <summary>上一个营业日（所选日期前一天 9 点到当天 9 点）的扣减和退库</summary>
+            /// <summary>上一个营业日（所选日期前一天 6 点到当天 6 点）的扣减和退库</summary>
             public decimal prev_deduct_qty { get; set; }
             public decimal prev_return_qty { get; set; }
             /// <summary>按时间段查询时才有：期内入库（总数调高）、出库（扣减 + 总数调低）、退库（退菜）；从没设过总数的菜为 null</summary>
             public decimal? in_qty { get; set; }
             public decimal? out_qty { get; set; }
             public decimal? period_return_qty { get; set; }
+            /// <summary>按时间段查询时才有。期初 + 入库 − 销售 + 差 = 结余（theoretical_qty）。
+            /// 入库是设总数带来的增减（调低为负），销售已减去退菜，差是期内盘点的盈亏</summary>
+            public decimal? opening_qty { get; set; }
+            /// <summary>期初分在各位置多少，和返回的 places 一一对应</summary>
+            public List<decimal>? opening_place_qtys { get; set; }
+            public decimal? stock_in_qty { get; set; }
+            public decimal? sale_qty { get; set; }
+            public decimal? adjust_qty { get; set; }
+            /// <summary>结余；之前盘点过的从盘点数接着算。看某张盘点单时是那次盘点之前的</summary>
             public decimal? theoretical_qty { get; set; }
+            /// <summary>结余分在各位置多少，和返回的 places 一一对应；没有结余的为 null</summary>
+            public List<decimal>? place_qtys { get; set; }
             public decimal? saved_actual_qty { get; set; }
+            /// <summary>所看的盘点单在各位置填的数，和 places 一一对应</summary>
+            public List<decimal>? saved_place_qtys { get; set; }
             public decimal? saved_diff_qty { get; set; }
             public string? saved_note { get; set; }
             public int? sort_order { get; set; }
             /// <summary>店里给菜起的简称，没设为 null</summary>
             public string? short_name { get; set; }
+        }
+
+        public sealed class DishPlace
+        {
+            public int id { get; set; }
+            public string name { get; set; } = "";
+            /// <summary>已经删掉的位置，只因为所看的盘点单在那里盘过才列出来</summary>
+            public bool removed { get; set; }
+        }
+
+        public sealed class SaveDishPlaceItem
+        {
+            /// <summary>新增的不填</summary>
+            public int? id { get; set; }
+            public string? name { get; set; }
+        }
+
+        public sealed class SaveDishPlacesRequest
+        {
+            /// <summary>按显示顺序，第一个是默认位置</summary>
+            public List<SaveDishPlaceItem> items { get; set; } = new();
+            public List<int> removed_ids { get; set; } = new();
+        }
+
+        public sealed class PlaceQty
+        {
+            public int place_id { get; set; }
+            public decimal qty { get; set; }
+            /// <summary>这个位置推算应有多少，只用来写盘点异常记录</summary>
+            public decimal? theoretical_qty { get; set; }
         }
 
         public sealed class SaveDishShortNameItem
@@ -95,12 +151,15 @@ namespace SnowmeetApi.Services.Fnb
             public string prev_date { get; set; } = "";
             public bool is_today { get; set; }
             public bool is_realtime { get; set; }
+            /// <summary>现在看的这个日期能不能盘点，不能时小程序只给看</summary>
+            public bool can_stocktake { get; set; }
             public string categories { get; set; } = "";
             public List<string> available_categories { get; set; } = new();
             public string? last_sync_at { get; set; }
             public string? refresh_warning { get; set; }
             public StocktakeBrief? selected_stocktake { get; set; }
             public List<StocktakeBrief> day_stocktakes { get; set; } = new();
+            public List<DishPlace> places { get; set; } = new();
             public List<DishStockSnapshotItem> items { get; set; } = new();
         }
 
@@ -117,6 +176,8 @@ namespace SnowmeetApi.Services.Fnb
             public decimal return_qty { get; set; }
             public decimal? theoretical_qty { get; set; }
             public decimal? actual_qty { get; set; }
+            /// <summary>各位置的数量，给了 actual_qty 就按它们相加算</summary>
+            public List<PlaceQty>? places { get; set; }
             public string? note { get; set; }
         }
 
@@ -125,22 +186,34 @@ namespace SnowmeetApi.Services.Fnb
             public string stocktake_date { get; set; } = "";
             public string? as_of_time { get; set; }
             public string? categories { get; set; }
+            /// <summary>接着同一张单保存时：null 保留原来的备注，空字符串清掉</summary>
             public string? remark { get; set; }
             public List<SaveStocktakeLineInput> lines { get; set; } = new();
+            /// <summary>接着同一张单保存时，原来盘过、这次清空了的商品</summary>
+            public List<StocktakeDishKey> cleared { get; set; } = new();
         }
 
-        static List<string>? ParseCategories(string? csv, out string normalized)
+        public sealed class StocktakeDishKey
+        {
+            public string dish_code { get; set; } = "";
+            public string? dish_tag { get; set; }
+        }
+
+        /// <summary>盘点只管这几个分类，「全部」也只是它们加起来；别的菜在美团设过总数（比如设成 0 停售）也不进盘点表</summary>
+        static readonly string[] StocktakeCategories = { "饮料", "酒水" };
+
+        static List<string> ParseCategories(string? csv, out string normalized)
         {
             string raw = (csv ?? "").Trim();
             if (string.IsNullOrEmpty(raw))
             {
-                normalized = "饮料,酒水";
-                return new List<string> { "饮料", "酒水" };
+                normalized = string.Join(",", StocktakeCategories);
+                return StocktakeCategories.ToList();
             }
             if (raw.Equals("all", StringComparison.OrdinalIgnoreCase) || raw == "全部")
             {
                 normalized = "全部";
-                return null;
+                return StocktakeCategories.ToList();
             }
             var list = raw.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => s.Trim())
@@ -149,8 +222,8 @@ namespace SnowmeetApi.Services.Fnb
                 .ToList();
             if (list.Count == 0)
             {
-                normalized = "饮料,酒水";
-                return new List<string> { "饮料", "酒水" };
+                normalized = string.Join(",", StocktakeCategories);
+                return StocktakeCategories.ToList();
             }
             normalized = string.Join(",", list);
             return list;
@@ -177,51 +250,116 @@ namespace SnowmeetApi.Services.Fnb
             _ => 2
         };
 
-        /// <summary>营业日从早上 9 点算到次日 9 点</summary>
-        const int BizStartHour = 9;
+        /// <summary>营业日从早上 6 点算到次日 6 点</summary>
+        public const int BizStartHour = 6;
 
         static DateTime BizDayStart(DateTime time) => time.AddHours(-BizStartHour).Date.AddHours(BizStartHour);
 
-        // 期内出入库。和库存推算同一口径：只有设了总数的时候扣减才算数。
+        /// <summary>一道菜从头推到某个时刻的库存账。In/Out/Return 是旧小程序看的入库、出库、退库</summary>
+        sealed class StockLedger
+        {
+            /// <summary>现在有没有库存数：设过总数或盘点过，且之后没有取消设置</summary>
+            public bool Known;
+            public bool EverKnown;
+            public decimal Opening, In, Out, Return, SetChange, Sale, Adjust;
+            /// <summary>各位置的数量，加起来就是结余；第一个是默认位置</summary>
+            public decimal[] Places = Array.Empty<decimal>();
+            public decimal[] OpeningPlaces = Array.Empty<decimal>();
+            public decimal Stock => Places.Sum();
+
+            // 入库、退库进默认位置；卖出从默认位置起依次扣，都扣完了还不够就记成默认位置负数
+            public void Move(decimal change)
+            {
+                for (int i = 0; i < Places.Length && change < 0m; i++)
+                {
+                    decimal n = Math.Min(Math.Max(Places[i], 0m), -change);
+                    Places[i] -= n;
+                    change += n;
+                }
+                Places[0] += change;
+            }
+        }
+
+        // 盘点填的数接着往后算，直到美团那边重新设总数。只有知道库存数的时候扣减才算数。
         // 取消设置后再设总数，和取消前最后的库存比，不把整个总数都算成入库。
-        static (decimal? In, decimal? Out, decimal? Return) PeriodFlow(
-            IEnumerable<MeituanDishOutStockOp> ops, IEnumerable<MeituanDishOutStockDelta> deltas, DateTime start, DateTime end)
+        // periodStart 为空时只推库存，不分期内期外
+        static StockLedger BuildLedger(
+            IEnumerable<MeituanDishOutStockOp> ops, IEnumerable<MeituanDishOutStockDelta> deltas,
+            IEnumerable<MeituanDishStocktakeLine> counts, List<DishPlace> places, DateTime? periodStart, DateTime end)
         {
             var timeline = ops.Where(o => o.op_time <= end)
-                .Select(o => (Time: o.op_time, Order: 0, Id: o.id, Op: (MeituanDishOutStockOp?)o, Delta: (MeituanDishOutStockDelta?)null))
+                .Select(o => (Time: o.op_time, Order: 0, Id: o.id, Raw: (object)o))
                 .Concat(deltas.Where(d => d.window_start <= end)
-                    .Select(d => (Time: d.window_start, Order: 1, Id: d.id, Op: (MeituanDishOutStockOp?)null, Delta: (MeituanDishOutStockDelta?)d)))
+                    .Select(d => (Time: d.window_start, Order: 1, Id: d.id, Raw: (object)d)))
+                .Concat(counts.Select(c => (Time: c.stocktake!.as_of_time, Order: 2, Id: c.id, Raw: (object)c)))
                 .OrderBy(x => x.Time).ThenBy(x => x.Order).ThenBy(x => x.Id);
-            bool tracked = false, everTracked = false;
-            decimal stock = 0m, inQty = 0m, outQty = 0m, returnQty = 0m;
+            var led = new StockLedger { Places = new decimal[places.Count], OpeningPlaces = new decimal[places.Count] };
             foreach (var x in timeline)
             {
-                decimal add = 0m, sub, ret = 0m;
-                if (x.Op != null)
+                decimal set = 0m, sold = 0m, ret = 0m, adjust = 0m;
+                decimal before = led.Stock;
+                if (x.Raw is MeituanDishOutStockOp op)
                 {
-                    tracked = string.Equals(x.Op.plan_type.Trim(), "按总数设置", StringComparison.Ordinal) && x.Op.set_qty.HasValue;
-                    if (!tracked) continue;
-                    everTracked = true;
-                    decimal change = x.Op.set_qty!.Value - stock;
-                    add = Math.Max(change, 0m);
-                    sub = Math.Max(-change, 0m);
+                    led.Known = string.Equals(op.plan_type.Trim(), "按总数设置", StringComparison.Ordinal) && op.set_qty.HasValue;
+                    if (!led.Known) continue;
+                    set = op.set_qty!.Value - before;
+                    led.Move(set);
+                }
+                else if (x.Raw is MeituanDishOutStockDelta d)
+                {
+                    if (!led.Known) continue;
+                    sold = d.deduct_qty;
+                    ret = d.return_qty;
+                    led.Move(-sold);
+                    led.Move(ret);
                 }
                 else
                 {
-                    if (!tracked) continue;
-                    ret = x.Delta!.return_qty;
-                    sub = x.Delta.deduct_qty;
+                    var c = (MeituanDishStocktakeLine)x.Raw;
+                    led.Places = PlacesOf(c, places);
+                    // 之前没有库存数的，第一次盘到的和第一次设总数一样算入库，不算盘点差异
+                    if (led.Known) adjust = led.Stock - before;
+                    else set = led.Stock - before;
+                    led.Known = true;
                 }
-                stock += add - sub + ret;
-                if (x.Time < start) continue;
-                inQty += add;
-                outQty += sub;
-                returnQty += ret;
+                led.EverKnown = true;
+                if (!(x.Time >= periodStart))
+                {
+                    led.Opening = led.Stock;
+                    led.OpeningPlaces = led.Places.ToArray();
+                    continue;
+                }
+                led.SetChange += set;
+                led.In += Math.Max(set, 0m);
+                led.Out += sold + Math.Max(-set, 0m);
+                led.Return += ret;
+                led.Sale += sold - ret;
+                led.Adjust += adjust;
             }
-            return everTracked ? (inQty, outQty, returnQty) : (null, null, null);
+            return led;
         }
 
-        /// <param name="rangeStart">给了就按时间段查：从这天 9 点到 targetDate 次日 9 点（没到就算到现在）</param>
+        // 没分位置的、以及盘在已删除位置上的，都算在默认位置
+        static decimal[] PlacesOf(MeituanDishStocktakeLine line, List<DishPlace> places)
+        {
+            var qtys = new decimal[places.Count];
+            foreach (var p in line.places)
+                qtys[Math.Max(places.FindIndex(x => x.id == p.place_id), 0)] += p.qty;
+            if (line.places.Count == 0) qtys[0] = line.actual_qty ?? 0m;
+            return qtys;
+        }
+
+        async Task<List<DishPlace>> LoadPlacesAsync(CancellationToken ct)
+        {
+            var places = await _db.meituanDishPlace.AsNoTracking()
+                .Where(x => x.valid == 1).OrderBy(x => x.sort_order).ThenBy(x => x.id)
+                .Select(x => new DishPlace { id = x.id, name = x.name })
+                .ToListAsync(ct);
+            if (places.Count == 0) places.Add(new DishPlace { name = "餐柜" });
+            return places;
+        }
+
+        /// <param name="rangeStart">给了就按时间段查：从这天 6 点到 targetDate 次日 6 点（没到就算到现在）</param>
         public async Task<DishStockSnapshotResponse> GetSnapshotAsync(
             DateTime? targetDate = null,
             TimeSpan? targetTime = null,
@@ -272,11 +410,11 @@ namespace SnowmeetApi.Services.Fnb
             }
             else
             {
-                asOfTime = date.AddHours(9);
+                asOfTime = date.AddHours(BizStartHour);
             }
 
             DateTime? periodStart = firstDate?.AddHours(BizStartHour);
-            // 以前半夜存的盘点记在自然日上，盘点时刻早于当天 9 点，从那个营业日算起
+            // 以前半夜存的盘点记在自然日上，盘点时刻早于当天 6 点，从那个营业日算起
             if (selected != null && periodStart > asOfTime) periodStart = BizDayStart(asOfTime);
 
             var filterCats = ParseCategories(categoriesCsv, out string normalizedCats);
@@ -290,6 +428,16 @@ namespace SnowmeetApi.Services.Fnb
             var deltas = await _db.meituanDishOutStockDelta.AsNoTracking()
                 .Where(x => x.window_start <= asOfTime)
                 .ToListAsync(ct);
+
+            // 看某张盘点单时，只算它之前的盘点
+            int selectedId = selected?.id ?? 0;
+            var countsByKey = (await _db.meituanDishStocktakeLine.AsNoTracking()
+                    .Include(x => x.stocktake)
+                    .Include(x => x.places)
+                    .Where(x => x.actual_qty != null && (x.stocktake!.as_of_time < asOfTime
+                        || (x.stocktake.as_of_time == asOfTime && (selectedId == 0 || x.stocktake_id < selectedId))))
+                    .ToListAsync(ct))
+                .ToLookup(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()));
 
             var metaByKey = new Dictionary<(string Code, string Tag), (string Name, string Cat, string? Unit)>();
             var allCats = new HashSet<string>(StringComparer.Ordinal);
@@ -309,12 +457,22 @@ namespace SnowmeetApi.Services.Fnb
                 metaByKey[key] = (op.dish_name.Trim(), cat, string.IsNullOrWhiteSpace(op.unit_name) ? null : op.unit_name.Trim());
             }
 
+            var places = await LoadPlacesAsync(ct);
             Dictionary<(string Code, string Tag), MeituanDishStocktakeLine>? savedLineMap = null;
             if (selected != null)
             {
                 var savedLines = await _db.meituanDishStocktakeLine.AsNoTracking()
+                    .Include(x => x.places)
                     .Where(x => x.stocktake_id == selected.id)
                     .ToListAsync(ct);
+                // 这张单在已删除的位置上盘到过东西，那一列也要显示
+                var goneIds = savedLines.SelectMany(x => x.places).Where(p => p.qty != 0m).Select(p => p.place_id)
+                    .Distinct().Where(id => places.All(p => p.id != id)).ToList();
+                if (goneIds.Count > 0)
+                    places.AddRange(await _db.meituanDishPlace.AsNoTracking()
+                        .Where(x => goneIds.Contains(x.id)).OrderBy(x => x.sort_order).ThenBy(x => x.id)
+                        .Select(x => new DishPlace { id = x.id, name = x.name, removed = true })
+                        .ToListAsync(ct));
                 savedLineMap = new Dictionary<(string Code, string Tag), MeituanDishStocktakeLine>();
                 foreach (var l in savedLines)
                 {
@@ -337,14 +495,14 @@ namespace SnowmeetApi.Services.Fnb
                 .GroupBy(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()))
                 .ToDictionary(g => g.Key, g => g.ToList());
 
-            DateTime prevEnd = date.AddHours(9);
+            DateTime prevEnd = date.AddHours(BizStartHour);
             DateTime prevStart = prevEnd.AddDays(-1);
             var items = new List<DishStockSnapshotItem>();
             foreach (var kv in metaByKey)
             {
                 var key = kv.Key;
                 var meta = kv.Value;
-                if (filterCats != null && !filterCats.Contains(meta.Cat))
+                if (!filterCats.Contains(meta.Cat))
                     continue;
 
                 opsByKey.TryGetValue(key, out var opList);
@@ -355,7 +513,6 @@ namespace SnowmeetApi.Services.Fnb
 
                 decimal deduct = 0m;
                 decimal ret = 0m;
-                decimal? theoretical = null;
                 if (tracked && latestOp != null)
                 {
                     DateTime anchorTime = latestOp.op_time;
@@ -370,16 +527,14 @@ namespace SnowmeetApi.Services.Fnb
                             }
                         }
                     }
-                    theoretical = latestOp.set_qty!.Value - deduct + ret;
                 }
 
                 var prevDay = deltasByKey.TryGetValue(key, out var all)
                     ? all.Where(d => d.window_start >= prevStart && d.window_start < prevEnd).ToList()
                     : new List<MeituanDishOutStockDelta>();
 
-                var flow = periodStart.HasValue
-                    ? PeriodFlow(opList ?? new(), all ?? new(), periodStart.Value, asOfTime)
-                    : (In: null, Out: null, Return: null);
+                var led = BuildLedger(opList ?? new(), all ?? new(), countsByKey[key], places, periodStart, asOfTime);
+                bool hasFlow = periodStart.HasValue && led.EverKnown;
 
                 MeituanDishStocktakeLine? savedLine = null;
                 savedLineMap?.TryGetValue(key, out savedLine);
@@ -399,11 +554,18 @@ namespace SnowmeetApi.Services.Fnb
                     return_qty = ret,
                     prev_deduct_qty = prevDay.Sum(d => d.deduct_qty),
                     prev_return_qty = prevDay.Sum(d => d.return_qty),
-                    in_qty = flow.In,
-                    out_qty = flow.Out,
-                    period_return_qty = flow.Return,
-                    theoretical_qty = theoretical,
+                    in_qty = hasFlow ? led.In : null,
+                    out_qty = hasFlow ? led.Out : null,
+                    period_return_qty = hasFlow ? led.Return : null,
+                    opening_qty = hasFlow ? led.Opening : null,
+                    opening_place_qtys = hasFlow ? led.OpeningPlaces.ToList() : null,
+                    stock_in_qty = hasFlow ? led.SetChange : null,
+                    sale_qty = hasFlow ? led.Sale : null,
+                    adjust_qty = hasFlow ? led.Adjust : null,
+                    theoretical_qty = led.Known ? led.Stock : null,
+                    place_qtys = led.Known ? led.Places.ToList() : null,
                     saved_actual_qty = savedLine?.actual_qty,
+                    saved_place_qtys = savedLine?.actual_qty == null ? null : PlacesOf(savedLine, places).ToList(),
                     saved_diff_qty = savedLine?.diff_qty,
                     saved_note = savedLine?.note
                 });
@@ -443,7 +605,7 @@ namespace SnowmeetApi.Services.Fnb
                 .FirstOrDefaultAsync(ct);
             DateTime? lastSync = latestDeltaEnd ?? latestOpCap;
 
-            var orderedCats = allCats
+            var orderedCats = allCats.Where(StocktakeCategories.Contains)
                 .OrderBy(c => CategoryOrder(c))
                 .ThenBy(c => c, StringComparer.Ordinal)
                 .ToList();
@@ -456,15 +618,24 @@ namespace SnowmeetApi.Services.Fnb
                 prev_date = prevStart.ToString("yyyy-MM-dd"),
                 is_today = isToday,
                 is_realtime = isRealtime,
+                can_stocktake = CanStocktake(date, asOfTime, now),
                 categories = normalizedCats,
                 available_categories = orderedCats,
                 last_sync_at = lastSync?.ToString("yyyy-MM-dd HH:mm:ss"),
                 selected_stocktake = selected != null ? ToBrief(selected) : null,
                 day_stocktakes = dayStocktakes.Select(ToBrief).ToList(),
+                places = places,
                 items = items
             };
         }
 
+        /// <summary>同时只处理一次保存，连点或超时重发时后一次能看到前一次存的单</summary>
+        static readonly SemaphoreSlim SaveStocktakeLock = new(1, 1);
+
+        /// <summary>
+        /// 保存盘点。同一个人、同一盘点日期和时刻只有一张单：连点、重发、存过再接着盘，都更新那张单，不另外生成。
+        /// 单里已有的商品保留第一次的理论值，只改实际值。
+        /// </summary>
         public async Task<StocktakeBrief> SaveStocktakeAsync(
             int staffId,
             string staffName,
@@ -480,61 +651,95 @@ namespace SnowmeetApi.Services.Fnb
             DateTime asOf = DateTime.TryParse((body.as_of_time ?? "").Trim(), out var parsedAsOf)
                 ? parsedAsOf
                 : now;
+            if (!CanStocktake(stDate, asOf, now))
+                throw new ArgumentException("只能盘点当天的库存，请把截止日期选到今天");
 
+            foreach (var l in body.lines ?? new List<SaveStocktakeLineInput>())
+            {
+                if (l?.places?.Count > 0) l.actual_qty = l.places.Sum(p => p.qty);
+            }
             var validLines = (body.lines ?? new List<SaveStocktakeLineInput>())
                 .Where(l => l != null && !string.IsNullOrWhiteSpace(l.dish_code) && l.actual_qty.HasValue)
                 .ToList();
             if (validLines.Count == 0)
                 throw new ArgumentException("请至少录入一项实盘数量", nameof(body));
 
-            var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+            await SaveStocktakeLock.WaitAsync(ct);
             try
             {
-                int diffItems = 0;
-                var entity = new MeituanDishStocktake
+                await using var tx = _db.Database.IsRelational() ? await _db.Database.BeginTransactionAsync(ct) : null;
+                string categories = string.IsNullOrWhiteSpace(body.categories) ? "饮料,酒水" : body.categories.Trim();
+                // 后端默认不跟踪查询结果，要改的必须 AsTracking，否则旧单会被当成新单插入
+                var entity = await _db.meituanDishStocktake.AsTracking().Include(x => x.lines).ThenInclude(x => x.places)
+                    .Where(x => x.staff_id == staffId && x.stocktake_date == stDate.Date && x.as_of_time == asOf)
+                    .OrderByDescending(x => x.id).FirstOrDefaultAsync(ct);
+                if (entity == null)
                 {
-                    stocktake_date = stDate.Date,
-                    as_of_time = asOf,
-                    categories = string.IsNullOrWhiteSpace(body.categories) ? "饮料,酒水" : body.categories.Trim(),
-                    staff_id = staffId,
-                    staff_name = (staffName ?? "").Trim(),
-                    remark = string.IsNullOrWhiteSpace(body.remark) ? null : body.remark.Trim(),
-                    total_items = validLines.Count,
-                    diff_items = 0,
-                    create_date = now,
-                    update_date = now
-                };
+                    entity = new MeituanDishStocktake
+                    {
+                        stocktake_date = stDate.Date,
+                        as_of_time = asOf,
+                        categories = categories,
+                        staff_id = staffId,
+                        staff_name = (staffName ?? "").Trim(),
+                        create_date = now
+                    };
+                    _db.meituanDishStocktake.Add(entity);
+                }
+                else if (entity.categories != categories)
+                {
+                    entity.categories = "全部"; // 先盘饮料又盘酒水
+                }
+                if (body.remark != null) entity.remark = body.remark.Trim().Length == 0 ? null : body.remark.Trim();
+                entity.update_date = now;
 
+                MeituanDishStocktakeLine? Find(string? code, string? tag) =>
+                    entity.lines.FirstOrDefault(l => l.dish_code == (code ?? "").Trim() && l.dish_tag == (tag ?? "").Trim());
+
+                var saved = new List<(MeituanDishStocktakeLine line, SaveStocktakeLineInput src)>();
                 foreach (var src in validLines)
                 {
-                    decimal? diff = src.theoretical_qty.HasValue
-                        ? src.actual_qty!.Value - src.theoretical_qty.Value
-                        : null;
-                    if (diff.HasValue && diff.Value != 0m)
-                        diffItems++;
-
-                    DateTime? anchorDt = DateTime.TryParse(src.anchor_time?.Trim(), out var aDt) ? aDt : null;
-                    entity.lines.Add(new MeituanDishStocktakeLine
+                    var line = Find(src.dish_code, src.dish_tag);
+                    if (line == null)
                     {
-                        dish_code = src.dish_code.Trim(),
-                        dish_name = (src.dish_name ?? "").Trim(),
-                        dish_tag = (src.dish_tag ?? "").Trim(),
-                        category_name = string.IsNullOrWhiteSpace(src.category_name) ? null : src.category_name.Trim(),
-                        unit_name = string.IsNullOrWhiteSpace(src.unit_name) ? null : src.unit_name.Trim(),
-                        anchor_time = anchorDt,
-                        anchor_qty = src.anchor_qty,
-                        deduct_qty = src.deduct_qty,
-                        return_qty = src.return_qty,
-                        theoretical_qty = src.theoretical_qty,
-                        actual_qty = src.actual_qty,
-                        diff_qty = diff,
-                        note = string.IsNullOrWhiteSpace(src.note) ? null : src.note.Trim(),
-                        create_date = now
-                    });
+                        line = new MeituanDishStocktakeLine
+                        {
+                            dish_code = src.dish_code.Trim(),
+                            dish_name = (src.dish_name ?? "").Trim(),
+                            dish_tag = (src.dish_tag ?? "").Trim(),
+                            category_name = string.IsNullOrWhiteSpace(src.category_name) ? null : src.category_name.Trim(),
+                            unit_name = string.IsNullOrWhiteSpace(src.unit_name) ? null : src.unit_name.Trim(),
+                            anchor_time = DateTime.TryParse(src.anchor_time?.Trim(), out var aDt) ? aDt : null,
+                            anchor_qty = src.anchor_qty,
+                            deduct_qty = src.deduct_qty,
+                            return_qty = src.return_qty,
+                            theoretical_qty = src.theoretical_qty,
+                            create_date = now
+                        };
+                        entity.lines.Add(line);
+                    }
+                    line.actual_qty = src.actual_qty;
+                    line.diff_qty = line.actual_qty - line.theoretical_qty;
+                    line.note = string.IsNullOrWhiteSpace(src.note) ? null : src.note.Trim();
+                    var qtys = (src.places ?? new()).GroupBy(p => p.place_id).ToDictionary(g => g.Key, g => g.Sum(p => p.qty));
+                    line.places.RemoveAll(p => !qtys.ContainsKey(p.place_id));
+                    foreach (var (placeId, qty) in qtys)
+                    {
+                        var place = line.places.FirstOrDefault(p => p.place_id == placeId);
+                        if (place == null) line.places.Add(place = new MeituanDishStocktakeLinePlace { place_id = placeId });
+                        place.qty = qty;
+                    }
+                    saved.RemoveAll(x => x.line == line);
+                    saved.Add((line, src));
                 }
 
-                entity.diff_items = diffItems;
-                _db.meituanDishStocktake.Add(entity);
+                var cleared = (body.cleared ?? new()).Select(k => Find(k?.dish_code, k?.dish_tag))
+                    .Where(l => l != null && saved.All(x => x.line != l)).Select(l => l!).Distinct().ToList();
+                foreach (var line in cleared) entity.lines.Remove(line);
+
+                entity.total_items = entity.lines.Count;
+                entity.diff_items = entity.lines.Count(l => l.diff_qty is decimal d && d != 0m);
+                await UpdateDiffRecordsAsync(entity, saved, cleared, now, ct);
                 await _db.SaveChangesAsync(ct);
                 if (tx != null)
                     await tx.CommitAsync(ct);
@@ -543,8 +748,67 @@ namespace SnowmeetApi.Services.Fnb
             }
             finally
             {
-                if (tx != null)
-                    await tx.DisposeAsync();
+                SaveStocktakeLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// 盘点异常记录：总数的实际值和理论值对不上的商品各记一条，随盘点单一起保存。
+        /// 同一商品同一盘点时刻只有一条有效：数没变的不动，改了数的旧记录作废再记新的，改对了或清空了的只作废。
+        /// </summary>
+        async Task UpdateDiffRecordsAsync(
+            MeituanDishStocktake entity,
+            List<(MeituanDishStocktakeLine line, SaveStocktakeLineInput src)> saved,
+            List<MeituanDishStocktakeLine> cleared,
+            DateTime now,
+            CancellationToken ct)
+        {
+            var codes = saved.Select(x => x.line.dish_code).Concat(cleared.Select(l => l.dish_code)).Distinct().ToList();
+            var olds = await _db.meituanDishStocktakeDiff.AsTracking().Include(x => x.places)
+                .Where(x => x.valid == 1 && x.as_of_time == entity.as_of_time && codes.Contains(x.dish_code)).ToListAsync(ct);
+            List<MeituanDishStocktakeDiff> OldsOf(MeituanDishStocktakeLine l) =>
+                olds.Where(x => x.dish_code == l.dish_code && x.dish_tag == l.dish_tag).ToList();
+            foreach (var old in cleared.SelectMany(OldsOf).Where(x => x.stocktake_id == entity.id)) old.valid = 0;
+
+            var names = await _db.meituanDishPlace.AsNoTracking().ToDictionaryAsync(x => x.id, x => x.name, ct);
+            foreach (var (line, src) in saved)
+            {
+                var lineOlds = OldsOf(line);
+                MeituanDishStocktakeDiff? record = null;
+                if (line.theoretical_qty is decimal theoretical && line.actual_qty is decimal actual && theoretical != actual)
+                {
+                    // 理论值沿用第一次的，各位置的理论值也要用同一次的，不然加起来对不上
+                    var first = lineOlds.FirstOrDefault(x => x.stocktake_id == entity.id && x.theoretical_qty == theoretical);
+                    decimal? PlaceTheoretical(int placeId) => first != null
+                        ? first.places.FirstOrDefault(p => p.place_id == placeId)?.theoretical_qty
+                        : src.theoretical_qty == theoretical ? src.places?.FirstOrDefault(p => p.place_id == placeId)?.theoretical_qty : null;
+                    if (first != null && first.actual_qty == actual && first.places.Count == line.places.Count
+                        && line.places.All(p => first.places.Any(o => o.place_id == p.place_id && o.actual_qty == p.qty)))
+                        record = first;
+                    else
+                        _db.meituanDishStocktakeDiff.Add(new MeituanDishStocktakeDiff
+                        {
+                            stocktake = entity,
+                            dish_code = line.dish_code,
+                            dish_name = line.dish_name,
+                            dish_tag = line.dish_tag,
+                            stocktake_date = entity.stocktake_date,
+                            as_of_time = entity.as_of_time,
+                            theoretical_qty = theoretical,
+                            actual_qty = actual,
+                            staff_id = entity.staff_id,
+                            staff_name = entity.staff_name,
+                            create_date = now,
+                            places = line.places.Select(p => new MeituanDishStocktakeDiffPlace
+                            {
+                                place_id = p.place_id,
+                                place_name = names.GetValueOrDefault(p.place_id, ""),
+                                theoretical_qty = PlaceTheoretical(p.place_id),
+                                actual_qty = p.qty
+                            }).ToList()
+                        });
+                }
+                foreach (var old in lineOlds.Where(x => x != record)) old.valid = 0;
             }
         }
 
@@ -633,6 +897,57 @@ namespace SnowmeetApi.Services.Fnb
                 if (tx != null)
                     await tx.DisposeAsync();
             }
+        }
+
+        const int MaxPlaces = 8;
+
+        /// <summary>保存存放位置：改名、排序、新增、删除。没提到的位置（别人刚加的）留着排在后面</summary>
+        public async Task<List<DishPlace>> SavePlacesAsync(
+            int staffId,
+            string staffName,
+            SaveDishPlacesRequest body,
+            CancellationToken ct = default)
+        {
+            var rows = await _db.meituanDishPlace.AsTracking().Where(x => x.valid == 1)
+                .OrderBy(x => x.sort_order).ThenBy(x => x.id).ToListAsync(ct);
+            var removed = new HashSet<int>(body?.removed_ids ?? new());
+            var ordered = new List<MeituanDishPlace>();
+            foreach (var x in body?.items ?? new List<SaveDishPlaceItem>())
+            {
+                string name = (x?.name ?? "").Trim();
+                if (name.Length == 0) throw new ArgumentException("位置名称不能为空");
+                if (name.Length > 4) throw new ArgumentException("位置名称最多 4 个字");
+                MeituanDishPlace? row;
+                if (x!.id > 0)
+                {
+                    row = rows.FirstOrDefault(r => r.id == x.id);
+                    if (row == null || removed.Contains(row.id) || ordered.Contains(row))
+                        throw new ArgumentException("位置已被别人改过，请重新打开再改");
+                }
+                else
+                {
+                    row = new MeituanDishPlace();
+                    _db.meituanDishPlace.Add(row);
+                }
+                row.name = name;
+                ordered.Add(row);
+            }
+            ordered.AddRange(rows.Where(r => !removed.Contains(r.id) && !ordered.Contains(r)));
+            if (ordered.Count == 0) throw new ArgumentException("至少要留一个位置");
+            if (ordered.Count > MaxPlaces) throw new ArgumentException($"最多 {MaxPlaces} 个位置");
+            var same = ordered.GroupBy(x => x.name).FirstOrDefault(g => g.Count() > 1);
+            if (same != null) throw new ArgumentException($"位置「{same.Key}」重复了");
+
+            foreach (var row in rows.Where(r => removed.Contains(r.id))) row.valid = 0;
+            for (int i = 0; i < ordered.Count; i++) ordered[i].sort_order = i + 1;
+            foreach (var row in rows.Concat(ordered).Distinct().Where(r => _db.Entry(r).State != EntityState.Unchanged))
+            {
+                row.updated_staff_id = staffId;
+                row.updated_staff_name = (staffName ?? "").Trim();
+                row.update_date = DateTime.Now;
+            }
+            await _db.SaveChangesAsync(ct);
+            return ordered.Select(x => new DishPlace { id = x.id, name = x.name }).ToList();
         }
 
         /// <summary>只改提交的菜；简称留空表示取消简称</summary>
@@ -868,6 +1183,10 @@ namespace SnowmeetApi.Services.Fnb
                     catName ??= l.category_name;
                     unitName ??= l.unit_name;
 
+                    // 盘点后从实盘数接着算；差异按当时推算的库存算，晚到的扣减也算进去了
+                    decimal? before = runningStock;
+                    runningStock = l.actual_qty;
+                    tracked = true;
                     built.Add((item.Time, new DishStockHistoryEvent
                     {
                         event_type = "stocktake",
@@ -875,8 +1194,10 @@ namespace SnowmeetApi.Services.Fnb
                         title = "小程序盘点",
                         operator_name = st.staff_name,
                         actual_qty = l.actual_qty,
-                        theoretical_qty = l.theoretical_qty,
-                        diff_qty = l.diff_qty,
+                        theoretical_qty = before,
+                        diff_qty = l.actual_qty - before,
+                        stock_before = before,
+                        stock_after = runningStock,
                         note = l.note ?? st.remark
                     }));
                 }

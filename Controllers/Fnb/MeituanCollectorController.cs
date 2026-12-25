@@ -583,13 +583,13 @@ namespace SnowmeetApi.Controllers.Fnb
                 targetTime = parsedTime;
 
             string? refreshWarning = null;
-            // 带 startDate 时按时间段查（startDate 9 点 到 date 次日 9 点），旧版小程序不带
+            // 带 startDate 时按时间段查（startDate 6 点 到 date 次日 6 点），旧版小程序不带
             DateTime? rangeStart = null;
             if (targetDate.HasValue && DateTime.TryParse(startDate?.Trim(), out var parsedStart))
                 rangeStart = parsedStart.Date;
 
             bool coversNow = !targetDate.HasValue || targetDate.Value == DateTime.Today
-                || (rangeStart.HasValue && targetDate.Value.AddDays(1).AddHours(9) > DateTime.Now);
+                || (rangeStart.HasValue && targetDate.Value.AddDays(1).AddHours(MeituanDishStockService.BizStartHour) > DateTime.Now);
             if (refresh && coversNow)
             {
                 var trig = await _trigger.TriggerDishOutStockSyncAsync(wait: true, ct: ct, timeout: TimeSpan.FromSeconds(40));
@@ -658,6 +658,26 @@ namespace SnowmeetApi.Controllers.Fnb
             {
                 int saved = await _dishStock.SaveShortNamesAsync(staff.id, staff.name ?? "", body, ct);
                 return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> SaveDishPlaces(
+            [FromBody] MeituanDishStockService.SaveDishPlacesRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                var places = await _dishStock.SavePlacesAsync(staff.id, staff.name ?? "", body, ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = places });
             }
             catch (ArgumentException ex)
             {

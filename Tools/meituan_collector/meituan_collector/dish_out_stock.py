@@ -28,6 +28,8 @@ QUERY_API = "/bi/runtime/query/graph"
 MODEL_NAME = "querySpuNameStockOut"
 OP_MODEL_NAME = "queryDishStockOutDetail"
 SCHEDULE_HOUR = 9
+# 盘点按营业日统计，每天 06:00 起算新的一天（和后端 BizStartHour 一致），实时切片在这一刻切开
+BIZ_DAY_HOUR = 6
 RETRY_COOLDOWN_SECONDS = 600
 REALTIME_ACTIVE_INTERVAL = 300
 REALTIME_PAUSE_INTERVAL = 900
@@ -495,8 +497,8 @@ def is_realtime_due(out_dir: Path, active: bool, now: datetime | None = None) ->
         prev = _to_bj(datetime.fromisoformat(last_end))
     except ValueError:
         return True
-    # 跨越每天 09:00:00 立即补同步
-    boundary = cur.replace(hour=SCHEDULE_HOUR, minute=0, second=0, microsecond=0)
+    # 跨越每天 06:00:00 立即补同步
+    boundary = cur.replace(hour=BIZ_DAY_HOUR, minute=0, second=0, microsecond=0)
     if prev < boundary <= cur:
         return True
     interval = REALTIME_ACTIVE_INTERVAL if active else REALTIME_PAUSE_INTERVAL
@@ -561,9 +563,9 @@ def split_intervals_for_ops(
     start_dt: datetime,
     end_dt: datetime,
     set_op_times: list[datetime],
-    daily_hour: int = SCHEDULE_HOUR,
+    daily_hour: int = BIZ_DAY_HOUR,
 ) -> list[tuple[datetime, datetime, bool]]:
-    """将 [start_dt, end_dt] 在所有 09:00:00 边界与按总数设置时刻处切分为不重叠、左闭右闭的秒级切片。"""
+    """将 [start_dt, end_dt] 在所有 06:00:00 边界与按总数设置时刻处切分为不重叠、左闭右闭的秒级切片。"""
     s = _to_bj(start_dt).replace(microsecond=0)
     e = _to_bj(end_dt).replace(microsecond=0)
     if s > e:
@@ -735,8 +737,8 @@ async def run_realtime_sync(
         if st.get("last_window_end"):
             start_dt = _to_bj(datetime.fromisoformat(st["last_window_end"])) + timedelta(seconds=1)
         else:
-            today_9 = cur.replace(hour=SCHEDULE_HOUR, minute=0, second=0, microsecond=0)
-            start_dt = today_9 if cur >= today_9 else (today_9 - timedelta(days=1))
+            day_start = cur.replace(hour=BIZ_DAY_HOUR, minute=0, second=0, microsecond=0)
+            start_dt = day_start if cur >= day_start else (day_start - timedelta(days=1))
 
     if start_dt > end_dt:
         return {"skipped": True, "reason": "up_to_date"}

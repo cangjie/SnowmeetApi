@@ -247,7 +247,7 @@ public class MeituanDishOutStockSyncTests
         await using var f = await CoachFixture.Create();
         var db = f.Db;
         var syncSvc = new MeituanDishOutStockSyncService(db);
-        var stockSvc = new MeituanDishStockService(db);
+        var stockSvc = new MeituanDishStockService(db) { AllowPastStocktake = () => true };
 
         var r = await syncSvc.SyncRealtimeAsync(new MeituanDishOutStockSyncService.SyncRealtimeRequest
         {
@@ -334,7 +334,8 @@ public class MeituanDishOutStockSyncTests
         // 4. 单品库存变化历史（按时间倒序）
         var d1Hist = await stockSvc.GetDishHistoryAsync("D1", "店内", days: 30);
         Assert.True(d1Hist.tracked);
-        Assert.Equal(21m, d1Hist.current_stock);
+        Assert.Equal(19m, d1Hist.current_stock); // 盘点后从实盘数接着算
+        Assert.Equal((21m, 19m, -2m), (d1Hist.events[0].stock_before, d1Hist.events[0].stock_after, d1Hist.events[0].diff_qty));
         Assert.Equal(5, d1Hist.events.Count);
         Assert.Equal("stocktake", d1Hist.events[0].event_type);
         Assert.Equal(19m, d1Hist.events[0].actual_qty);

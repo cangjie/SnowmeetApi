@@ -25,7 +25,7 @@ public class MeituanDishOrderLineTests
     {
         await using var conn = new SqliteConnection("DataSource=:memory:;Foreign Keys=False");
         conn.Open();
-        var db = new ApplicationDBContext(new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite(conn).Options);
+        var db = new ApplicationDBContext(new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite(conn).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking).Options);
         await db.Database.EnsureCreatedAsync();
         var at = DateTime.Today.AddDays(-1).AddHours(19);
         MeituanOrder Mt(string no, string json, DateTime? time = null) { var m = new MeituanOrder { order_no = no, raw_table_name = "【卡2】", order_time = time ?? at, latest_json = json }; db.meituanOrder.Add(m); return m; }
@@ -57,15 +57,15 @@ public class MeituanDishOrderLineTests
     {
         await using var conn = new SqliteConnection("DataSource=:memory:");
         conn.Open();
-        var db = new ApplicationDBContext(new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite(conn).Options);
+        var db = new ApplicationDBContext(new DbContextOptionsBuilder<ApplicationDBContext>().UseSqlite(conn).UseQueryTrackingBehavior(QueryTrackingBehavior.NoTracking).Options);
         await db.Database.EnsureCreatedAsync();
         void Delta(string at, decimal deduct, decimal ret = 0)
         {
             var t = DateTime.Parse(at);
             db.meituanDishOutStockDelta.Add(new MeituanDishOutStockDelta { window_start = t, window_end = t.AddMinutes(5), dish_code = "D1", dish_name = "可乐", category_name = "饮料", deduct_qty = deduct, return_qty = ret, captured_at = t });
         }
-        Delta("2026-12-21 08:59:59", 100);
-        Delta("2026-12-21 09:00:00", 1);
+        Delta("2026-12-21 05:59:59", 100);
+        Delta("2026-12-21 06:00:00", 1);
         Delta("2026-12-21 20:00:00", 2, 1);
         Delta("2026-12-22 00:30:00", 4);       // 半夜卖的算前一天
         Delta("2026-12-22 19:00:00", 50);
