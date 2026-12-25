@@ -23,6 +23,29 @@ namespace SnowmeetApi.Helpers
         public const string SOURCE_DHHS = "大好河山";
         public static readonly string[] SellableSources = { SOURCE_WANLONG, SOURCE_DHHS };
 
+        // 万龙以外、对所有人开放购买的雪场（2026-12-25 用户拍板，之前只给店员测试），顺序就是小程序首页标签的顺序
+        public static readonly string[] OtherOpenResorts = { "富龙", "云顶", "太舞" };
+
+        // 出码通知里的雪场名
+        public static string NotifyResortName(string? resort)
+        {
+            string r = (resort ?? "").Trim();
+            return r switch
+            {
+                "南山" => "南山滑雪场",
+                "富龙" => "富龙滑雪场",
+                "云顶" => "云顶滑雪公园",
+                "太舞" => "太舞滑雪小镇",
+                _ => "万龙度假天堂"
+            };
+        }
+
+        // 出码通知里的票名：「【富龙】平日日场1天自带板雪票」→「富龙平日日场1天自带板雪票」
+        public static string NotifyTitle(string? productName)
+        {
+            return (productName ?? "").Replace("【", "").Replace("】", "").Trim();
+        }
+
         // 门市价缺失时沿用的加价（与旧同步逻辑的默认值一致）
         public const double DEFAULT_MARGIN = 20;
 

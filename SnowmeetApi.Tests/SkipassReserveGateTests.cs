@@ -22,37 +22,53 @@ namespace SnowmeetApi.Tests
         static readonly DateTime TravelDate = DateTime.Today.AddDays(3);
 
         [Theory]
-        [InlineData("staff-session", true)]
-        [InlineData("customer-session", false)]
-        [InlineData("", false)]
-        public async Task 富龙测试票_仅在职店员可见和预订(string session, bool allowed)
+        [InlineData("富龙", "staff-session")]
+        [InlineData("富龙", "customer-session")]
+        [InlineData("云顶", "customer-session")]
+        [InlineData("太舞", "customer-session")]
+        public async Task 万龙以外的雪票_顾客和店员都可见可订_顾客看不到进货价(string resort, string session)
         {
             await using var f = await Fixture.Create();
             await using var db = f.NewContext();
-            db.product.Add(new Product { id = 905, name = "【富龙】平日日场1天自带板雪票", type = "雪票", sale_price = 515, hidden = 0 });
-            db.skiPassProduct.Add(new SnowmeetApi.Models.SkiPassProduct { product_id = 905, resort = "富龙", source = "大好河山", third_party_no = "51484381", rules = "", tags = "", available_days = "", unavailable_days = "" });
+            db.product.Add(new Product { id = 905, name = "【" + resort + "】平日日场1天自带板雪票", type = "雪票", sale_price = 515, hidden = 0 });
+            db.skiPassProduct.Add(new SnowmeetApi.Models.SkiPassProduct { product_id = 905, resort = resort, source = "大好河山", third_party_no = "51484381", rules = "", tags = "", available_days = "", unavailable_days = "" });
             db.skipassDailyPrice.Add(new SkipassDailyPrice { product_id = 905, third_party_id = "51484381", reserve_date = TravelDate, settlementPrice = 472.5, salePrice = 525, marketPrice = 525, deal_price = 515, day_type = "平日", valid = 1 });
             await db.SaveChangesAsync();
 
             var controller = f.Controller(db);
-            var resorts = Assert.IsType<List<string>>(Assert.IsType<OkObjectResult>((await controller.GetResorts(session)).Result).Value);
-            Assert.Equal(allowed, resorts.Contains("富龙"));
-            Assert.Equal(allowed, ListOf(await controller.GetProductsByResort("富龙", 0, session)).Any(x => x.product_id == 905));
-            var detail = (await controller.GetProduct(905, session)).Result;
-            if (allowed) Assert.IsType<OkObjectResult>(detail); else Assert.IsType<NotFoundResult>(detail);
+            var resorts = Assert.IsType<List<string>>(Assert.IsType<OkObjectResult>(controller.GetResorts(session).Result).Value);
+            Assert.Equal(new[] { "万龙", "南山", "富龙", "云顶", "太舞" }, resorts);
+            var listed = ListOf(await controller.GetProductsByResort(resort, 0, session)).Single(x => x.product_id == 905);
+            Assert.Equal(515, listed.dailyPrice.Single().deal_price);
+            Assert.Equal(session == "staff-session", listed.dailyPrice.Single().settlementPrice > 0);
+            Assert.IsType<OkObjectResult>((await controller.GetProduct(905, session)).Result);
             var result = (await controller.ReserveSkiPass(905, TravelDate, 1, "13800138000", "张三", session)).Result;
-            if (allowed) Assert.IsType<OkObjectResult>(result); else Assert.IsType<BadRequestObjectResult>(result);
-            if (!allowed) Assert.Empty(await db.order.ToListAsync());
+            Assert.IsType<OkObjectResult>(result);
+            Assert.Equal(resort, (await db.skiPass.SingleAsync()).resort);
         }
 
-        [Fact]
-        public async Task 已停用店员不显示富龙入口()
+        [Theory]
+        [InlineData(null, "wechat_mini_openid")]
+        [InlineData("customer-session", "alipay_payerid")]
+        public async Task 支付宝端和不带会话的调用_雪场列表不变(string? session, string sessionType)
         {
-            await using var f = await Fixture.Create(staffValid: 0);
+            await using var f = await Fixture.Create();
             await using var db = f.NewContext();
-            var result = await f.Controller(db).GetResorts("staff-session");
+            var result = f.Controller(db).GetResorts(session, sessionType);
             var resorts = Assert.IsType<List<string>>(Assert.IsType<OkObjectResult>(result.Result).Value);
-            Assert.DoesNotContain("富龙", resorts);
+            Assert.Equal(new[] { "万龙", "南山" }, resorts);
+        }
+
+        [Theory]
+        [InlineData("富龙", "富龙滑雪场")]
+        [InlineData("云顶", "云顶滑雪公园")]
+        [InlineData("太舞 ", "太舞滑雪小镇")]
+        [InlineData("万龙", "万龙度假天堂")]
+        [InlineData("南山", "南山滑雪场")]
+        public void 出码通知_写票自己的雪场(string resort, string expected)
+        {
+            Assert.Equal(expected, SkipassSaleRules.NotifyResortName(resort));
+            Assert.Equal("富龙平日日场1.5天自带板雪票", SkipassSaleRules.NotifyTitle("【富龙】平日日场1.5天自带板雪票"));
         }
 
         [Fact]
