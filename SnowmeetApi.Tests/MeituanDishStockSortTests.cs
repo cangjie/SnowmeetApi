@@ -190,4 +190,33 @@ public class MeituanDishStockSortTests
         Assert.Equal((10m, 3m, 7m, 6m), (d1.in_qty, d1.out_qty, d1.theoretical_qty, d1.saved_actual_qty));
         Assert.Equal("2026-12-20 09:00:00", picked.period_start);
     }
+
+    [Fact]
+    public async Task ShortNames_SetChangeAndClear_OnlyTouchSubmittedDishes()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        db.meituanDishOutStockOp.AddRange(
+            new MeituanDishOutStockOp { dish_code = "D1", dish_name = "【山姆】100%NFC原榨金奇异果汁", dish_tag = "", category_name = "饮料", plan_type = "按总数设置", set_qty = 10, op_time = new DateTime(2026, 12, 20, 10, 0, 0) },
+            new MeituanDishOutStockOp { dish_code = "D2", dish_name = "雪碧", dish_tag = "", category_name = "饮料", plan_type = "按总数设置", set_qty = 8, op_time = new DateTime(2026, 12, 20, 10, 0, 0) });
+        await db.SaveChangesAsync();
+        var svc = new MeituanDishStockService(db);
+        Task<int> Save(params (string Code, string? Name)[] names) => svc.SaveShortNamesAsync(1, "店长", new MeituanDishStockService.SaveDishShortNameRequest
+        {
+            items = names.Select(n => new MeituanDishStockService.SaveDishShortNameItem { dish_code = n.Code, short_name = n.Name }).ToList()
+        });
+        async Task<string> Names() => string.Join(",", (await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), nowOverride: new DateTime(2026, 12, 21, 21, 0, 0)))
+            .items.OrderBy(x => x.dish_code).Select(x => x.short_name ?? "-"));
+
+        Assert.Equal("-,-", await Names());
+        await Save(("D1", " 奇异果汁 "), ("D2", "雪"));
+        Assert.Equal("奇异果汁,雪", await Names());
+        await Save(("D1", "奇异果"));
+        Assert.Equal("奇异果,雪", await Names());
+        await Save(("D2", "  "));
+        Assert.Equal("奇异果,-", await Names());
+        Assert.Equal(1, await db.meituanDishShortName.CountAsync());
+        await Assert.ThrowsAsync<ArgumentException>(() => Save(("D1", new string('长', 21))));
+        await Assert.ThrowsAsync<ArgumentException>(() => Save());
+    }
 }

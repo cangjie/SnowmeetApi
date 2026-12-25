@@ -161,4 +161,21 @@ namespace SnowmeetApi.Models
         public string? updated_staff_name { get; set; }
         public DateTime update_date { get; set; } = DateTime.Now;
     }
+
+    [Table("meituan_dish_short_name")]
+    public class MeituanDishShortName
+    {
+        [Key]
+        public int id { get; set; }
+        [MaxLength(64)]
+        public string dish_code { get; set; } = "";
+        [MaxLength(128)]
+        public string dish_tag { get; set; } = "";
+        [MaxLength(20)]
+        public string short_name { get; set; } = "";
+        public int? updated_staff_id { get; set; }
+        [MaxLength(64)]
+        public string? updated_staff_name { get; set; }
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
 }

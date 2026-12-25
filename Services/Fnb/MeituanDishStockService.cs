@@ -58,6 +58,20 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? saved_diff_qty { get; set; }
             public string? saved_note { get; set; }
             public int? sort_order { get; set; }
+            /// <summary>店里给菜起的简称，没设为 null</summary>
+            public string? short_name { get; set; }
+        }
+
+        public sealed class SaveDishShortNameItem
+        {
+            public string dish_code { get; set; } = "";
+            public string? dish_tag { get; set; }
+            public string? short_name { get; set; }
+        }
+
+        public sealed class SaveDishShortNameRequest
+        {
+            public List<SaveDishShortNameItem> items { get; set; } = new();
         }
 
         public sealed class SaveDishSortItem
@@ -405,6 +419,11 @@ namespace SnowmeetApi.Services.Fnb
                     it.sort_order = order;
             }
 
+            var shortNames = (await _db.meituanDishShortName.AsNoTracking().ToListAsync(ct))
+                .ToDictionary(x => (x.dish_code, x.dish_tag), x => x.short_name);
+            foreach (var it in items)
+                it.short_name = shortNames.GetValueOrDefault((it.dish_code, it.dish_tag));
+
             items = items
                 .OrderBy(x => x.sort_order.HasValue ? 0 : 1)
                 .ThenBy(x => x.sort_order ?? int.MaxValue)
@@ -614,6 +633,48 @@ namespace SnowmeetApi.Services.Fnb
                 if (tx != null)
                     await tx.DisposeAsync();
             }
+        }
+
+        /// <summary>只改提交的菜；简称留空表示取消简称</summary>
+        public async Task<int> SaveShortNamesAsync(
+            int staffId,
+            string staffName,
+            SaveDishShortNameRequest body,
+            CancellationToken ct = default)
+        {
+            var submitted = new Dictionary<(string code, string tag), string>();
+            foreach (var x in body?.items ?? new List<SaveDishShortNameItem>())
+            {
+                if (x == null || string.IsNullOrWhiteSpace(x.dish_code)) continue;
+                string name = (x.short_name ?? "").Trim();
+                if (name.Length > 20) throw new ArgumentException("简称最多 20 个字", nameof(body));
+                submitted[(x.dish_code.Trim(), (x.dish_tag ?? "").Trim())] = name;
+            }
+            if (submitted.Count == 0)
+                throw new ArgumentException("没有要保存的简称", nameof(body));
+
+            var existing = (await _db.meituanDishShortName.AsTracking().ToListAsync(ct))
+                .ToDictionary(x => (x.dish_code, x.dish_tag));
+            foreach (var (key, name) in submitted)
+            {
+                existing.TryGetValue(key, out var row);
+                if (name.Length == 0)
+                {
+                    if (row != null) _db.meituanDishShortName.Remove(row);
+                    continue;
+                }
+                if (row == null)
+                {
+                    row = new MeituanDishShortName { dish_code = key.code, dish_tag = key.tag };
+                    _db.meituanDishShortName.Add(row);
+                }
+                row.short_name = name;
+                row.updated_staff_id = staffId;
+                row.updated_staff_name = (staffName ?? "").Trim();
+                row.update_date = DateTime.Now;
+            }
+            await _db.SaveChangesAsync(ct);
+            return submitted.Count;
         }
 
         public async Task<List<StocktakeBrief>> GetStocktakeHistoryAsync(
