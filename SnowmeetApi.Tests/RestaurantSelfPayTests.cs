@@ -883,7 +883,8 @@ public class RestaurantSelfPayTests
         Assert.Equal(100m, issued.GetProperty("billAmount").GetDecimal());
         Assert.Equal("waiting_scan", issued.GetProperty("stage").GetString());
         Assert.StartsWith("DISC", issued.GetProperty("meituanOrderNo").GetString());
-        Assert.True((await f.NewContext().restaurantSelfPaySession.SingleAsync(s => s.id == oldSession.id)).stopped);
+        // 金额没变，自助收款那个码继续有效；转挂账时旧码已经作废
+        Assert.Equal(onAccount, (await f.NewContext().restaurantSelfPaySession.SingleAsync(s => s.id == oldSession.id)).stopped);
         // 没扫过的码再点一次还是同一个
         Assert.Equal(code, View(R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1"))).GetProperty("code").GetString());
 
@@ -1040,10 +1041,77 @@ public class RestaurantSelfPayTests
         var alipay = View(R(await C(f).CreateForOrder(new() { orderId = order.id, payChannel = "alipay" }, "session-1")));
         Assert.StartsWith("rs_a", alipay.GetProperty("code").GetString());
         Assert.Contains("restaurant_self_pay", alipay.GetProperty("qrText").GetString());
-        // 换成支付宝后，微信那个码作废
-        Assert.Contains("已失效", R(await C(f).Scan(new() { code = wechat.GetProperty("code").GetString()!, flowVersion = 2 }, "session-3")).message);
+        // 换成支付宝后，微信那个码仍然有效；再切回微信还是同一个码
+        Assert.Equal(wechat.GetProperty("code").GetString(), View(R(await C(f).CreateForOrder(new() { orderId = order.id }, "session-1"))).GetProperty("code").GetString());
+        Assert.Equal(0, R(await C(f).Scan(new() { code = wechat.GetProperty("code").GetString()!, flowVersion = 2 }, "session-3")).code);
         Assert.Contains("订单详情", R(await C(f).SelectTables(new() { id = alipay.GetProperty("id").GetInt32(), independent = true, tables = new() { new() { tableNo = "厅2" } } }, "session-1")).message);
         await f.NewContext().order.Where(o => o.id == order.id).ExecuteUpdateAsync(s => s.SetProperty(o => o.total_amount, 120d));
         Assert.Equal("expired", View(R(await C(f).StaffStatus(alipay.GetProperty("id").GetInt32(), "session-1"))).GetProperty("stage").GetString());
+        Assert.Contains("已失效", R(await C(f).Submit(new() { code = wechat.GetProperty("code").GetString()!, totalAmount = 100m }, "session-3")).message);
+    }
+
+    // 用户 2026-12-26：金额没变时，之前出的码继续有效，直到有人付款；只能收到一次钱
+    [Theory]
+    [InlineData(false, 100)]  // 旧码来自自助收款
+    [InlineData(true, 100)]   // 旧码来自订单详情「去支付」
+    [InlineData(true, 60)]    // 付了一部分，另一个码的应付已经不对
+    public async Task AnOlderCodeStillCollectsAndTheOrderIsPaidOnlyOnce(bool fromOrderDetail, int paid)
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, _) = await PreCreated(f);
+        async Task<System.Text.Json.JsonElement> Issue(string session) => View(R(await C(f).CreateForOrder(new() { orderId = orderId }, session)));
+        async Task<ApiResult<object?>> Submit(string code, decimal amount, string session) => R(await C(f).Submit(new() { code = code, totalAmount = amount }, session));
+        var older = fromOrderDetail ? (await Issue("session-1")).GetProperty("code").GetString()! : (await f.NewContext().restaurantSelfPaySession.SingleAsync()).code;
+        Assert.Equal(0, R(await C(f).Scan(new() { code = older, flowVersion = 2 }, "session-3")).code);
+        // 旧码被顾客扫过后，店员又出了新码，另一位顾客扫新码、点了付款又取消
+        var shown = await Issue("session-1");
+        var newer = shown.GetProperty("code").GetString()!;
+        Assert.NotEqual(older, newer);
+        Assert.Equal(0, R(await C(f).Scan(new() { code = newer, flowVersion = 2 }, "session-new")).code);
+        var abandoned = View(await Submit(newer, 100m, "session-new")).GetProperty("paymentId").GetInt32();
+
+        var result = await Submit(older, paid, "session-3");
+        Assert.True(result.code == 0, result.message);
+        var paymentId = View(result).GetProperty("paymentId").GetInt32();
+        Assert.Equal(paymentId, (await f.NewContext().orderPayment.SingleAsync(p => p.order_id == orderId && p.valid == 1)).id);
+        Assert.NotEqual(abandoned, paymentId);
+        Assert.True((await SnowmeetApi.Services.RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "session-3")).allowed);
+        // 新码那位的支付单被顶掉，页面回到可以重新付款
+        var other = View(R(await C(f).CustomerStatus(newer, "session-new")));
+        Assert.Equal("ready", other.GetProperty("stage").GetString());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, other.GetProperty("paymentId").ValueKind);
+
+        await MarkPaid(f, orderId, paymentId);
+        // 店员屏幕上是新码，也要看到顾客已经用旧码付了
+        var staff = View(R(await C(f).StaffStatus(shown.GetProperty("id").GetInt32(), "session-1")));
+        Assert.Equal(shown.GetProperty("id").GetInt32(), staff.GetProperty("id").GetInt32());
+        Assert.True(staff.GetProperty("paymentSucceeded").GetBoolean()); Assert.True(staff.GetProperty("orderReady").GetBoolean());
+        Assert.Equal(paid, staff.GetProperty("totalAmount").GetDecimal());
+        // 新码不能再付一次
+        Assert.Contains("已失效", (await Submit(newer, 100m, "session-new")).message);
+        Assert.Equal(paid, (await f.NewContext().orderPayment.Where(p => p.order_id == orderId && p.valid == 1).ToListAsync()).Sum(p => p.amount));
+        Assert.Equal(CoachFixture.StudentA, (await f.NewContext().order.SingleAsync(o => o.id == orderId)).member_id);
+    }
+
+    [Fact]
+    public async Task ReplacedCustomerCanPayAgainAndTheUnusedSelfPayCodeStopsAfterwards()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, _) = await PreCreated(f);
+        var first = (await f.NewContext().restaurantSelfPaySession.SingleAsync()).code;
+        var second = View(R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1"))).GetProperty("code").GetString()!;
+        await C(f).Scan(new() { code = first, flowVersion = 2 }, "session-3");
+        await C(f).Scan(new() { code = second, flowVersion = 2 }, "session-new");
+        Assert.Equal(0, R(await C(f).Submit(new() { code = first, totalAmount = 100m }, "session-3")).code);
+        Assert.Equal(0, R(await C(f).Submit(new() { code = second, totalAmount = 100m }, "session-new")).code);
+        var again = R(await C(f).Submit(new() { code = first, totalAmount = 100m }, "session-3"));
+        Assert.True(again.code == 0, again.message);
+        var payment = await f.NewContext().orderPayment.SingleAsync(p => p.order_id == orderId && p.valid == 1);
+        Assert.Equal(payment.id, View(again).GetProperty("paymentId").GetInt32());
+        // 改由第二位付清：自助收款出的第一个码也不能再收
+        var last = R(await C(f).Submit(new() { code = second, totalAmount = 100m }, "session-new"));
+        await MarkPaid(f, orderId, View(last).GetProperty("paymentId").GetInt32());
+        Assert.Contains("已失效", R(await C(f).Submit(new() { code = first, totalAmount = 100m }, "session-3")).message);
+        Assert.NotEqual(CoachFixture.StudentA, (await f.NewContext().order.SingleAsync(o => o.id == orderId)).member_id);
     }
 }

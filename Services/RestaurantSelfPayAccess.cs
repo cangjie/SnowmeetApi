@@ -16,9 +16,10 @@ public static class RestaurantSelfPayAccess
         if (source == null || (source.pay_option ?? "").Trim() == "挂账") return (true, null, false);
         if (source.order_source != Models.RestaurantOrder.OrderSource || source.source_order_no == null
             || !source.source_order_no.StartsWith("rs_", StringComparison.Ordinal)) return (true, null, false);
-        var handoff = await db.restaurantSelfPaySession.AsNoTracking().Where(s => s.order_id == source.orderId)
-            .OrderByDescending(s => s.id).FirstOrDefaultAsync()
-            ?? await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(s => s.payment_id == paymentId);
+        // 同一单可以有几个码同时有效：按付款单找它自己的码，不能看最新的那个
+        var handoff = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(s => s.payment_id == paymentId)
+            ?? await db.restaurantSelfPaySession.AsNoTracking().Where(s => s.order_id == source.orderId)
+            .OrderByDescending(s => s.id).FirstOrDefaultAsync();
         if (handoff == null) return (false, null, false);
         if (handoff.payment_id != paymentId && handoff.stopped) return (true, null, false);
         var key = Util.UrlDecode(sessionKey ?? "").Trim();

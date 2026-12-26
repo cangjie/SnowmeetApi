@@ -108,11 +108,20 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             if (s.payment_id != null && await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == s.payment_id && p.valid == 1 && p.status == "支付成功")) return true;
             var due = order == null || order.valid != 1 || order.closed == 1 ? 0m
                 : Math.Round((decimal)order.totalCharge - await RestaurantMeituanFollowService.NetPaidAsync(db, order.id), 2, MidpointRounding.AwayFromZero);
-            if (due > 0m && (s.submission_json != null || due == issuedDue)) return true;
+            // 顾客正在付的不拦；付款单已被别的码顶掉的，按没提交过算
+            if (due > 0m && ((s.payment_id != null && !await PaymentReplacedAsync(s)) || due == issuedDue)) return true;
             await StopSessionAsync(s.id);
             return false;
         }
         if (order == null || order.valid != 1 || order.closed == 1 || (order.pay_option ?? "").Trim() == "挂账")
+        {
+            await StopSessionAsync(s.id);
+            return false;
+        }
+
+        // 同一单可以有几个码同时有效：别的码付过款、或订单已经了结，这个码就不能再收
+        if (!IsFree(s) && await db.orderPayment.AsNoTracking().Where(p => p.order_id == order.id && p.valid == 1 && p.status == "支付成功").ToListAsync() is var succeeded
+            && !succeeded.Any(p => p.id == s.payment_id) && (succeeded.Count > 0 || order.dealed == 1))
         {
             await StopSessionAsync(s.id);
             return false;
@@ -140,6 +149,14 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
 
         return true;
     }
+    // 顾客用这个码提交过，但付款单后来作废了（顾客用同一单的另一个码付、店员改了金额）
+    private async Task<bool> PaymentReplacedAsync(RestaurantSelfPaySession s) => s.payment_id != null && IsPreCreatedOrderSession(s)
+        && await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == s.payment_id && p.valid != 1 && p.status != "支付成功");
+    // 重新出码时，之前的码收的还是同一笔钱就继续有效，顾客手里的截图、转发的码照样能付（用户 2026-12-26 定）
+    private static bool StillGood(RestaurantSelfPaySession old, decimal due, decimal? mtReceivable, string? payFor, string? tableNo)
+        => IsPreCreatedOrderSession(old) && (CollectDue(old) ?? old.bill_amount) == due && PayForPhone(old) == payFor
+            && (ExtractMtReceivable(old.tables_json) is not decimal mt || mtReceivable == null || Math.Abs(mt - mtReceivable.Value) <= 0.005m)
+            && (tableNo == null || Tables(old).FirstOrDefault()?.tableNo == tableNo);
     private async Task StopSessionAsync(int sessionId)
     {
         var tracked = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == sessionId);
@@ -301,15 +318,19 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (tables.Any(t => t.amount == null)) return "请填写每桌金额";
         return tables.Sum(t => t.amount!.Value) == total.Value ? null : "各桌金额合计与顾客付款金额不一致，请修改";
     }
-    private async Task<object> View(RestaurantSelfPaySession s, bool customer)
+    // shown：店员屏幕上的码。顾客用同一单的另一个码付款时，内容按付款的码给，编号和二维码仍是屏幕上那个
+    private async Task<object> View(RestaurantSelfPaySession s, bool customer, RestaurantSelfPaySession? shown = null)
     {
+        shown ??= s;
         bool alipay = IsAlipayCode(s.code);
         var member = customer && (s.open_id != null || s.member_id != null)
             ? (alipay ? await AlipayMemberFor(null, s.member_id, s.open_id) : await MemberFor(s.open_id, s.member_id))
             : null;
         var payment = s.payment_id.HasValue ? await db.orderPayment.AsNoTracking().FirstOrDefaultAsync(p => p.id == s.payment_id) : null;
+        bool replaced = await PaymentReplacedAsync(s);
+        int? paymentId = replaced ? null : s.payment_id;
         var tables = Tables(s);
-        var total = Total(s);
+        var total = replaced ? null : Total(s);
         var payFor = PayForPhone(s);
         bool applied = IsCollect(s) || (IndependentSubmission(s) && await TablesApplied(s));
         bool paid = payment?.valid == 1 && payment.status == "支付成功";
@@ -321,12 +342,12 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         bool orderReady = (paid || free) && orderSummary != null && orderSummary.valid == 1 && (orderSummary.dealed == 1
             // 预建单少付时订单还没结清，但这笔付款已经处理完
             || (IsPreCreatedOrderSession(s) && !string.IsNullOrWhiteSpace(orderSummary.pay_flow_status)));
-        return new { id = s.id, code = customer ? null : s.code, payChannel = PayChannel(s),
+        return new { id = shown.id, code = customer ? null : shown.code, payChannel = PayChannel(s),
             payForPhone = payFor == null || !customer ? payFor : payFor[..3] + "****" + payFor[^4..],
             billAmount = customer && payFor == null ? null : CollectDue(s) ?? s.bill_amount,
-            qrText = customer ? null : QrTextFor(s),
+            qrText = customer ? null : QrTextFor(shown),
             stage = !live && (s.order_id == null || IsPreCreatedOrderSession(s)) ? "expired" : s.scan_date == null ? "waiting_scan"
-                : free ? "free" : s.order_id != null && payment?.status == "支付成功" ? "paid" : s.payment_id != null ? "payment"
+                : free ? "free" : s.order_id != null && payment?.status == "支付成功" ? "paid" : paymentId != null ? "payment"
                 : tables.Length == 0 ? "waiting_tables" : "ready",
             tables, hasMember = member != null, 
             // 店员代付时不问付款人要手机号，订单不归他
@@ -342,7 +363,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             neverExpires = IsPreCreatedOrderSession(s),
             orderCode = customer ? null : orderSummary?.code,
             allocationError = AllocationError(tables, total),
-            orderId = s.order_id, paymentId = s.payment_id };
+            orderId = s.order_id, paymentId };
     }
     private async Task<RestaurantSelfPaySession?> FindCode(string code) => await db.restaurantSelfPaySession.AsNoTracking()
         .FirstOrDefaultAsync(s => s.code == (code ?? "").Trim());
@@ -498,10 +519,6 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 {
                     return Ok(Error("该美团订单已处理，请前往订单明细查看"));
                 }
-                // 前一位顾客扫了旧码没付完，留下的支付单要先作废，否则扫新码的顾客会被拦住
-                if (reused != null && !await new OrderController(db, config, http).InvalidatePendingOrderPayments(existingOrder, staff.id, "餐饮自助收款沿用原单重新出码"))
-                    return Ok(Error("原收款未能取消，请先核查支付状态"));
-
                 var activeSessions = await db.restaurantSelfPaySession.AsTracking()
                     .Where(x => x.order_id == existingOrder.id && !x.stopped)
                     .OrderByDescending(x => x.id)
@@ -512,6 +529,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     || latestSession.bill_amount != bill
                     || PayForPhone(latestSession) != payFor
                     || (mtReceivable.HasValue && prevMtRec.HasValue && Math.Abs(prevMtRec.Value - mtReceivable.Value) > 0.005m);
+                // 金额没变时，前一位顾客没付完的支付单留着，等有人真的付款时再作废
+                if (reused != null && amountChanged && !await new OrderController(db, config, http).InvalidatePendingOrderPayments(existingOrder, staff.id, "餐饮自助收款沿用原单重新出码"))
+                    return Ok(Error("原收款未能取消，请先核查支付状态"));
 
                 var primaryLine = await db.restaurantOrder.AsTracking()
                     .Where(r => r.order_id == existingOrder.id && !r.deleted)
@@ -550,7 +570,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     return Ok(OkData(await View(latestSession, false)));
                 }
 
-                foreach (var oldSess in activeSessions) oldSess.stopped = true;
+                foreach (var oldSess in activeSessions.Where(x => !StillGood(x, bill, mtReceivable, payFor, primaryTable))) oldSess.stopped = true;
                 if (amountChanged)
                 {
                     await new OrderController(db, config, http).InvalidatePendingOrderPayments(existingOrder, staff.id, "餐饮自助收款金额变更");
@@ -663,16 +683,17 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 var mtNo = latest == null ? null : MatchedMeituanOrderNo(latest);
                 decimal? mtReceivable = mtNo == null ? null : await db.meituanOrder.AsNoTracking().Where(m => m.order_no == mtNo)
                     .Select(m => (decimal?)m.receivable).FirstOrDefaultAsync();
-                if (latest != null && !latest.stopped && latest.scan_date == null && latest.staff_id == staff.id
-                    && (ExtractMtReceivable(latest.tables_json) is not decimal issuedMt || issuedMt == mtReceivable)
-                    && CollectDue(latest) == due && PayChannel(latest) == channel && PayForPhone(latest) == payFor
-                    && !await db.orderPayment.AnyAsync(p => p.order_id == order.id && p.valid == 1 && p.status == "待支付"))
-                    return Ok(OkData(await View(latest, false)));
-
-                if (!await orders.InvalidatePendingOrderPayments(order, staff.id, "餐饮订单重新出收款码"))
+                var active = await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == order.id && !x.stopped).OrderByDescending(x => x.id).ToListAsync();
+                foreach (var old in active.Where(x => !StillGood(x, due, mtReceivable, payFor, null))) old.stopped = true;
+                var pending = await db.orderPayment.AsNoTracking().Where(p => p.order_id == order.id && p.valid == 1 && p.status == "待支付").Select(p => p.id).ToListAsync();
+                // 不是从仍有效的码付的支付单（店员结算页旧流程、已作废的码）先取消；其余的等有人真的付款时再作废
+                if (pending.Any(id => !active.Any(x => !x.stopped && x.payment_id == id))
+                    && !await orders.InvalidatePendingOrderPayments(order, staff.id, "餐饮订单重新出收款码"))
                     return Ok(Error("原收款未能取消，请先核查支付状态"));
-                foreach (var old in await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == order.id && !x.stopped).ToListAsync())
-                    old.stopped = true;
+                await db.SaveChangesAsync();
+                // 来回切换微信、支付宝时，没扫过的码还用原来那个
+                var reusable = active.FirstOrDefault(x => !x.stopped && x.scan_date == null && x.staff_id == staff.id && IsCollect(x) && PayChannel(x) == channel);
+                if (reusable != null) return Ok(OkData(await View(reusable, false)));
 
                 // 沿用上一个码里记的美团单号、桌号和优惠，美团匹配和同步都要用
                 JsonObject node;
@@ -772,21 +793,35 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         return Ok(OkData(await View(s!, true)));
     }
 
+    // 店员屏幕上的码没人付，但顾客用同一单的另一个码付了（或正在付），返回那个码；没有返回 null
+    private async Task<RestaurantSelfPaySession?> PaidThroughAsync(RestaurantSelfPaySession s)
+    {
+        if (s.order_id == null || !IsPreCreatedOrderSession(s) || IsFree(s)) return null;
+        var payments = await db.orderPayment.AsNoTracking().Where(p => p.order_id == s.order_id && p.valid == 1).ToListAsync();
+        if (payments.Any(p => p.id == s.payment_id)) return null;
+        var ids = payments.Where(p => p.status == "支付成功" ? p.paid_date >= s.create_date : p.status == "待支付" && !s.stopped)
+            .Select(p => (int?)p.id).ToList();
+        return ids.Count == 0 ? null : await db.restaurantSelfPaySession.AsNoTracking()
+            .Where(x => x.order_id == s.order_id && x.id != s.id && ids.Contains(x.payment_id)).OrderByDescending(x => x.payment_id).FirstOrDefaultAsync();
+    }
+
     [HttpGet]
     public async Task<ActionResult<ApiResult<object?>>> StaffStatus(int id, string sessionKey)
     {
         var staff = await StaffFor(sessionKey); var s = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(x => x.id == id);
         if (staff == null || staff.title_level < 100 || s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+        var shown = s;
+        s = await PaidThroughAsync(s) ?? s;
         if (IndependentSubmission(s) && s.tables_json != null && (s.payment_id != null || IsFree(s)) && !await TablesApplied(s))
         {
             try
             {
-                await RestaurantSelfPaySessionLock.Run(db, id, async () => {
-                    var current = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == id);
+                await RestaurantSelfPaySessionLock.Run(db, s.id, async () => {
+                    var current = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == s.id);
                     await ApplySelection(current);
                     return true;
                 });
-                s = await db.restaurantSelfPaySession.AsNoTracking().SingleAsync(x => x.id == id);
+                s = await db.restaurantSelfPaySession.AsNoTracking().SingleAsync(x => x.id == s.id);
             }
             catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款桌号关联失败：" + ex.Message); }
         }
@@ -798,7 +833,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             }
             catch (Exception ex) { Console.Error.WriteLine("餐饮自助收款固化美团订单匹配失败：" + ex.Message); }
         }
-        return Ok(OkData(await View(s, false)));
+        return Ok(OkData(await View(s, false, shown)));
     }
 
     [HttpPost]
@@ -865,7 +900,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 if (s.order_id != null)
                 {
                     var order = await db.order.AsTracking().SingleOrDefaultAsync(o => o.id == s.order_id && o.valid == 1
-                        && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.source_order_no == s.code);
+                        && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && (IsPreCreatedOrderSession(s) || o.source_order_no == s.code));
                     if (order == null) throw new InvalidOperationException("订单状态已变化，请核查订单");
                     var next = body.isTest ? 1 : 0;
                     if (order.is_test != next)
@@ -1238,6 +1273,8 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 string submission;
                 bool amountChanged = false;
                 bool collect = IsCollect(s);
+                // 上次提交的付款单被同一单的另一个码顶掉了，重新提交
+                if (await PaymentReplacedAsync(s)) { s.payment_id = null; s.submission_json = null; }
                 if (independent)
                 {
                     total = body.totalAmount!.Value;
@@ -1265,7 +1302,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                     await RentAppendOrderLock.Run(db, orderId, async () => {
                         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
                         var order = await db.order.AsTracking().SingleOrDefaultAsync(o => o.id == orderId && o.valid == 1
-                            && o.closed == 0 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && (collect || o.source_order_no == s.code));
+                            && o.closed == 0 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && (collect || IsPreCreatedOrderSession(s) || o.source_order_no == s.code));
                         if (order == null || order.dealed == 1)
                             throw new InvalidOperationException("订单已支付或状态已变化，请联系店员处理");
                         if (await db.orderPayment.AnyAsync(p => p.order_id == orderId && p.valid == 1 && p.status == "支付成功" && (!collect || p.id == s.payment_id)))
@@ -1363,12 +1400,8 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 if (isPreCreated)
                 {
                     order = await db.order.AsTracking().Include(o => o.discounts).SingleAsync(o => o.id == s.order_id!.Value);
-                    // 给已有订单收款时，会员等付款成功再定；订单已有会员、付款的是别人就算代付，订单仍归原会员
-                    if (!collect)
-                    {
-                        if (payForMemberId == null) order.member_id ??= memberId;
-                        order.source_order_no = s.code;
-                    }
+                    // 会员等付款成功再定：同一单可以有几个码，提交过没付的人不能占住订单；订单已有会员、付款的是别人就算代付，订单仍归原会员
+                    if (!collect) order.source_order_no = s.code;
                     // 订单金额跟着美团账单走，顾客填的只是这次付多少：多付是预付，少付还要补收
                     order.update_date = DateTime.Now;
                 }
@@ -1382,11 +1415,19 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                 if (s.order_id != null && s.order_id != order.id) return Ok(Error("订单状态异常，请联系店员"));
                 s.order_id = order.id;
                 if (s.payment_id == null) {
-                    if (collect && !await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮顾客扫码付款"))
-                        return Ok(Error("原支付单关闭失败，请稍后重试或联系店员"));
+                    // 作废别的码留下的支付单和新建支付单要在同一把订单锁里，否则两位顾客可能各付一次
+                    await RentAppendOrderLock.Run(db, order.id, async () => {
+                    if (isPreCreated && !await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮顾客扫码付款"))
+                        throw new InvalidOperationException("原支付单关闭失败，请稍后重试或联系店员");
+                    if (isPreCreated)
+                    {
+                        await db.SaveChangesAsync();
+                        // 等锁的时候，别的码可能刚付完
+                        if (!await IsLiveForOrderAsync(s)) throw new InvalidOperationException("订单已支付或金额有变化，请让店员核对");
+                    }
                     await using var paymentTx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
                     if (await db.orderPayment.AnyAsync(p => p.order_id == order.id && p.valid == 1 && (!collect || p.status != "支付成功")))
-                        return Ok(Error("订单已有付款记录，请联系店员核查"));
+                        throw new InvalidOperationException("订单已有付款记录，请联系店员核查");
                     if (!collect)
                     {
                         order.source_order_no = s.code;
@@ -1403,6 +1444,8 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                     payment.is_proxy_pay = payForMemberId != null ? payForMemberId != memberId : collect && order.member_id != null && order.member_id != memberId;
                     db.orderPayment.Add(payment); await db.SaveChangesAsync(); s.payment_id = payment.id;
                     await db.SaveChangesAsync(); await paymentTx.CommitAsync();
+                    return true;
+                    });
                 }
                 await db.SaveChangesAsync();
                 if (independent)

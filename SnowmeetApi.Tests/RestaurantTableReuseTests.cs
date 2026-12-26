@@ -133,6 +133,21 @@ public class RestaurantTableReuseTests
         Assert.Equal(1, await Orders(f));
     }
 
+    // 用户 2026-12-26：重复出码时金额没变，之前的码继续有效；金额变了才作废
+    [Theory]
+    [InlineData(100, true)]
+    [InlineData(120, false)]
+    public async Task IssuingAgainKeepsTheOlderCodeOnlyWhileTheAmountIsTheSame(int next, bool works)
+    {
+        await using var f = await CoachFixture.Create();
+        var (_, orderId) = await First(f);
+        var old = await Scan(f);
+        await Issue(f, next);
+        var r = R(await C(f).Submit(new() { code = old, totalAmount = 100m }, "session-3"));
+        Assert.True((r.code == 0) == works, r.message);
+        Assert.Equal(works ? 1 : 0, await f.NewContext().orderPayment.CountAsync(p => p.order_id == orderId && p.valid == 1));
+    }
+
     [Fact]
     public async Task AnAbandonedPendingPaymentDoesNotBlockTheNextCustomer()
     {
