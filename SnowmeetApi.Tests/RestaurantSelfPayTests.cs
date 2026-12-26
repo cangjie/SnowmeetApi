@@ -79,6 +79,44 @@ public class RestaurantSelfPayTests
         Assert.Null((await f.NewContext().restaurantSelfPaySession.SingleAsync()).bill_amount);
     }
     [Fact]
+    public async Task SharedQrCodeLastsADayAndTheCustomerCanPayLateWithoutTheStaffPage()
+    {
+        await using var f = await CoachFixture.Create();
+        async Task<(int id, string code)> New()
+        {
+            var v = View(R(await C(f).Create(new() { flowVersion = 2, allocationMode = "first", billAmount = 88m, tables = new() { new() { tableNo = "外送" } } }, "session-1")));
+            return (v.GetProperty("id").GetInt32(), v.GetProperty("code").GetString()!);
+        }
+        // 相当于时间过去了这么久
+        async Task Pass(int id, TimeSpan t)
+        {
+            var db = f.NewContext();
+            var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == id);
+            s.expire_date -= t; s.create_date -= t; s.scan_date -= t;
+            await db.SaveChangesAsync();
+        }
+        var plain = await New();
+        await Pass(plain.id, TimeSpan.FromMinutes(3));
+        Assert.Contains("已失效", R(await C(f).Scan(new() { code = plain.code, flowVersion = 2 }, "session-3")).message);
+        Assert.Contains("已失效", R(await C(f).Share(new() { id = plain.id }, "session-1")).message);
+
+        var shared = await New();
+        Assert.Equal("没有权限", R(await C(f).Share(new() { id = shared.id }, "session-3")).message);
+        Assert.Equal("waiting_scan", View(R(await C(f).Share(new() { id = shared.id }, "session-1"))).GetProperty("stage").GetString());
+        await Pass(shared.id, TimeSpan.FromHours(10));
+        Assert.Equal(0, R(await C(f).Scan(new() { code = shared.code, flowVersion = 2 }, "session-3")).code);
+        // 打开后隔了 3 小时才付（没分享的码扫码后 60 分钟失效）
+        await Pass(shared.id, TimeSpan.FromHours(3));
+        Assert.Equal(0, R(await C(f).Submit(new() { code = shared.code, totalAmount = 88m }, "session-3")).code);
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync(x => x.id == shared.id);
+        Assert.Equal("外送", (await f.NewContext().restaurantOrder.SingleAsync(x => x.order_id == s.order_id)).table_no);
+
+        var late = await New();
+        await C(f).Share(new() { id = late.id }, "session-1");
+        await Pass(late.id, TimeSpan.FromHours(25));
+        Assert.Contains("已失效", R(await C(f).Scan(new() { code = late.code, flowVersion = 2 }, "session-3")).message);
+    }
+    [Fact]
     public async Task TablesChosenBeforeTheQrCodeStillWorkForAZeroBillAndTheTestFlag()
     {
         await using var f = await CoachFixture.Create();

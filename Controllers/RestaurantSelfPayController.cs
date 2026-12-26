@@ -29,6 +29,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     private static readonly SemaphoreSlim MemberGate = new(1, 1);
     private const int ScanMinutes = 2;
     private const int ActiveMinutes = 60;
+    private const int ShareHours = 24;
+    public class ShareBody { public int id { get; set; } }
     public class TableInput { public string tableNo { get; set; } = ""; public decimal? amount { get; set; } }
     public class TablesBody { public int id { get; set; } public List<TableInput>? tables { get; set; } public bool independent { get; set; } public string? allocationMode { get; set; } }
     public class TestBody { public int id { get; set; } public bool isTest { get; set; } }
@@ -43,8 +45,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     internal Func<string, string>? AlipayPhoneDecryptor { get; set; }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
-    private static bool IsLive(RestaurantSelfPaySession s) => !s.stopped && (s.scan_date.HasValue
-        ? DateTime.Now < s.scan_date.Value.AddMinutes(ActiveMinutes) : DateTime.Now < s.expire_date);
+    // 分享出去的码 expire_date 延长过，顾客打开后隔很久再付也要能用
+    private static bool IsLive(RestaurantSelfPaySession s) => !s.stopped && (DateTime.Now < s.expire_date
+        || (s.scan_date.HasValue && DateTime.Now < s.scan_date.Value.AddMinutes(ActiveMinutes)));
     private static bool DefaultTestForStaff(int staffId) => staffId == 28 || staffId == 31 || staffId == 34;
     private static string AttachPreCreatedMeta(string json, decimal? mtReceivable, bool preCreated)
     {
@@ -642,6 +645,27 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             });
         }
         catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
+    }
+
+    // 店员把二维码发给不在现场的顾客：手填金额的码平时 2 分钟没人扫就失效，分享时延长到 24 小时。
+    // 已经建好订单的码（匹配了美团单、订单详情出的）本来就不过期，原样返回。
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<object?>>> Share([FromBody] ShareBody body, string sessionKey)
+    {
+        var staff = await StaffFor(sessionKey);
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
+            var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
+            if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+            if (!await IsLiveForOrderAsync(s)) return Ok(Error("二维码已失效，请重新生成后再分享"));
+            var until = DateTime.Now.AddHours(ShareHours);
+            if (s.expire_date < until)
+            {
+                s.expire_date = until;
+                await db.SaveChangesAsync();
+            }
+            return Ok(OkData(await View(s, false)));
+        });
     }
 
     [HttpPost]
