@@ -1008,6 +1008,68 @@ namespace SnowmeetApi.Services.Fnb
             return list.Select(ToBrief).ToList();
         }
 
+        public sealed class StocktakeDiffPlace
+        {
+            public int place_id { get; set; }
+            public string place_name { get; set; } = "";
+            public decimal? theoretical_qty { get; set; }
+            public decimal actual_qty { get; set; }
+        }
+
+        public sealed class StocktakeDiffItem
+        {
+            public int id { get; set; }
+            public int stocktake_id { get; set; }
+            public string dish_code { get; set; } = "";
+            public string dish_name { get; set; } = "";
+            public string dish_tag { get; set; } = "";
+            public string? short_name { get; set; }
+            public string as_of_time { get; set; } = "";
+            public string staff_name { get; set; } = "";
+            public decimal theoretical_qty { get; set; }
+            public decimal actual_qty { get; set; }
+            public List<StocktakeDiffPlace> places { get; set; } = new();
+        }
+
+        /// <summary>有效的盘点异常记录，最近盘的在前；仓位按现在的顺序排，已删除的放最后</summary>
+        public async Task<List<StocktakeDiffItem>> GetStocktakeDiffsAsync(
+            DateTime startDate,
+            DateTime endDate,
+            CancellationToken ct = default)
+        {
+            var s = startDate.Date;
+            var e = endDate.Date;
+            var rows = await _db.meituanDishStocktakeDiff.AsNoTracking().Include(x => x.places)
+                .Where(x => x.valid == 1 && x.stocktake_date >= s && x.stocktake_date <= e)
+                .OrderByDescending(x => x.as_of_time).ThenByDescending(x => x.stocktake_id).ThenBy(x => x.id)
+                .ToListAsync(ct);
+            var shortNames = (await _db.meituanDishShortName.AsNoTracking().ToListAsync(ct))
+                .ToDictionary(x => (x.dish_code, x.dish_tag), x => x.short_name);
+            var order = (await _db.meituanDishPlace.AsNoTracking().Where(x => x.valid == 1).ToListAsync(ct))
+                .ToDictionary(x => x.id, x => x.sort_order);
+            return rows.Select(x => new StocktakeDiffItem
+            {
+                id = x.id,
+                stocktake_id = x.stocktake_id,
+                dish_code = x.dish_code,
+                dish_name = x.dish_name,
+                dish_tag = x.dish_tag,
+                short_name = shortNames.GetValueOrDefault((x.dish_code, x.dish_tag)),
+                as_of_time = x.as_of_time.ToString("yyyy-MM-dd HH:mm:ss"),
+                staff_name = x.staff_name,
+                theoretical_qty = x.theoretical_qty,
+                actual_qty = x.actual_qty,
+                places = x.places.OrderBy(p => order.GetValueOrDefault(p.place_id, int.MaxValue)).ThenBy(p => p.place_id)
+                    .Select(p => new StocktakeDiffPlace
+                    {
+                        place_id = p.place_id,
+                        place_name = p.place_name,
+                        theoretical_qty = p.theoretical_qty,
+                        actual_qty = p.actual_qty
+                    }).ToList()
+            }).ToList();
+        }
+
         public sealed class DishStockHistoryEvent
         {
             public string event_type { get; set; } = "";

@@ -702,6 +702,21 @@ namespace SnowmeetApi.Controllers.Fnb
         }
 
         [HttpGet]
+        public async Task<ActionResult<ApiResult<object?>>> DishStocktakeDiffs(
+            string? startDate = null,
+            string? endDate = null,
+            string? sessionKey = null)
+        {
+            var (authorized, _) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            var ct = HttpContext?.RequestAborted ?? CancellationToken.None;
+            DateTime end = DateTime.TryParse(endDate?.Trim(), out var e) ? e.Date : DateTime.Today;
+            DateTime start = DateTime.TryParse(startDate?.Trim(), out var s) ? s.Date : end.AddDays(-30);
+            var list = await _dishStock.GetStocktakeDiffsAsync(start, end, ct);
+            return Ok(new ApiResult<object?> { code = 0, message = "", data = list });
+        }
+
+        [HttpGet]
         public async Task<ActionResult<ApiResult<MeituanDishStockService.DishStockHistoryResponse?>>> DishStockHistory(
             string? dishCode = null,
             string? dishTag = null,

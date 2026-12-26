@@ -240,6 +240,16 @@ public class MeituanDishStockSortTests
         // 别人盘的另存一张
         var other = await svc.SaveStocktakeAsync(10, "别人", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00", lines = new() { Line("D6", 1, 1, 0) } });
         Assert.NotEqual(first.id, other.id);
+
+        // 异常列表：只列有效的，最近的在前；仓位按现在的顺序、名字用当时的，有简称带简称
+        db.meituanDishShortName.Add(new MeituanDishShortName { dish_code = "D5", dish_tag = "店内", short_name = "五" });
+        foreach (var p in db.meituanDishPlace.AsTracking().ToList()) { p.sort_order = 3 - p.sort_order; p.name = "新" + p.name; }
+        await db.SaveChangesAsync();
+        async Task<string> Diffs(string s, string e) => string.Join(" | ", (await svc.GetStocktakeDiffsAsync(DateTime.Parse(s), DateTime.Parse(e)))
+            .Select(x => $"{x.stocktake_id} {x.dish_code}{x.short_name} {x.as_of_time} {x.staff_name} {x.theoretical_qty:0.#}/{x.actual_qty:0.#} " + string.Join(" ", x.places.Select(p => $"{p.place_name}{p.theoretical_qty:0.#}/{p.actual_qty:0.#}"))));
+        string d5 = $"{first.id} D5五 2026-12-21 22:00:00 店员 2/1 餐库0/0 餐柜2/1";
+        Assert.Equal($"{old.id} D4 2026-12-22 22:00:00 店员 3/5  | {d5}", await Diffs("2026-12-21", "2026-12-22"));
+        Assert.Equal(d5, await Diffs("2026-12-20", "2026-12-21"));
     }
 
     [Fact]
