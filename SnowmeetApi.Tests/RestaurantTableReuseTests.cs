@@ -57,6 +57,69 @@ public class RestaurantTableReuseTests
         Assert.Contains(no, (await f.NewContext().restaurantSelfPaySession.OrderByDescending(x => x.id).FirstAsync()).tables_json);
     }
 
+    // 用户 2026-12-26：自助收款的码和订单详情「去支付」的码，顾客扫了要看到同样的订单明细
+    [Fact]
+    public async Task BothCodesShowTheCustomerTheSameBill()
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f, 100m, new SelfPayDiscountItem("餐饮减免", 20m, "上菜慢"));
+        await f.NewContext().meituanOrder.Where(m => m.order_no == no).ExecuteUpdateAsync(s => s.SetProperty(m => m.latest_json,
+            @"{""detail"":{""itemList"":[{""name"":""长寿面"",""specs"":""大份"",""count"":2,""price"":800,""actualPrice"":800,""totalPrice"":1600,""status"":2},
+              {""name"":""披萨"",""count"":1,""price"":8400,""actualPrice"":8400,""totalPrice"":8400,""status"":2},
+              {""name"":""退掉的菜"",""count"":1,""price"":500,""actualPrice"":500,""totalPrice"":500,""status"":3}]}}"));
+        async Task<JsonElement> Bill(string session)
+        {
+            var code = (await f.NewContext().restaurantSelfPaySession.OrderByDescending(x => x.id).FirstAsync()).code;
+            var r = R(await C(f).Scan(new() { code = code, flowVersion = 2 }, session));
+            Assert.True(r.code == 0, r.message);
+            return JsonSerializer.SerializeToElement(r.data).GetProperty("bill");
+        }
+        var selfPay = await Bill("session-3");
+        Assert.Equal(0, R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1")).code);
+        var fromOrder = await Bill("session-3");
+
+        Assert.Equal(selfPay.GetRawText(), fromOrder.GetRawText());
+        Assert.Equal("厅5", selfPay.GetProperty("TablesText").GetString());
+        Assert.Equal(new[] { "长寿面|大份|×2|¥16.00", "披萨||×1|¥84.00" }, selfPay.GetProperty("Dishes").EnumerateArray().Select(d =>
+            $"{d.GetProperty("Name")}|{d.GetProperty("Meta")}|{d.GetProperty("QtyStr")}|{d.GetProperty("AmountStr")}"));
+        Assert.Equal("¥100.00", selfPay.GetProperty("TotalStr").GetString());
+        Assert.Equal("¥80.00", selfPay.GetProperty("DueStr").GetString());
+        Assert.Equal("-¥20.00", Assert.Single(selfPay.GetProperty("Discounts").EnumerateArray()).GetProperty("AmountStr").GetString());
+        Assert.DoesNotContain("上菜慢", JsonSerializer.Serialize(selfPay, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+    }
+
+    // 2026-12-26 卡3：美团加菜后从 486 变 491，「去支付」出的码还记着 486，别人在自助收款页点开这桌就把码误停了
+    [Fact]
+    public async Task OpeningTheTableDoesNotStopACodeIssuedAfterTheBillChanged()
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f, 486m);
+        await f.NewContext().meituanOrder.Where(m => m.order_no == no).ExecuteUpdateAsync(s => s.SetProperty(m => m.amount, 491m).SetProperty(m => m.receivable, 491m));
+        await f.NewContext().restaurantOrder.Where(l => l.order_id == orderId).ExecuteUpdateAsync(s => s.SetProperty(l => l.amount, 491m));
+        await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.total_amount, 491d).SetProperty(o => o.paying_amount, 491d));
+        Assert.Equal(0, R(await C(f).CreateForOrder(new() { orderId = orderId }, "session-1")).code);
+        var id = await f.NewContext().restaurantSelfPaySession.MaxAsync(s => s.id);
+
+        async Task<bool> StoppedAfterOpeningTable(int receivable)
+        {
+            var body = JsonSerializer.Serialize(new { ok = true, orders = new[] { new { order_no = no, raw_table_name = "【厅5】", table_no = "厅5",
+                detail = new { orderBase = new { orderNo = no, status = 200, amount = receivable * 100, receivable = receivable * 100 } } } } });
+            var trigger = new MeituanCollectorTriggerClient(new HttpClient(new Answer(body)), () => new MeituanCollectorTriggerClient.TriggerConfig { url = "http://172.31.40.36:9223", token = "tok-secret-123" });
+            var ctrl = new SnowmeetApi.Controllers.Fnb.MeituanCollectorController(null!, trigger, f.NewContext())
+                { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+            var data = ((ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>)((OkObjectResult)(await ctrl.TableUnpaidOrders("厅5", "session-7", true)).Result!).Value!).data;
+            Assert.Single(data!.linkedOrders);
+            return (await f.NewContext().restaurantSelfPaySession.SingleAsync(s => s.id == id)).stopped;
+        }
+        Assert.False(await StoppedAfterOpeningTable(491));
+        Assert.True(await StoppedAfterOpeningTable(500)); // 金额真的又变了，照旧作废
+    }
+    sealed class Answer(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") });
+    }
+
     [Fact]
     public async Task ReusingWithTheSameDueKeepsTheDiscountsAlreadyOnTheOrder()
     {

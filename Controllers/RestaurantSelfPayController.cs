@@ -337,6 +337,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             tablesApplied = applied, paymentSucceeded = paid, orderReady, free,
             meituanOrderNo = customer ? null : MatchedMeituanOrderNo(s),
             discounts = customer ? null : ExtractDiscounts(s.tables_json),
+            // 码对应的订单已经建好（匹配了美团单、订单详情出的）才有明细；手填金额的码付款前没有订单
+            bill = customer && live && s.order_id != null && IsPreCreatedOrderSession(s) ? await SelfPayCustomerBill.LoadAsync(db, s.order_id.Value) : null,
             neverExpires = IsPreCreatedOrderSession(s),
             orderCode = customer ? null : orderSummary?.code,
             allocationError = AllocationError(tables, total),
@@ -657,7 +659,12 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
 
                 var latest = await db.restaurantSelfPaySession.AsNoTracking().Where(x => x.order_id == order.id)
                     .OrderByDescending(x => x.id).FirstOrDefaultAsync();
+                // 上一个码记的美团应收可能是加菜之前的。照抄的话，别人在自助收款页点开这桌时会以为金额又变了，把新码误停
+                var mtNo = latest == null ? null : MatchedMeituanOrderNo(latest);
+                decimal? mtReceivable = mtNo == null ? null : await db.meituanOrder.AsNoTracking().Where(m => m.order_no == mtNo)
+                    .Select(m => (decimal?)m.receivable).FirstOrDefaultAsync();
                 if (latest != null && !latest.stopped && latest.scan_date == null && latest.staff_id == staff.id
+                    && (ExtractMtReceivable(latest.tables_json) is not decimal issuedMt || issuedMt == mtReceivable)
                     && CollectDue(latest) == due && PayChannel(latest) == channel && PayForPhone(latest) == payFor
                     && !await db.orderPayment.AnyAsync(p => p.order_id == order.id && p.valid == 1 && p.status == "待支付"))
                     return Ok(OkData(await View(latest, false)));
@@ -681,6 +688,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 node["preCreatedOrder"] = true;
                 node["collectDue"] = due;
                 node.Remove("payForPhone"); node.Remove("payForMemberId");
+                if (mtReceivable is decimal mt) node["mtReceivable"] = Math.Round(mt, 2); else node.Remove("mtReceivable");
                 var token = Guid.NewGuid().ToString("N").Substring(0, 31);
                 var session = new RestaurantSelfPaySession { code = (channel == "alipay" ? "rs_a" : "rs_v") + token, staff_id = staff.id,
                     order_id = order.id, tables_json = AttachPayFor(node.ToJsonString(), payFor), bill_amount = latest?.bill_amount,
