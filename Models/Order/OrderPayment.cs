@@ -47,6 +47,10 @@ namespace SnowmeetApi.Models
         public string? response_data { get; set; } = null;
         public string? ali_buyer_id { get; set; } = null;
         public string? cell { get; set; } = null;   // 代付人手机号（is_proxy_pay=1 时写入），对齐 DB order_payment.cell varchar(16)
+        // 付款人「姓名 186****7897」，只有餐饮订单详情会填
+        [NotMapped]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? payer_text { get; set; }
         public int need_share { get; set; } = 0;
         public int queryed { get; set; } = 0;
         public int? staff_id { get; set; }

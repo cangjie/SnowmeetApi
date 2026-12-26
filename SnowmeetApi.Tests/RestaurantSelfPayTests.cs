@@ -995,6 +995,23 @@ public class RestaurantSelfPayTests
         Assert.False(order.wechat_unverified);
     }
     [Fact]
+    public async Task PayerTextShowsNameAndMaskedPhoneOnlyForPaidRecords()
+    {
+        await using var f = await CoachFixture.Create();
+        var named = new Member { real_name = "苍杰(私)", valid = 1 }; var phoneOnly = new Member { valid = 1 }; var empty = new Member { valid = 1 };
+        f.Db.member.AddRange(named, phoneOnly, empty); await f.Db.SaveChangesAsync();
+        f.Db.memberSocialAccount.AddRange(
+            new MemberSocialAccount { member_id = named.id, type = "cell", num = "18600007897", valid = 1 },
+            new MemberSocialAccount { member_id = named.id, type = "cell", num = "13000000000", valid = 0 },
+            new MemberSocialAccount { member_id = phoneOnly.id, type = "cell", num = "18900001412", valid = 1 });
+        await f.Db.SaveChangesAsync();
+        OrderPayment P(int? member, string status = "支付成功") => new() { member_id = member, status = status };
+        var list = new List<OrderPayment> { P(named.id), P(phoneOnly.id), P(empty.id), P(null), P(named.id, "待支付") };
+        await PaymentPayerService.FillAsync(f.NewContext(), list);
+        Assert.Equal(new[] { "苍杰(私) 186****7897", "189****1412", "会员 " + empty.id, null, null }, list.Select(p => p.payer_text).ToArray());
+        await PaymentPayerService.FillAsync(f.NewContext(), null);
+    }
+    [Fact]
     public async Task CancellingStaffPaymentReturnsTheOrderToThePayer()
     {
         await using var f = await CoachFixture.Create();

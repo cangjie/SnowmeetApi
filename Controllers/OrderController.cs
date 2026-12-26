@@ -1824,6 +1824,7 @@ namespace SnowmeetApi.Controllers
             {
                 // 养护装备和顾客装备列表对不上的项带回给订单详情页做标注
                 await CareEquipmentDiffService.FillAsync(_db, order);
+                if (order.type?.Trim() == "餐饮") await PaymentPayerService.FillAsync(_db, order.payments);
                 return Ok(new ApiResult<SnowmeetApi.Models.Order>()
                 {
                     code = 0,
