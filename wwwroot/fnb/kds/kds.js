@@ -307,8 +307,7 @@ function dishRow(row, tables) {
   const tr = element("tr");
   const heading = element("th", "row-heading");
   heading.scope = "row";
-  const { steps } = rowSteps(row);
-  if (steps.length) {
+  if (rowStage(row)) {
     const name = button(row.dish.name, () => advanceRow(row.key), "dish-name dish-advance");
     name.setAttribute("aria-label", `${row.dish.name}，整行前进一步`);
     heading.append(name);
@@ -370,7 +369,7 @@ function openActions(dishKey) {
   if (!dialog.open) dialog.showModal();
 }
 
-// 酒水、饮料：待上菜 → 已上菜；烧烤：待制作 → 已出菜 → 已上菜
+// 酒水、饮料：待上菜 → 已上菜；烧烤、主食：待制作 → 已出菜 → 已上菜
 function stageLabel(dish, stage) {
   if (dish.serveAtOnce && stage === "pending") return "待上菜";
   if (dish.makeAtOnce && stage === "pending") return "待制作";
@@ -383,35 +382,34 @@ function nextStage(dish, stage) {
   return { pending: "已配菜", prepared: dish.station === "cook" ? "炒制中" : "已出菜", cooking: "已出菜", ready: "已上菜" }[stage];
 }
 
-// 整行前进一步：各桌各状态的份数都走一步；凉菜没上、分类没定的先留着
-function rowSteps(row) {
-  const steps = [];
-  const waiting = [];
-  for (const [stage] of stages.slice(0, 4)) {
-    for (const { table, line } of row.entries) {
-      if (!(line[stage] > 0)) continue;
-      const reason = stage === "ready" && !line.canServe ? "先上凉菜"
-        : stage === "prepared" && line.dish.station === "unknown" ? "分类待确认" : "";
-      (reason ? waiting : steps).push({ stage, label: stageLabel(line.dish, stage), table, line, reason });
-    }
-  }
-  return { steps, waiting };
+// 各桌没上的份数都在同一个状态时返回这个状态，才能点菜名整行前进；已上菜、已退菜的不算
+function rowStage(row) {
+  const active = stages.slice(0, 4).map(([key]) => key).filter(key => row.entries.some(({ line }) => line[key] > 0));
+  return active.length === 1 ? active[0] : null;
 }
 
-function postRow(steps) {
-  return post("AdvanceRow", { steps: steps.map(({ stage, line }) => ({ stage, portion: portion(line, line[stage]) })) });
+function rowEntries(row, stage) {
+  return row.entries.filter(({ line }) => line[stage] > 0);
+}
+
+function postRow(entries, stage) {
+  return post("AdvanceRow", { stage, portions: entries.map(({ line }) => portion(line, line[stage])) });
 }
 
 function advanceRow(dishKey) {
   if (busy || state !== "ready") return;
   const row = model.dishes.find(item => item.key === dishKey);
-  const { steps } = row ? rowSteps(row) : { steps: [] };
-  if (!steps.length) return;
-  if (steps.length === 1 && steps[0].line[steps[0].stage] <= 1) {
-    postRow(steps);
+  const stage = row && rowStage(row);
+  if (!stage) return;
+  const entries = rowEntries(row, stage);
+  if (stage === "prepared" && row.dish.station === "unknown") return showNotice("请先确认这道菜的分类。");
+  const waiting = [...new Set(entries.filter(({ line }) => stage === "ready" && !line.canServe).map(({ table }) => table.label))];
+  if (waiting.length) return showNotice(`${waiting.join("、")} 的凉菜还没上，不能整行上菜。`);
+  if (entries.length === 1 && entries[0].line[stage] <= 1) {
+    postRow(entries, stage);
     return;
   }
-  selection = { row: true, dishKey };
+  selection = { row: true, dishKey, stage };
   notice.hidden = true;
   actionNotice.hidden = true;
   renderActions();
@@ -421,32 +419,26 @@ function advanceRow(dishKey) {
 function renderRow(title, current) {
   const row = model.dishes.find(item => item.key === current.dishKey);
   title.textContent = row ? `${row.dish.name} · 整行前进一步` : "菜品已移出看板";
-  const { steps, waiting } = row ? rowSteps(row) : { steps: [], waiting: [] };
-  if (!steps.length) {
-    actionBody.replaceChildren(element("p", "empty", "当前没有可操作份数"));
+  const { stage } = current;
+  if (!row || rowStage(row) !== stage) {
+    actionBody.replaceChildren(element("p", "empty", row ? "各桌状态已经变化，请关闭后重新点" : "当前没有可操作份数"));
     return;
   }
+  const entries = rowEntries(row, stage);
   const unit = row.dish.unit || "份";
   const block = element("article", "action-block");
-  // 同一桌同一状态的合成一行
-  const groups = new Map();
-  for (const item of [...steps, ...waiting]) {
-    const key = JSON.stringify([item.table.key, item.stage, item.reason]);
-    const group = groups.get(key) || { ...item, count: 0 };
-    group.count = round(group.count + item.line[item.stage]);
-    groups.set(key, group);
-  }
-  for (const { table, stage, label, line, reason, count } of
-    [...groups.values()].sort((a, b) => tableSort.compare(a.table.label, b.table.label))) {
+  const counts = new Map(); // 同一桌的合成一行
+  for (const { table, line } of entries) counts.set(table.label, round((counts.get(table.label) || 0) + line[stage]));
+  for (const [label, count] of [...counts].sort(([a], [b]) => tableSort.compare(a, b))) {
     const entry = element("div", "step-row");
-    entry.append(element("strong", "", `${table.label} · ${count} ${unit}`),
-      element("span", reason ? "cell-warning" : "", reason ? `${label}，${reason}，这次不动` : `${label} → ${nextStage(line.dish, stage)}`));
+    entry.append(element("strong", "", `${label} · ${count} ${unit}`),
+      element("span", "", `${stageLabel(row.dish, stage)} → ${nextStage(row.dish, stage)}`));
     block.append(entry);
   }
-  const total = round(steps.reduce((sum, { line, stage }) => sum + line[stage], 0));
+  const total = round(entries.reduce((sum, { line }) => sum + line[stage], 0));
   const footer = element("div", "batch-footer");
   footer.append(button(`确定，前进 ${total} ${unit}`, async () => {
-    const ok = await postRow(steps);
+    const ok = await postRow(entries, stage);
     if (ok && selection === current) dialog.close();
   }));
   actionBody.replaceChildren(block, footer);

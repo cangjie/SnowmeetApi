@@ -15,8 +15,8 @@ namespace SnowmeetApi.Services.Fnb.Kds;
 public sealed record KdsDish(string Key, string MatchKey, string Name, string Specs, string Attributes,
     string Unit, decimal Quantity, string Category, string Note, bool IsGift, string Station)
 {
-    /// <summary>烧烤只有「待制作」「已出菜」「已上菜」，不分配菜和炒制。</summary>
-    public bool MakeAtOnce => Station == "cook" && Category == "烧烤";
+    /// <summary>烧烤、主食只有「待制作」「已出菜」「已上菜」，不分配菜和炒制。</summary>
+    public bool MakeAtOnce => Station == "cook" && (Category is "烧烤" or "主食");
     /// <summary>酒水、饮料不用配、不用炒，点一下就算上菜。</summary>
     public bool ServeAtOnce => Station == "direct" && (Category is "酒水" or "饮料");
     internal string? PreviewKey { get; init; }

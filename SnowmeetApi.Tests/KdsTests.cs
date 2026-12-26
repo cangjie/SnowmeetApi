@@ -222,8 +222,11 @@ public sealed class KdsTests : IDisposable
         // 改版前已经点到「已配菜」「已出菜」的，也是点一下就上菜
         Move(snapshot, "beer", "prepare", 2);
         Move(snapshot, "beer", "ready");
-        Assert.Null(_board.AdvanceRow(snapshot, new(Guid.NewGuid(), [new("pending", Portion(snapshot, "beer")), new("prepared", Portion(snapshot, "beer")),
-            new("ready", Portion(snapshot, "beer")), new("pending", Portion(snapshot, "cola", 2))])));
+        foreach (var stage in new[] { "pending", "prepared", "ready" }) Assert.Null(Step(snapshot, "beer", stage));
+        Move(snapshot, "coffee", "ready");
+        Move(snapshot, "coffee", "serve");
+        // 已上菜的不影响一致
+        Assert.Null(_board.AdvanceRow(snapshot, new(Guid.NewGuid(), "pending", [Portion(snapshot, "cola", 2)])));
         Assert.Equal(3, Line(snapshot, "beer").Served);
         Assert.Equal(2, Line(snapshot, "cola").Served);
 
@@ -232,10 +235,12 @@ public sealed class KdsTests : IDisposable
         Assert.NotNull(_board.Move(snapshot, new(Guid.NewGuid(), "rollback", new("cola", 1, 2), "served")));
     }
 
-    [Fact]
-    public void BarbecueGoesFromPendingToReadyToServedAndBack()
+    [Theory]
+    [InlineData("烧烤")]
+    [InlineData("主食")]
+    public void BarbecueAndStaplesGoFromPendingToReadyToServedAndBack(string category)
     {
-        KdsDish Bbq(string key, decimal quantity = 1) => Dish(key, quantity: quantity) with { Category = "烧烤", MatchKey = "bbq" };
+        KdsDish Bbq(string key, decimal quantity = 1) => Dish(key, quantity: quantity) with { Category = category, MatchKey = "bbq" };
         var snapshot = Snapshot(Order("c", "A", Dish("cold", "cold")), Order("a", "A", Bbq("a", 3)), Order("b", "B", Bbq("b", 10)));
         (decimal, decimal, decimal, decimal, decimal) Now(string key)
         {
@@ -253,8 +258,12 @@ public sealed class KdsTests : IDisposable
         Move(snapshot, "a", "prepare", 2);
         Assert.Null(_board.Batch(snapshot, new(Guid.NewGuid(), [Portion(snapshot, "a")])));
         Assert.Equal((1, 1, 1, 0, 0), Now("a"));
-        Assert.Null(_board.AdvanceRow(snapshot, new(Guid.NewGuid(), [new("pending", Portion(snapshot, "a")), new("prepared", Portion(snapshot, "a")),
-            new("cooking", Portion(snapshot, "a")), new("pending", Portion(snapshot, "b", 10))])));
+        foreach (var stage in new[] { "pending", "prepared", "cooking" }) Assert.Null(Step(snapshot, "a", stage));
+        Assert.Null(Step(snapshot, "a", "ready", reverse: true));
+        Assert.Null(Step(snapshot, "a", "pending"));
+        Assert.Equal("各桌状态不一致，不能整行前进", _board.AdvanceRow(snapshot, new(Guid.NewGuid(), "pending", [Portion(snapshot, "b", 10)])));
+        for (var i = 0; i < 3; i++) Assert.Null(Step(snapshot, "a", "ready", reverse: true));
+        Assert.Null(_board.AdvanceRow(snapshot, new(Guid.NewGuid(), "pending", [Portion(snapshot, "a", 3), Portion(snapshot, "b", 10)])));
         Assert.Equal((0, 0, 0, 3, 0), Now("a"));
         Assert.Equal((0, 0, 0, 10, 0), Now("b"));
         Assert.Empty(_board.View(snapshot).Batches);
@@ -265,44 +274,45 @@ public sealed class KdsTests : IDisposable
     }
 
     [Fact]
-    public void RowTapMovesEveryPortionOneStepOnceOrNothingAtAll()
+    public void RowTapNeedsEveryTableInTheSameStateAndMovesAllOrNothing()
     {
-        var snapshot = Snapshot(Order("c", "A", Dish("cold", "cold")), Order("a", "A", Dish("a", quantity: 4)), Order("b", "B", Dish("b", quantity: 2)));
-        Assert.Null(Step(snapshot, "a", "pending"));
-        Assert.Null(Step(snapshot, "a", "prepared"));
-        Assert.Null(Step(snapshot, "a", "cooking"));
-        Assert.Null(Step(snapshot, "a", "pending"));
-        Assert.Null(Step(snapshot, "a", "prepared"));
-        Assert.Null(Step(snapshot, "a", "pending"));
-        KdsRowStep S(string key, string stage, decimal quantity = 1) => new(stage, Portion(snapshot, key, quantity));
-        string? Row(params KdsRowStep[] steps) => _board.AdvanceRow(snapshot, new(Guid.NewGuid(), steps));
-        void Is(string key, params decimal[] expected)
+        var snapshot = Snapshot(Order("c", "A", Dish("cold", "cold")), Order("a", "A", Dish("a", quantity: 2)), Order("b", "B", Dish("b")));
+        string? Row(string? stage, params KdsPortion[] portions) => _board.AdvanceRow(snapshot, new(Guid.NewGuid(), stage, portions));
+        KdsPortion P(string key, decimal quantity = 1) => Portion(snapshot, key, quantity);
+        decimal[] Now(string key)
         {
             var line = Line(snapshot, key);
-            Assert.Equal(expected, new[] { line.Pending, line.Prepared, line.Cooking, line.Ready, line.Served });
+            return [line.Pending, line.Prepared, line.Cooking, line.Ready, line.Served];
         }
-        Is("a", 1, 1, 1, 1, 0);
 
-        Assert.Equal("请先上这桌的凉菜", Row(S("b", "pending", 2), S("a", "ready")));
-        Assert.NotNull(Row(S("b", "pending", 2), S("a", "pending", 2)));
-        Assert.NotNull(Row(S("b", "pending"), S("b", "pending")));
-        Assert.NotNull(Row(S("b", "pending"), S("cold", "pending")));
-        Assert.NotNull(Row(S("b", "served")));
-        Assert.NotNull(Row());
-        Is("a", 1, 1, 1, 1, 0);
-        Is("b", 2, 0, 0, 0, 0);
+        Assert.NotNull(Row("pending"));
+        Assert.NotNull(Row("served", P("b")));
+        Assert.NotNull(Row(null, P("b")));
+        Assert.NotNull(Row("pending", P("b"), P("b")));
+        Assert.NotNull(Row("pending", P("b"), P("cold")));
+        Assert.NotNull(Row("pending", P("b"), P("a", 3)));
+        Assert.Null(Step(snapshot, "b", "pending"));
+        Assert.Equal("各桌状态不一致，不能整行前进", Row("pending", P("a", 2)));
+        Assert.Equal("各桌状态不一致，不能整行前进", Row("prepared", P("b")));
+        Assert.Equal([2, 0, 0, 0, 0], Now("a"));
+        Assert.Equal([0, 1, 0, 0, 0], Now("b"));
 
-        var command = new KdsRowCommand(Guid.NewGuid(), [S("a", "pending"), S("a", "prepared"), S("a", "cooking"), S("b", "pending", 2)]);
+        Assert.Null(Step(snapshot, "b", "prepared", reverse: true));
+        var command = new KdsRowCommand(Guid.NewGuid(), "pending", [P("a", 2), P("b")]);
         Assert.Null(_board.AdvanceRow(snapshot, command));
         Assert.Null(_board.AdvanceRow(snapshot, command));
-        Is("a", 0, 1, 1, 2, 0);
-        Is("b", 0, 2, 0, 0, 0);
-
-        foreach (var stage in new[] { "pending", "prepared", "ready" }) Assert.Null(Step(snapshot, "cold", stage));
-        Assert.Null(Row(S("a", "ready", 2), S("a", "cooking"), S("a", "prepared"), S("b", "prepared", 2)));
-        Is("a", 0, 0, 1, 1, 2);
-        Is("b", 0, 0, 2, 0, 0);
+        Assert.Equal([0, 2, 0, 0, 0], Now("a"));
+        Assert.Equal([0, 1, 0, 0, 0], Now("b"));
+        Assert.Null(Row("prepared", P("a", 2), P("b")));
         Assert.Equal(2, Assert.Single(_board.View(snapshot).Batches).Portions.Count);
+        Assert.Null(Row("cooking", P("a", 2), P("b")));
+
+        Assert.Equal("请先上这桌的凉菜", Row("ready", P("b"), P("a", 2)));
+        Assert.Equal([0, 0, 0, 1, 0], Now("b"));
+        foreach (var stage in new[] { "pending", "prepared", "ready" }) Assert.Null(Step(snapshot, "cold", stage));
+        Assert.Null(Step(snapshot, "b", "ready")); // 已上菜的桌不影响其他桌
+        Assert.Null(Row("ready", P("a", 2)));
+        Assert.Equal([0, 0, 0, 0, 2], Now("a"));
     }
 
     [Fact]
