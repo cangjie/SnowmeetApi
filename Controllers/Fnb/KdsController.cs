@@ -33,6 +33,11 @@ public sealed class KdsController(KdsSnapshotSource source, KdsBoardService boar
     public async Task<IActionResult> DishProgress(KdsDishCommand command, CancellationToken ct) =>
         Result(board.Move(await source.ReadAsync(ct), command));
 
+    [HttpPost("AdvanceRow")]
+    [Consumes("application/json")]
+    public async Task<IActionResult> AdvanceRow(KdsRowCommand command, CancellationToken ct) =>
+        Result(board.AdvanceRow(await source.ReadAsync(ct), command));
+
     [HttpPost("CookBatch")]
     [Consumes("application/json")]
     public async Task<IActionResult> CookBatch(KdsBatchCommand command, CancellationToken ct) =>

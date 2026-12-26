@@ -25,6 +25,7 @@ let snapshot;
 let state = "loading";
 let preview = false;
 let busy = false;
+let holding = false; // 有人正按着菜品，先不重画，免得长按被打断
 let collecting = false;
 let request;
 let timer;
@@ -148,62 +149,98 @@ function earliest(entries) {
     .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
 }
 
+const round = value => Math.round(value * 1000) / 1000;
+
+// 这一格里某个状态下能动的菜；同桌分几次点的同一道菜一起算
+function stepLines(entries, stage, reverse) {
+  const lines = entries.map(({ line }) => line).filter(line => line[stage] > 0 &&
+    (reverse || stage !== "ready" || line.canServe));
+  return { lines, total: round(lines.reduce((sum, line) => sum + line[stage], 0)) };
+}
+
+function postStep(lines, stage, reverse, quantity) {
+  const commands = [];
+  let rest = quantity;
+  for (const line of lines) {
+    const take = Math.min(rest, line[stage]);
+    if (take <= 0) break;
+    commands.push({ action: reverse ? "rollback" : "advance", stage, portion: portion(line, take) });
+    rest = round(rest - take);
+  }
+  return post("DishProgress", ...commands);
+}
+
 function dishStep(entries, stage, reverse) {
   if (busy || state !== "ready") return;
-  const entry = entries.find(({ line }) => line[stage] > 0 &&
-    (reverse || stage !== "ready" || line.canServe)) || entries.find(({ line }) => line[stage] > 0);
+  const entry = entries.find(({ line }) => line[stage] > 0);
   if (!entry) return;
   const { line, table } = entry;
   if (stage === "returned") return showNotice("已退菜由美团更新。");
-  if (reverse && stage === "pending") return showNotice("待配菜已经是第一个状态。");
-  if (!reverse && stage === "served") return showNotice("这份菜已上桌，长按可以回退。");
-  if (!reverse && stage === "ready" && !line.canServe) return showNotice("请先上这桌的凉菜。");
+  if (reverse && stage === "pending") return showNotice(`${stageLabel(line.dish, stage)}已经是第一个状态。`);
+  if (!reverse && stage === "served") return showNotice("这份菜已上桌，长按 3 秒可以回退。");
+  const { lines, total } = stepLines(entries, stage, reverse);
+  if (!lines.length) return showNotice("请先上这桌的凉菜。");
   if (stage === "prepared" && !reverse && line.dish.station === "unknown")
     return showNotice("请先确认这道菜的分类。");
-
-  const item = portion(line, Math.min(1, line[stage]));
-  if (!reverse) {
-    post("DishProgress", { action: "advance", stage, portion: item });
+  if (!reverse && total <= 1) {
+    postStep(lines, stage, false, total);
     return;
   }
 
-  const previous = {
-    prepared: "待配菜", cooking: "已配菜", ready: line.dish.station === "cook" ? "炒制中" : "已配菜",
-    served: "已出菜"
-  };
-  selection = { undo: true, label: `${table.label} · ${line.dish.name}`, stage,
-    previous: previous[stage], portion: item };
+  // quantity 为空表示没改过：推进默认全部，回退默认一份
+  selection = { step: true, undo: reverse, dishKey: line.dish.matchKey, tableKey: table.key, stage, quantity: null };
+  notice.hidden = true;
   actionNotice.hidden = true;
   renderActions();
   dialog.showModal();
 }
 
+const holdTime = 3000; // 按住这么久才回退
+const tapTime = 800; // 超过这么久松手就不算点击，免得没按够 3 秒反而推进一步
+
 function bindGestures(node, entries, defaultStage) {
   let hold;
   let origin;
+  let pressedAt = 0;
   let ignoreClick = false;
   const chooseStage = event => event.target.closest("[data-stage]")?.dataset.stage || defaultStage;
-  const cancelHold = () => { clearTimeout(hold); hold = undefined; origin = undefined; };
+  const cancelHold = () => {
+    if (!origin) return;
+    clearTimeout(hold);
+    hold = undefined;
+    origin = undefined;
+    holding = false;
+    setTimeout(render, 100); // 等松手后的点击先处理完，再补画按住期间的更新
+  };
 
   node.addEventListener("pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;
     cancelHold();
     ignoreClick = false;
     origin = { x: event.clientX, y: event.clientY };
+    pressedAt = Date.now();
+    holding = true;
     const stage = chooseStage(event);
     hold = setTimeout(() => {
       ignoreClick = true;
       cancelHold();
       dishStep(entries, stage, true);
-    }, 550);
+    }, holdTime);
   });
   node.addEventListener("pointermove", event => {
-    if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 10) {
+    if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 20) {
       ignoreClick = true;
       cancelHold();
     }
   });
-  for (const type of ["pointerup", "pointercancel", "pointerleave"]) node.addEventListener(type, cancelHold);
+  node.addEventListener("pointerup", () => {
+    if (origin && Date.now() - pressedAt > tapTime) {
+      ignoreClick = true;
+      showNotice("要回退请按住 3 秒。");
+    }
+    cancelHold();
+  });
+  for (const type of ["pointercancel", "pointerleave"]) node.addEventListener(type, cancelHold);
   node.addEventListener("click", event => {
     if (ignoreClick) {
       ignoreClick = false;
@@ -213,8 +250,7 @@ function bindGestures(node, entries, defaultStage) {
   });
   node.addEventListener("contextmenu", event => {
     event.preventDefault();
-    if (ignoreClick) return;
-    cancelHold();
+    if (ignoreClick || origin) return; // 触屏按住约半秒系统会发这个事件，仍要按满 3 秒
     ignoreClick = true;
     dishStep(entries, chooseStage(event), true);
   });
@@ -235,7 +271,8 @@ function matrixCell(row, table) {
   const defaultStage = counts.find(([key]) => !["served", "returned"].includes(key))?.[0] || counts[0][0];
   control.append(waitTime(earliest(pending.length ? pending : entries)));
   const labels = element("div", "cell-stages");
-  for (const [key, label, count] of counts) {
+  for (const [key, , count] of counts) {
+    const label = stageLabel(row.dish, key);
     const target = element("button", `stage stage-control ${key}`, `${label} ${count}`);
     target.type = "button";
     target.disabled = busy || state !== "ready";
@@ -270,11 +307,16 @@ function dishRow(row, tables) {
   const tr = element("tr");
   const heading = element("th", "row-heading");
   heading.scope = "row";
-  heading.append(element("strong", "dish-name", row.dish.name));
+  const { steps } = rowSteps(row);
+  if (steps.length) {
+    const name = button(row.dish.name, () => advanceRow(row.key), "dish-name dish-advance");
+    name.setAttribute("aria-label", `${row.dish.name}，整行前进一步`);
+    heading.append(name);
+  } else heading.append(element("strong", "dish-name", row.dish.name));
   const description = details(row.dish);
   if (description) heading.append(element("div", "detail", description));
   const prepared = row.entries.reduce((sum, { line }) => sum + line.prepared, 0);
-  if (row.dish.station === "cook" && row.entries.some(({ line }) => line.prepared || line.cooking)) {
+  if (row.dish.station === "cook" && !row.dish.makeAtOnce && row.entries.some(({ line }) => line.prepared || line.cooking)) {
     heading.append(button(prepared > 0 ? `炒制 · ${prepared}${row.dish.unit || "份"}已配` : "查看炒制",
       () => openActions(row.key), "batch-link", false));
   }
@@ -326,6 +368,88 @@ function openActions(dishKey) {
   actionNotice.hidden = true;
   renderActions();
   if (!dialog.open) dialog.showModal();
+}
+
+// 酒水、饮料：待上菜 → 已上菜；烧烤：待制作 → 已出菜 → 已上菜
+function stageLabel(dish, stage) {
+  if (dish.serveAtOnce && stage === "pending") return "待上菜";
+  if (dish.makeAtOnce && stage === "pending") return "待制作";
+  return stages.find(([key]) => key === stage)[1];
+}
+
+function nextStage(dish, stage) {
+  if (dish.serveAtOnce) return "已上菜";
+  if (dish.makeAtOnce && stage !== "ready") return "已出菜";
+  return { pending: "已配菜", prepared: dish.station === "cook" ? "炒制中" : "已出菜", cooking: "已出菜", ready: "已上菜" }[stage];
+}
+
+// 整行前进一步：各桌各状态的份数都走一步；凉菜没上、分类没定的先留着
+function rowSteps(row) {
+  const steps = [];
+  const waiting = [];
+  for (const [stage] of stages.slice(0, 4)) {
+    for (const { table, line } of row.entries) {
+      if (!(line[stage] > 0)) continue;
+      const reason = stage === "ready" && !line.canServe ? "先上凉菜"
+        : stage === "prepared" && line.dish.station === "unknown" ? "分类待确认" : "";
+      (reason ? waiting : steps).push({ stage, label: stageLabel(line.dish, stage), table, line, reason });
+    }
+  }
+  return { steps, waiting };
+}
+
+function postRow(steps) {
+  return post("AdvanceRow", { steps: steps.map(({ stage, line }) => ({ stage, portion: portion(line, line[stage]) })) });
+}
+
+function advanceRow(dishKey) {
+  if (busy || state !== "ready") return;
+  const row = model.dishes.find(item => item.key === dishKey);
+  const { steps } = row ? rowSteps(row) : { steps: [] };
+  if (!steps.length) return;
+  if (steps.length === 1 && steps[0].line[steps[0].stage] <= 1) {
+    postRow(steps);
+    return;
+  }
+  selection = { row: true, dishKey };
+  notice.hidden = true;
+  actionNotice.hidden = true;
+  renderActions();
+  dialog.showModal();
+}
+
+function renderRow(title, current) {
+  const row = model.dishes.find(item => item.key === current.dishKey);
+  title.textContent = row ? `${row.dish.name} · 整行前进一步` : "菜品已移出看板";
+  const { steps, waiting } = row ? rowSteps(row) : { steps: [], waiting: [] };
+  if (!steps.length) {
+    actionBody.replaceChildren(element("p", "empty", "当前没有可操作份数"));
+    return;
+  }
+  const unit = row.dish.unit || "份";
+  const block = element("article", "action-block");
+  // 同一桌同一状态的合成一行
+  const groups = new Map();
+  for (const item of [...steps, ...waiting]) {
+    const key = JSON.stringify([item.table.key, item.stage, item.reason]);
+    const group = groups.get(key) || { ...item, count: 0 };
+    group.count = round(group.count + item.line[item.stage]);
+    groups.set(key, group);
+  }
+  for (const { table, stage, label, line, reason, count } of
+    [...groups.values()].sort((a, b) => tableSort.compare(a.table.label, b.table.label))) {
+    const entry = element("div", "step-row");
+    entry.append(element("strong", "", `${table.label} · ${count} ${unit}`),
+      element("span", reason ? "cell-warning" : "", reason ? `${label}，${reason}，这次不动` : `${label} → ${nextStage(line.dish, stage)}`));
+    block.append(entry);
+  }
+  const total = round(steps.reduce((sum, { line, stage }) => sum + line[stage], 0));
+  const footer = element("div", "batch-footer");
+  footer.append(button(`确定，前进 ${total} ${unit}`, async () => {
+    const ok = await postRow(steps);
+    if (ok && selection === current) dialog.close();
+  }));
+  actionBody.replaceChildren(block, footer);
 }
 
 function portion(line, quantity) {
@@ -381,24 +505,55 @@ function batchActions(row) {
   return result;
 }
 
+function renderStep(title, current) {
+  const { stage, undo } = current;
+  title.textContent = undo ? "确认回退" : "确认份数";
+  const entries = model.dishes.find(row => row.key === current.dishKey)?.cells.get(current.tableKey) || [];
+  const { lines, total } = stepLines(entries, stage, undo);
+  if (!lines.length) {
+    actionBody.replaceChildren(element("p", "empty", "当前没有可操作份数"));
+    return;
+  }
+  const { dish } = lines[0];
+  const cook = dish.station === "cook";
+  const target = undo
+    ? dish.serveAtOnce && stage === "served" ? "待上菜" : dish.makeAtOnce && stage === "ready" ? "待制作" : { prepared: "待配菜", cooking: "已配菜", ready: cook ? "炒制中" : "已配菜", served: "已出菜" }[stage]
+    : nextStage(dish, stage);
+  const unit = dish.unit || "份";
+  const smallest = Math.min(1, total);
+  const text = element("p", "dialog-message",
+    `${entries[0].table.label} · ${dish.name}：从「${stageLabel(dish, stage)}」${undo ? "退回" : "改为"}「${target}」`);
+  const input = field(total, undo ? "回退份数" : "推进份数");
+  input.value = String(Math.min(total, current.quantity ?? (undo ? smallest : total)));
+  input.addEventListener("input", () => { current.quantity = input.valueAsNumber || null; });
+  const change = delta => {
+    const next = Math.min(total, Math.max(smallest, round((input.valueAsNumber || 0) + delta)));
+    current.quantity = next;
+    input.value = String(next);
+  };
+  const minus = button("−", () => change(-1), "action qty-step");
+  const plus = button("+", () => change(1), "action qty-step");
+  minus.setAttribute("aria-label", "减一份");
+  plus.setAttribute("aria-label", "加一份");
+  const picker = element("div", "qty-picker");
+  picker.append(minus, input, plus, element("span", "", `${unit}，共 ${total} ${unit}`));
+  const footer = element("div", "batch-footer");
+  footer.append(button(undo ? "确认回退" : "确定", async () => {
+    const quantity = round(input.valueAsNumber);
+    if (!(quantity > 0 && quantity <= total)) return showNotice(`请输入有效份数，最多 ${total}。`);
+    const ok = await postStep(lines, stage, undo, quantity);
+    if (ok && selection === current) dialog.close();
+  }));
+  actionBody.replaceChildren(text, picker, footer);
+}
+
 function renderActions() {
   if (!selection) return;
   const title = document.querySelector("#action-title");
   dialog.classList.toggle("undo-gesture", Boolean(selection.undo));
   dialog.querySelector("form button").textContent = selection.undo ? "取消" : "关闭";
-  if (selection.undo) {
-    const current = selection;
-    title.textContent = "确认回退";
-    const text = element("p", "dialog-message",
-      `将${current.label}的 ${current.portion.quantity} 份从「${stages.find(([key]) => key === current.stage)[1]}」退回「${current.previous}」？`);
-    const footer = element("div", "batch-footer");
-    footer.append(button("确认回退", async () => {
-      const ok = await post("DishProgress", { action: "rollback", stage: current.stage, portion: current.portion });
-      if (ok && selection === current) dialog.close();
-    }));
-    actionBody.replaceChildren(text, footer);
-    return;
-  }
+  if (selection.step) return renderStep(title, selection);
+  if (selection.row) return renderRow(title, selection);
   const row = model.dishes.find(item => item.key === selection.dishKey);
   title.textContent = row?.dish.name || "菜品已移出看板";
   const controls = row ? batchActions(row) : [];
@@ -406,6 +561,7 @@ function renderActions() {
 }
 
 function render() {
+  if (holding) return;
   const collectedAt = snapshot?.lastSuccessfulCollectionAt;
   const collected = collectedAt ? ` · 采集 ${time.format(new Date(collectedAt))}` : "";
   connection.className = `connection ${state}`;
@@ -492,23 +648,27 @@ async function refreshFromMeituan() {
   }
 }
 
-async function post(endpoint, payload) {
+async function post(endpoint, ...payloads) {
   if (busy || state !== "ready") return;
   busy = true;
   showNotice();
   render();
   let success = false;
   try {
-    const result = await fetch(`/api/Kds/${endpoint}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ requestId: crypto.randomUUID(), ...payload }), signal: AbortSignal.timeout(14000)
-    });
-    success = result.ok;
-    if (!result.ok) {
-      const error = await result.json().catch(() => ({}));
-      showNotice(error.message || "操作未完成，请刷新后再试。");
+    for (const payload of payloads) {
+      const result = await fetch(`/api/Kds/${endpoint}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requestId: crypto.randomUUID(), ...payload }), signal: AbortSignal.timeout(14000)
+      });
+      success = result.ok;
+      if (!result.ok) {
+        const error = await result.json().catch(() => ({}));
+        showNotice(error.message || "操作未完成，请刷新后再试。");
+        break;
+      }
     }
   } catch {
+    success = false;
     showNotice("连接中断，正在重新读取菜品状态。");
   } finally {
     if (request) await request;

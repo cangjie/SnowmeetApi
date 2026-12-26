@@ -15,6 +15,8 @@ public sealed record KdsBoard(string State, DateTimeOffset? LastSuccessfulCollec
     IReadOnlyList<KdsOrderView> Orders, IReadOnlyList<KdsBatchView> Batches, IReadOnlyList<KdsTableStatus> Tables);
 public sealed record KdsPortion(string DishKey, decimal Quantity, int Version);
 public sealed record KdsDishCommand(Guid RequestId, string Action, KdsPortion Portion, string? Stage = null);
+public sealed record KdsRowStep(string Stage, KdsPortion Portion);
+public sealed record KdsRowCommand(Guid RequestId, IReadOnlyList<KdsRowStep>? Steps);
 public sealed record KdsBatchCommand(Guid RequestId, IReadOnlyList<KdsPortion>? Portions = null, Guid? BatchId = null);
 
 public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = null)
@@ -102,14 +104,68 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
             return null;
         });
 
+    static readonly string[] RowStages = ["ready", "cooking", "prepared", "pending"];
+
+    /// <summary>同一道菜各桌一起前进一步：先全部检查，有一条不行就都不动。</summary>
+    public string? AdvanceRow(KdsSnapshot snapshot, KdsRowCommand command) =>
+        Apply(snapshot, command.RequestId, command, lines =>
+        {
+            var steps = command.Steps;
+            if (steps == null || steps.Count == 0 || steps.Any(step => step?.Portion == null || !RowStages.Contains(step.Stage)) ||
+                steps.Select(step => (step.Portion.DishKey, step.Stage)).Distinct().Count() != steps.Count)
+                return "没有可以前进的菜品";
+            var selected = steps.Select(step => (step.Stage, step.Portion.Quantity, Line: FindPortion(lines, step.Portion))).ToArray();
+            var matchKey = selected[0].Line?.Dish.MatchKey;
+            foreach (var (stage, quantity, line) in selected)
+            {
+                if (line == null || line.Dish.MatchKey != matchKey) return "菜品或数量已变化，请刷新后再操作";
+                var progress = line.Progress;
+                var available = stage switch
+                {
+                    "ready" => progress.Ready,
+                    "cooking" => progress.Cooking.Values.Sum(),
+                    "prepared" => progress.Prepared,
+                    _ => progress.Pending
+                };
+                if (available < quantity) return "菜品或数量已变化，请刷新后再操作";
+                if (stage == "ready" && !CanServe(line, lines)) return "请先上这桌的凉菜";
+                if (stage is "prepared" or "cooking" && line.Dish.Station is not ("cook" or "cold" or "direct"))
+                    return "请先确认这道菜的分类";
+            }
+            // 从最靠后的状态开始，免得刚前进的份数又被算一次
+            foreach (var (stage, quantity, line) in selected.OrderBy(step => Array.IndexOf(RowStages, step.Stage)))
+            {
+                var portion = new KdsPortion(line!.Dish.Key, quantity, line.Progress.Version);
+                var error = Step(line, lines, new(command.RequestId, "advance", portion, stage), quantity);
+                if (error != null) throw new InvalidOperationException(error); // 不保存，整行都不动
+            }
+            foreach (var line in selected.Select(step => step.Line!).Distinct()) line.Progress.Version++;
+            return null;
+        });
+
     string? Step(Line line, Line[] lines, KdsDishCommand command, decimal quantity)
     {
         var progress = line.Progress;
         var isCooked = line.Dish.Station == "cook";
         var isDirect = line.Dish.Station is "cold" or "direct";
         var forward = command.Action == "advance";
+        if (line.Dish.ServeAtOnce && (forward ? command.Stage is "pending" or "prepared" or "ready" : command.Stage == "served"))
+            return ServeAtOnce(progress, command.Stage!, quantity, forward);
         switch (command.Stage, forward)
         {
+            case ("pending", true) when line.Dish.MakeAtOnce && progress.Pending >= quantity:
+                progress.Pending -= quantity;
+                progress.Ready += quantity;
+                break;
+            // 改版前已经点到「已配菜」的烧烤，也是下一步就出菜
+            case ("prepared", true) when line.Dish.MakeAtOnce && progress.Prepared >= quantity:
+                progress.Prepared -= quantity;
+                progress.Ready += quantity;
+                break;
+            case ("ready", false) when line.Dish.MakeAtOnce && progress.Ready >= quantity:
+                progress.Ready -= quantity;
+                progress.Pending += quantity;
+                break;
             case ("pending", true) when progress.Pending >= quantity:
                 progress.Pending -= quantity;
                 progress.Prepared += quantity;
@@ -143,18 +199,44 @@ public sealed class KdsBoardService(IKdsStateStore store, TimeProvider? clock = 
                 else progress.Prepared += quantity;
                 break;
             case ("served", false) when progress.Served >= quantity:
-                var now = _clock.GetUtcNow();
-                if (progress.Completions.Where(item => item.Status == "served" && item.ExpiresAt > now)
-                    .Sum(item => item.Quantity) < quantity)
-                    return "已超出上菜回退时限";
-                RemoveServedCompletions(progress, quantity, now);
-                progress.Served -= quantity;
+                if (!TakeBackServed(progress, quantity)) return "已超出上菜回退时限";
                 progress.Ready += quantity;
                 break;
             default:
                 return "当前状态无法推进或回退";
         }
         return null;
+    }
+
+    // 酒水、饮料只有「没上」和「已上菜」；改版前已经配好、出好的也直接上菜
+    string? ServeAtOnce(KdsDishProgress progress, string stage, decimal quantity, bool forward)
+    {
+        if (!forward)
+        {
+            if (progress.Served < quantity) return "当前状态无法推进或回退";
+            if (!TakeBackServed(progress, quantity)) return "已超出上菜回退时限";
+            progress.Pending += quantity;
+            return null;
+        }
+        var available = stage == "pending" ? progress.Pending : stage == "prepared" ? progress.Prepared : progress.Ready;
+        if (available < quantity) return "当前状态无法推进或回退";
+        if (stage == "pending") progress.Pending -= quantity;
+        else if (stage == "prepared") progress.Prepared -= quantity;
+        else progress.Ready -= quantity;
+        progress.Served += quantity;
+        AddCompletion(progress, "served", quantity, _clock.GetUtcNow());
+        return null;
+    }
+
+    bool TakeBackServed(KdsDishProgress progress, decimal quantity)
+    {
+        var now = _clock.GetUtcNow();
+        if (progress.Completions.Where(item => item.Status == "served" && item.ExpiresAt > now)
+            .Sum(item => item.Quantity) < quantity)
+            return false;
+        RemoveServedCompletions(progress, quantity, now);
+        progress.Served -= quantity;
+        return true;
     }
 
     static void RemoveCooking(KdsDishProgress progress, decimal quantity)

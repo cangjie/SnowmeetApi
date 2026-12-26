@@ -169,3 +169,12 @@ dialog::backdrop { background: #0b0f0bcc; }
 .stage-control:not(:disabled):hover { border-color: currentColor; }
 .stage-control:disabled { opacity: 1; }
 .dialog-message { padding: 6px 0 14px; overflow-wrap: anywhere; }
+.qty-picker { display: flex; align-items: center; gap: 10px; padding: 4px 0 16px; }
+.qty-picker .qty { width: 84px; min-height: 52px; font-size: 22px; font-weight: 730; }
+.qty-step { width: 56px; min-height: 52px; font-size: 24px; }
+.dish-advance {
+  width: 100%; min-height: 44px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: none; color: inherit; text-align: left; cursor: pointer; touch-action: manipulation;
+}
+.dish-advance:hover:not(:disabled) { border-color: var(--accent); }
+.dish-advance:disabled { opacity: 1; }
