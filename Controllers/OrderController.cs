@@ -2723,7 +2723,9 @@ namespace SnowmeetApi.Controllers
             }
             if (skipsVerify)
             {
-                payment.is_proxy_pay = payerMemberId != null && payerMemberId != order.member_id;
+                // 餐饮店员代付按要归的会员比，不按订单现在的会员
+                int? ownerId = await RestaurantSelfPayController.PayForMemberOfPaymentAsync(_db, payment.id) ?? order.member_id;
+                payment.is_proxy_pay = payerMemberId != null && payerMemberId != ownerId;
             }
             payment.member_id = payerMemberId;
             // 付款记录上的单号必须一直是建当前这笔交易用的那个：支付回调按单号找记录。
@@ -3167,6 +3169,10 @@ namespace SnowmeetApi.Controllers
                     {
                         order.member_id = paidOp.member_id;
                     }
+                    // 餐饮店员代付：不管谁付的，订单都归店员输入的手机号对应的会员
+                    if (order.type?.Trim() == "餐饮"
+                        && await RestaurantSelfPayController.PayForMemberOfPaymentAsync(_db, paidOp.id) is int payForMemberId)
+                        order.member_id = payForMemberId;
                     // wechat_unverified 语义注意：本字段 1 = 「已通过微信核验为本人」，与字面相反（历史命名）。
                     // 规则见 OrderVerifiedRules.ResolveOnPaid：订单会员本人微信付款 → 1；此前已核验
                     // （开单前扫码报到 / 扫过核验码）且这次付款没有改订单会员 → 保持 1；其余 0。
