@@ -152,6 +152,10 @@ namespace SnowmeetApi.Models
         // 只有列表接口 GetOrdersByStaffPaged（type=养护）会填；普通养护单和别处都是 null。不映射数据库。
         [NotMapped]
         public double? careCardAmount { get; set; }
+        // 养护单选了「他人储值支付」才有（CareProxyDepositService.FillAsync 填）。不映射数据库。
+        [NotMapped]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public CareProxyDepositInfo? careProxyDeposit { get; set; }
 
 
         public List<Care> cares { get; set; } = new List<Care>();
@@ -870,6 +874,9 @@ namespace SnowmeetApi.Models
                 }
                 if (type == "餐饮" && order_source == RestaurantOrder.OrderSource && paying_amount > 0 && paidAmount > 0)
                     status = OrderStatus.部分支付.ToString();
+                // 养护已开工、还没有人付款；付了一部分的照常显示「部分支付」
+                if (careProxyDeposit != null && !careProxyDeposit.settled && closed == 0 && paidAmount == 0)
+                    status = SnowmeetApi.Services.CareProxyDepositService.PendingStatus;
                 return status;
             }
         }

@@ -292,6 +292,7 @@ namespace SnowmeetApi.Data
         public DbSet<TicketTemplate> ticketTemplate { get; set; }
         public DbSet<TicketShareBatch> ticketShareBatch { get; set; }
         public DbSet<TicketShareClaim> ticketShareClaim { get; set; }
+        public DbSet<CareProxyDeposit> careProxyDeposit { get; set; }
         public DbSet<StaffCouponBatch> staffCouponBatch { get; set; }
         public DbSet<StaffCouponBatchTicket> staffCouponBatchTicket { get; set; }
         public DbSet<Coach> coach { get; set; }

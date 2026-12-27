@@ -350,7 +350,9 @@ namespace SnowmeetApi.Controllers.Order
                     .AsNoTracking().ToListAsync();
                 bool usesBenefit = linkedCare != null || SnowmeetApi.Helpers.OrderVerifiedRules.CareUsesBenefit(order.pay_with_deposit,
                     careBenefits.Select(c => (c.ticket_code ?? (c.coach_card_id != null ? "coach-card" : null), c.use_card)));
-                if (SnowmeetApi.Helpers.OrderVerifiedRules.CareRequiresMemberPayer(usesBenefit, linkedCare?.wechat_unverified ?? order.wechat_unverified))
+                // 他人储值支付的差额只能由送板顾客本人付（2026-12-26 用户定）
+                if (SnowmeetApi.Helpers.OrderVerifiedRules.CareRequiresMemberPayer(usesBenefit, linkedCare?.wechat_unverified ?? order.wechat_unverified)
+                    || await SnowmeetApi.Services.CareProxyDepositService.ExistsAsync(_db, orderId))
                 {
                     result.status = "care_member_required";
                     return result;

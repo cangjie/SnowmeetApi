@@ -1011,6 +1011,12 @@ namespace SnowmeetApi.Controllers
             // 与养护生效同一事务写入事件，提交后立即发券。
             bool newlyActivated = order.type == "养护" && order.shop?.Trim() == "万龙服务中心"
                 && (order.cares ?? new List<Care>()).Any(c => c.valid == 1 && !c.is_cancel && c.task_flow_code == null);
+            // 他人储值支付：选的时候先开工但还没收到钱，餐券事件等付清（dealed = 1）再写，只写一次。
+            if (await CareProxyDepositService.ExistsAsync(_db, orderId))
+                newlyActivated = order.dealed == 1 && order.type == "养护" && order.shop?.Trim() == "万龙服务中心"
+                    && (order.cares ?? new List<Care>()).Any(c => c.valid == 1 && !c.is_cancel)
+                    && !await _db.coreDataModLog.AsNoTracking().AnyAsync(l => l.table_name == "food_voucher_care_payment"
+                        && l.field_name == "ready" && l.key_value == orderId);
             await ValidateCardBalances(order.cares ?? new List<Care>(), lockCards: true);
             // 散客单开始无 member_id、后续扫码支付绑定会员后生效时，幂等补入会员装备列表。
             // 只同步第一次生效（还没有任务编号）且还没有装备号的装备：每次支付成功都会再走到这里，
@@ -1679,6 +1685,13 @@ namespace SnowmeetApi.Controllers
                         where c.order_id == taskOrderId && c.valid == 1 select t).ToListAsync();
                     if (CareRefundClosureService.HasOnlySafetyWork(history))
                         return Ok(new ApiResult<Care?> { code = 1, message = "退款处理中，请等待退款结果后再操作", data = null });
+                }
+
+                if (taskOrderId != null)
+                {
+                    string? unpaid = await CareProxyDepositService.TaskBlockedMessageAsync(_db, taskOrderId.Value, careTask, status,
+                        dealMethod == null ? null : Util.UrlDecode(dealMethod), isCancel);
+                    if (unpaid != null) return Ok(new ApiResult<Care?> { code = 1, message = unpaid, data = null });
                 }
 
                 // 改过修刃角度、标签还没重新打印：不能开始修刃（标签上印的角度是错的）。只拦「开始」，已开始的照常结束。

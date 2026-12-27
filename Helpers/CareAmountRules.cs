@@ -37,7 +37,8 @@ namespace SnowmeetApi.Helpers
         {
             bool isTemp = order.cares == null || order.cares.Count == 0;
             string status = (order.orderStatus ?? "").Trim();
-            return (!includeRefundedAmounts && status == "全额退款") || (!isTemp && (status == "待生成" || status == "待支付" || status == "订单关闭"));
+            return (!includeRefundedAmounts && status == "全额退款") || (!isTemp && (status == "待生成" || status == "待支付" || status == "订单关闭"
+                || status == SnowmeetApi.Services.CareProxyDepositService.PendingStatus));
         }
 
         /// <summary>

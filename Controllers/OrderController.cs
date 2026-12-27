@@ -149,6 +149,7 @@ namespace SnowmeetApi.Controllers
             {
                 order.careCardSale = await CareCardSaleService.GetInfoAsync(_db, order);
             }
+            await CareProxyDepositService.FillAsync(_db, new[] { order });
             if (order.type == "养护" || order.type == "租赁")
             {
                 order.foodVoucher = await new FoodVoucherService(_db, _config, _http).GetOrderFoodVoucherStatusAsync(order);
@@ -1537,6 +1538,7 @@ namespace SnowmeetApi.Controllers
                     .Where(o => pagedIdSet.Contains(o.id)
                         || ((!isEntertain.GetValueOrDefault() || o.dealed == 1) && !CareAmountRules.ShouldSkipOrderAmounts(o, includeRefundedAmounts: true)))
                     .ToList();
+                await CareProxyDepositService.FillAsync(_db, paged);
                 await MarkNewCareCustomersAsync(paged);
                 // 每件装备的「金额」「减免」（招待 / 质保的装备也要显示：按所做项目算标准价，减免到 0 元）
                 // 除了本页展示用，也给全部筛选结果里的有效单填充，用来汇总全结果集的「应收」「减免」
@@ -2917,6 +2919,8 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            if (payLater && await CareProxyDepositService.IsPendingAsync(_db, orderId))
+                return Ok(new ApiResult<object?>() { code = 1, message = "他人储值支付的订单不能改为挂账", data = null });
             // 暂不允许个人微信转账：列表里已隐藏，这里挡住手工填写（规则见 PayMethodRules）
             if (!payLater && PayMethodRules.IsPersonalWechatTransfer(payMethod))
             {
@@ -4667,6 +4671,8 @@ namespace SnowmeetApi.Controllers
             {
                 var careStateError = CareOrderPaymentStateError(order);
                 if (careStateError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = careStateError, data = null });
+                if (order.careProxyDeposit != null)
+                    return Ok(new ApiResult<Models.Order?> { code = 1, message = "订单已选他人储值支付，请用小程序卡片付款", data = null });
                 var cardError = await CareCardSaleService.PaymentErrorAsync(_db, order, order.paying_amount, "储值支付");
                 if (cardError != null) return Ok(new ApiResult<Models.Order?> { code = 1, message = cardError, data = null });
             }
@@ -4956,6 +4962,8 @@ namespace SnowmeetApi.Controllers
                 }
                 if (order.closed == 1)
                     return Ok(new ApiResult<Models.Order?> { code = 1, message = "订单已关闭", data = null });
+                if (await CareProxyDepositService.IsPendingAsync(_db, orderId))
+                    return Ok(new ApiResult<Models.Order?>() { code = 1, message = "订单还没付清，不能核销", data = null });
                 // 幂等：已生效（EffectCareOrder 生成过 task_flow_code）直接返回，避免重复扣款/重复建任务
                 if (order.cares.Any(c => c.task_flow_code != null))
                 {
@@ -5150,6 +5158,12 @@ namespace SnowmeetApi.Controllers
             if (order.closed == 1) return Ok(new ApiResult<Models.Order?> { code = 0, data = order });
             if (order.valid != 1 || order.recepting != 0) return Fail("订单尚未提交或已失效，不能关闭");
             var (allowed, error) = await CareCardSaleService.CheckCareOrderReopenableAsync(_db, order, allowSubmittedLegacyRetail: true);
+            // 他人储值支付的单一选就生效了：没付过钱、装备全部取消后也可以关（收款由下面的检查拦）
+            if (!allowed && await CareProxyDepositService.IsPendingAsync(_db, orderId))
+            {
+                allowed = !await _db.care.AsNoTracking().AnyAsync(c => c.order_id == orderId && c.valid == 1 && !c.is_cancel);
+                if (!allowed) error = "请先取消订单里的所有装备，再关闭订单";
+            }
             if (!allowed) return Fail(error ?? "订单已支付或已生效，不能关闭");
             var related = await _db.order.AsTracking().Where(o => o.type == "零售" && o.order_source == CareCardSaleService.OrderSource
                 && o.source_order_no == orderId.ToString() && o.valid == 1 && o.recepting == 0 && o.closed == 0).ToListAsync();
