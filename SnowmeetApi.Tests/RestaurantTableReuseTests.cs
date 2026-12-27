@@ -88,6 +88,27 @@ public class RestaurantTableReuseTests
         Assert.DoesNotContain("上菜慢", JsonSerializer.Serialize(selfPay, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
     }
 
+    // 2026-12-27 后门冷柜：美团整单撤掉，菜全变成已退，小程序订单还在收款，顾客只看到金额看不到菜
+    [Theory]
+    [InlineData(600, "长寿面,米饭")]
+    [InlineData(200, "")] // 没撤单、只是一个个退掉的，照旧不列
+    public async Task DishesStayOnTheCustomerBillWhenMeituanCancelsTheWholeOrder(int status, string expected)
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, _) = await First(f, 13m);
+        await f.NewContext().meituanOrder.Where(m => m.order_no == no).ExecuteUpdateAsync(s => s.SetProperty(m => m.status, status).SetProperty(m => m.latest_json,
+            @"{""detail"":{""orderBase"":{""status"":" + status + @",""cancelTime"":1798374553288},""itemList"":[
+              {""name"":""长寿面"",""count"":1,""price"":800,""actualPrice"":800,""totalPrice"":800,""status"":3,""modifyTime"":1798374553288},
+              {""name"":""米饭"",""count"":1,""price"":500,""actualPrice"":500,""totalPrice"":500,""status"":3,""modifyTime"":1798374553289},
+              {""name"":""之前退掉的菜"",""count"":1,""price"":500,""actualPrice"":500,""totalPrice"":500,""status"":3,""modifyTime"":1798350250710}]}}"));
+        var code = (await f.NewContext().restaurantSelfPaySession.OrderByDescending(x => x.id).FirstAsync()).code;
+        var r = R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "session-3"));
+        Assert.True(r.code == 0, r.message);
+        var bill = JsonSerializer.SerializeToElement(r.data).GetProperty("bill");
+        Assert.Equal(expected, string.Join(",", bill.GetProperty("Dishes").EnumerateArray().Select(d => d.GetProperty("Name").GetString())));
+        Assert.Equal("¥13.00", bill.GetProperty("DueStr").GetString());
+    }
+
     // 2026-12-26 卡3：美团加菜后从 486 变 491，「去支付」出的码还记着 486，别人在自助收款页点开这桌就把码误停了
     [Fact]
     public async Task OpeningTheTableDoesNotStopACodeIssuedAfterTheBillChanged()

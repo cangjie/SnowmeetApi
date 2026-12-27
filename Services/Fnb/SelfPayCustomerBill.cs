@@ -22,9 +22,10 @@ public sealed record SelfPayCustomerBill(string TablesText, List<SelfPayCustomer
         if (order == null) return null;
         var lines = await db.restaurantOrder.AsNoTracking().Where(r => r.order_id == orderId && !r.deleted)
             .OrderByDescending(r => r.is_original).ThenBy(r => r.id).ToListAsync();
-        // 一张美团单可能关联到几条桌号明细，只列一次；退掉的菜不给顾客看
+        // 一张美团单可能关联到几条桌号明细，只列一次；退掉的菜不给顾客看。
+        // 美团整单撤掉但小程序订单还在收款时，撤单那一刻的菜照样列出来，不然顾客只看到金额（用户 2026-12-27 定）
         var dishes = (await new MeituanOrderViewService(db).GetByOrderIdAsync(orderId))
-            .GroupBy(m => m.meituanId).SelectMany(g => g.First().dishes).Where(d => !d.isReturned)
+            .GroupBy(m => m.meituanId).SelectMany(g => g.First().dishes).Where(d => !d.isReturned || d.CanceledWithOrder)
             .Select(d => new Dish(d.name, string.Join(" · ", new[] { d.specs, d.attrsText }.Where(x => x.Length > 0)),
                 "×" + d.count.ToString("0.##", CultureInfo.InvariantCulture), Money(d.totalPrice), d.isGift)).ToList();
         var discounts = order.discounts!.Where(d => d.valid == 1 && d.amount > 0)

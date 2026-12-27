@@ -26,6 +26,8 @@ namespace SnowmeetApi.Services.Fnb
             internal string ProductKey { get; set; } = "";
             internal bool CollectorRetreat { get; set; }
             internal bool CollectorPresent { get; set; }
+            // 美团整单撤掉时一起变成「已退」的菜；撤单前单独退的不算
+            internal bool CanceledWithOrder { get; set; }
             public string name { get; set; } = "";
             public string specs { get; set; } = "";
             public string attrsText { get; set; } = "";
@@ -183,6 +185,9 @@ namespace SnowmeetApi.Services.Fnb
                 .Select(name => new MeituanDiscountView { name = name, amount = decimal.Round(discountTotals[name], 2) })
                 .ToList();
 
+            // 撤单会把每个菜的修改时间更新成撤单时间（实际最多差 1 毫秒），留 1 秒余量
+            long? canceledAt = detailElement.TryGetProperty("orderBase", out var canceledBase) && ReadInt(canceledBase, "status") == 600
+                && ReadLongNullable(canceledBase, "cancelTime") is long cancelMs && cancelMs > 0 ? cancelMs : null;
             var dishes = new List<MeituanDishView>();
             if (detailElement.TryGetProperty("itemList", out var itemList) && itemList.ValueKind == JsonValueKind.Array)
             {
@@ -230,6 +235,7 @@ namespace SnowmeetApi.Services.Fnb
                         actualPrice = actualPrice,
                         totalPrice = totalPrice,
                         isReturned = isReturned,
+                        CanceledWithOrder = isReturned && canceledAt is long c && ReadLongNullable(item, "modifyTime") is long m && m >= c - 1000,
                         isGift = isGift,
                         comment = comment,
                         reason = reason
