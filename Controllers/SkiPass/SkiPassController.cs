@@ -2130,6 +2130,7 @@ namespace SnowmeetApi.Controllers
                     {
                         title = "万龙日场2天自带板雪票";
                     }
+                    title = SkipassSaleRules.YunlongtongNotifyTitle(skiPass.product_name) ?? title;
                     cardNo = skiPass.card_no;
                     break;
                 case "南山":

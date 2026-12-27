@@ -46,6 +46,16 @@ namespace SnowmeetApi.Helpers
             return (productName ?? "").Replace("【", "").Replace("】", "").Trim();
         }
 
+        // 万龙云龙通的出码通知票名：「云龙通1天自带板雪票（万龙取票）」；不是云龙通返回 null，沿用原来的写法。
+        // 微信模板单个字段最长 20 字，商品全名放不下。
+        public static string? YunlongtongNotifyTitle(string? productName)
+        {
+            string name = productName ?? "";
+            if (!name.Contains("云龙通")) return null;
+            Match days = Regex.Match(name, @"\d+(?:\.\d+)?天");
+            return "云龙通" + days.Value + "自带板雪票（万龙取票）";
+        }
+
         // 门市价缺失时沿用的加价（与旧同步逻辑的默认值一致）
         public const double DEFAULT_MARGIN = 20;
 

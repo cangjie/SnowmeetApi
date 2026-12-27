@@ -12,6 +12,19 @@ namespace SnowmeetApi.Tests
     /// </summary>
     public class SkipassSaleRulesTests
     {
+    [Theory]
+    [InlineData("【万龙】云龙通(云顶+万龙通滑)日场1天自带板雪票（万龙取票）", "云龙通1天自带板雪票（万龙取票）")]
+    [InlineData("【万龙】云龙通(云顶+万龙通滑)日场2天自带板雪票（万龙取票）", "云龙通2天自带板雪票（万龙取票）")]
+    [InlineData("【万龙】节假日云龙通(云顶+万龙通滑)日场1天自带板雪票（万龙取票）", "云龙通1天自带板雪票（万龙取票）")]
+    [InlineData("【万龙】全雪区日场4小时雪票", null)]
+    [InlineData(null, null)]
+    public void 万龙云龙通的通知票名(string? name, string? expected)
+    {
+        string? title = SkipassSaleRules.YunlongtongNotifyTitle(name);
+        Assert.Equal(expected, title);
+        Assert.True((title ?? "").Length <= 20);
+    }
+
         // ---------- 谁算在职店员（看进货价、代别人操作票用；订票本身不再限制） ----------
 
         [Fact]
