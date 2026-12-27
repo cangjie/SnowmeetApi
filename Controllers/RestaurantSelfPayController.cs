@@ -372,7 +372,30 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (customer == null) return s != null ? (alipay ? "请使用支付宝扫码" : "登录信息失效，请重新扫码") : "登录信息失效，请重新扫码";
         if (s == null || !await IsLiveForOrderAsync(s)) return "二维码已失效，请让店员重新出码";
         var id = CustomerIdentity(customer, alipay);
-        return s.open_id != null && s.open_id != id ? "二维码已被其他顾客使用" : null;
+        return s.open_id != null && s.open_id != id && !await CanHandOverAsync(s, alipay) ? "二维码已被其他顾客使用" : null;
+    }
+    // 微信收款发的是小程序卡片，顾客可以再转发给别人付（用户 2026-12-27 定）：没付成功之前，谁打开都能付。
+    // 手填金额的码提交时才建订单，提交过就不能换人；支付宝的码不能转发，仍只认第一个扫的人。
+    private async Task<bool> CanHandOverAsync(RestaurantSelfPaySession s, bool alipay) => !alipay && !IsFree(s)
+        && (s.submission_json == null || IsPreCreatedOrderSession(s))
+        && !(s.payment_id != null && await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == s.payment_id && p.status == "支付成功"));
+    // 换成现在打开的人付：前一个人提交过没付的支付单先作废（正在付、已付成功的作废不了，返回原因）
+    private async Task<string?> HandOverAsync(RestaurantSelfPaySession s, MiniSession customer)
+    {
+        if (s.payment_id is int oldPaymentId && s.order_id is int orderId)
+        {
+            bool canceled = await RentAppendOrderLock.Run(db, orderId, async () => {
+                var order = await db.order.AsNoTracking().SingleAsync(o => o.id == orderId);
+                if (!await new OrderController(db, config, http).InvalidatePendingOrderPayments(order, null, "餐饮支付卡片换人付款", oldPaymentId)) return false;
+                await db.SaveChangesAsync();
+                return true;
+            });
+            if (!canceled) return "别人正在付款，请稍后再试";
+        }
+        s.payment_id = null; s.submission_json = null;
+        s.open_id = CustomerIdentity(customer, false); s.member_id = customer.member_id;
+        await db.SaveChangesAsync();
+        return null;
     }
     private async Task<Staff?> StaffFor(string sessionKey) => await Util.GetStaffBySessionKey(db, sessionKey, "wechat_mini_openid");
 
@@ -758,6 +781,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
             var e = await CustomerErrorAsync(s, customer, alipay);
             if (e != null) return Ok(Error(e));
+            // 前一个打开的人还没提交，直接换成现在的人；提交过的等现在的人也提交时再换，光打开看看不影响别人付款
+            if (s.open_id != null && s.open_id != CustomerIdentity(customer, alipay) && s.submission_json == null)
+                await HandOverAsync(s, customer!);
             if (s.open_id == null)
             {
                 s.open_id = CustomerIdentity(customer, alipay);
@@ -789,7 +815,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         bool alipay = IsAlipayCode(s?.code);
         var customer = await CustomerSession(sessionKey, alipay);
         var id = CustomerIdentity(customer, alipay);
-        if (customer == null || s?.open_id == null || s.open_id != id) return Ok(Error("请重新扫码"));
+        if (customer == null || s?.open_id == null || (s.open_id != id && !await CanHandOverAsync(s, alipay)
+            // 直接用前一个人的付款单付的（代付），付完要能看到结果
+            && !await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == s.payment_id && p.open_id == id))) return Ok(Error("请重新扫码"));
         return Ok(OkData(await View(s!, true)));
     }
 
@@ -936,6 +964,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
             var e = await CustomerErrorAsync(s, customer, alipay); if (e != null) return Ok(Error(e));
             if (s.submission_json != null) return Ok(Error("订单已提交"));
+            if (s.open_id != CustomerIdentity(customer, alipay)) await HandOverAsync(s, customer!);
             string phone;
             if (alipay)
             {
@@ -1267,6 +1296,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
             return await RestaurantSelfPaySessionLock.Run(db, found.id, async () => {
                 var s = await db.restaurantSelfPaySession.AsTracking().SingleAsync(x => x.id == found.id);
                 var e = await CustomerErrorAsync(s, customer, alipay); if (e != null) return Ok(Error(e));
+                if (s.open_id != CustomerIdentity(customer, alipay) && await HandOverAsync(s, customer!) is string busy) return Ok(Error(busy));
                 bool independent = body.totalAmount != null;
                 var tables = Tables(s); var amounts = body.amounts ?? new();
                 decimal total;

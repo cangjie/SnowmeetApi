@@ -2389,6 +2389,9 @@ namespace SnowmeetApi.Controllers
             string sessionKey, string sessionType = "wechat_mini_openid")
             => await WithRestaurantPaymentIdLock(paymentId, () => WechatPayByOrderPaymentCore(paymentId, sessionKey, sessionType));
 
+        // 测试时替换，不真的去微信关单
+        internal Func<OrderPayment, Task<bool>>? WepayCloser { get; set; }
+
         private async Task<ActionResult<ApiResult<OrderPayment?>>> WechatPayByOrderPaymentCore(int paymentId,
             string sessionKey, string sessionType)
         {
@@ -2421,6 +2424,9 @@ namespace SnowmeetApi.Controllers
                     data = null
                 });
             }
+            // 支付卡片可以转发，别人可能已经付完了：不能再换人重新下单
+            if (payment.status?.Trim() == OrderPayment.PaymentStatus.支付成功.ToString())
+                return Ok(new ApiResult<OrderPayment?> { code = 1, message = "支付单已完成或已取消" });
             Models.Order order = await GetOrder(payment.order_id);
             if (order?.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource && payment.status?.Trim() != OrderPayment.PaymentStatus.待支付.ToString())
                 return Ok(new ApiResult<OrderPayment?> { code = 1, message = "支付单已完成或已取消" });
@@ -2457,6 +2463,16 @@ namespace SnowmeetApi.Controllers
             else if (order.type != "雪票")
             {
                 payment.need_share = 0;
+            }
+
+            // 换人付款：前一个人可能还停在微信付款界面，先关掉他那笔交易，否则两个人会各付一次
+            if (payment.prepay_id != null && !string.IsNullOrWhiteSpace(payment.out_trade_no)
+                && payment.open_id != null && payment.open_id.Trim() != payerOpenId)
+            {
+                bool closed;
+                try { closed = await (WepayCloser ?? new TenpayController(_db, _config, _http).ClosePayment)(payment); }
+                catch (Exception ex) { Console.WriteLine($"换人付款关闭旧交易失败 paymentId={payment.id}: {ex.Message}"); closed = false; }
+                if (!closed) return Ok(new ApiResult<OrderPayment?> { code = 1, message = "别人正在付款，请稍后再试" });
             }
 
             List<OrderPayment> allPayments = await _db.orderPayment.Where(p => p.order_id == order.id)

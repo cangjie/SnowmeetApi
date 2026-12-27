@@ -11,7 +11,7 @@ namespace SnowmeetApi.Services
 {
     /// <summary>
     /// 养护单「他人储值支付」的共用规则（2026-12-26 用户定）：
-    /// 选了之后视同支付成功、可以开工；付清前不能取板；没动工才能取消；储值不够的差额由订单会员自己付；餐券付清后才发。
+    /// 选了之后视同支付成功、可以开工；付清前不能取板；没动工才能取消；一个人的储值不够，别人可以接着用储值付（2026-12-27 用户定），差额也可以由订单会员自己付；餐券付清后才发。
     /// </summary>
     public static class CareProxyDepositService
     {
@@ -39,21 +39,24 @@ namespace SnowmeetApi.Services
             var ids = cares.Select(o => o.id).ToList();
             var rows = await db.careProxyDeposit.AsNoTracking().Where(p => ids.Contains(p.order_id)).ToDictionaryAsync(p => p.order_id);
             if (rows.Count == 0) return;
-            var payerIds = rows.Values.Where(r => r.payer_member_id != null).Select(r => r.payer_member_id!.Value).Distinct().ToList();
+            var deposits = cares.Where(o => rows.ContainsKey(o.id)).ToDictionary(o => o.id, o => (o.payments ?? new List<OrderPayment>())
+                .Where(p => p.is_proxy_pay && p.valid == 1 && p.status == "支付成功" && p.pay_method == CareDepositPartService.DepositPayMethod)
+                .OrderBy(p => p.id).ToList());
+            var payerIds = deposits.Values.SelectMany(d => d).Where(p => p.member_id != null).Select(p => p.member_id!.Value).Distinct().ToList();
             var payers = await db.member.AsNoTracking().Include(m => m.memberSocialAccounts)
                 .Where(m => payerIds.Contains(m.id)).ToDictionaryAsync(m => m.id);
             foreach (var order in cares)
             {
                 if (!rows.TryGetValue(order.id, out var row)) continue;
-                var deposit = (order.payments ?? new List<OrderPayment>())
-                    .FirstOrDefault(p => p.id == row.payment_id && p.valid == 1 && p.status == "支付成功");
+                var paid = deposits[order.id];
                 order.careProxyDeposit = new CareProxyDepositInfo
                 {
                     token = row.token,
                     settled = order.dealed == 1,
-                    depositPaid = deposit?.amount ?? 0,
+                    depositPaid = Math.Round(paid.Sum(p => p.amount), 2, MidpointRounding.AwayFromZero),
                     remaining = order.dealed == 1 ? 0 : Math.Round(order.paying_amount ?? 0, 2, MidpointRounding.AwayFromZero),
-                    payerText = row.payer_member_id != null && payers.TryGetValue(row.payer_member_id.Value, out var payer) ? MemberText(payer) : "",
+                    payers = paid.Select(p => new CareProxyPayer { memberId = p.member_id, amount = p.amount,
+                        text = p.member_id != null && payers.TryGetValue(p.member_id.Value, out var m) ? MemberText(m) : "" }).ToList(),
                 };
             }
         }

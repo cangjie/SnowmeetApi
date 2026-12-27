@@ -128,7 +128,7 @@ public class CareProxyDepositTests
         Assert.Equal((false, 130.0, 100.0), (paid.data!.settled, paid.data.remaining, paid.data.depositPaid));
         Assert.Equal(0, await Balance(f));
         Assert.NotEqual(0, (await SetTask(f, order.id, "发板", "已完成")).code);
-        Assert.NotEqual(0, (await Pay(f, token, 130, Other)).code);    // 第二个人不能再出储值
+        Assert.NotEqual(0, (await Pay(f, token, 130, Other)).code);    // 没有储值的人付不了
         await using (var db = f.NewContext())
             Assert.NotEqual(0, Read(await Proxy(db, f).PayRemainder(new() { token = token }, Payer)).code);
         int paymentId;
@@ -149,6 +149,45 @@ public class CareProxyDepositTests
         Assert.Equal(1, (await Load(f, order.id)).dealed);
         Assert.Equal(1, await VoucherEvents(f, order.id));
         Assert.Equal(0, (await SetTask(f, order.id, "发板", "已完成")).code);
+    }
+
+    // 第一个人不够，别人接着用储值付（2026-12-27 用户定）；退款各退各的
+    [Fact]
+    public async Task SeveralPeopleCanPayInTurnAndRefundsGoBackToEach()
+    {
+        await using var f = await CoachFixture.Create();
+        var order = await Seed(f, 100);
+        f.Db.depositAccount.Add(new DepositAccount { id = 41, member_id = 5, type = "服务储值", sub_type = "", deposit_no = "p-2", valid = 1,
+            income_amount = 500, consume_amount = 0, create_date = DateTime.Now });
+        f.Db.depositBalance.Add(new DepositBalance { deposit_id = 41, member_id = 5, amount = 500, valid = 1, create_date = DateTime.Now });
+        await f.Db.SaveChangesAsync();
+        string token = await Start(f, order.id);
+        Assert.Equal(0, (await Pay(f, token, 100)).code);
+        Assert.Equal(0, (await Card(f, token, Payer)).depositToPay);   // 第一个人已经扣光
+        Assert.Equal(130, (await Card(f, token, Other)).depositToPay);
+        var second = await Pay(f, token, 130, Other);
+        Assert.True(second.code == 0, second.message);
+        Assert.True(second.data!.settled);
+        Assert.Equal(new[] { (100.0, false), (130.0, true) }, second.data.payers.Select(p => (p.amount, p.isMe)));
+        Assert.Equal(230, second.data.depositPaid);
+        Assert.Equal(1, (await Load(f, order.id)).dealed);
+        Assert.Equal(1, await VoucherEvents(f, order.id));
+        Assert.Equal(0, (await SetTask(f, order.id, "发板", "已完成")).code);
+
+        await using var db = f.NewContext();
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            foreach (var p in await db.orderPayment.Where(p => p.order_id == order.id).ToListAsync())
+            {
+                var refund = new OrderPaymentRefund { order_id = order.id, payment_id = p.id, amount = p.amount, state = 1, refund_id = "r" + p.id, reason = "", create_date = DateTime.Now };
+                db.orderPaymentRefund.Add(refund);
+                await db.SaveChangesAsync();
+                Assert.True(await CareDepositPartService.CreditBackRefundAsync(db, refund, null));
+            }
+            await tx.CommitAsync();
+        }
+        await using var check = f.NewContext();
+        Assert.Equal(new[] { 100.0, 500.0 }, (await check.depositAccount.Where(a => a.id == AccountId || a.id == 41).OrderBy(a => a.id).ToListAsync()).Select(a => Math.Round(a.avaliableAmount, 2)));
     }
 
     [Fact]

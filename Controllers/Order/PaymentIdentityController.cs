@@ -779,7 +779,8 @@ namespace SnowmeetApi.Controllers.Order
             }
             else
             {
-                op.open_id = openId;
+                // 同上：已经下过单时 open_id 记的是下单的人，发起支付时靠它认出换了人、先关旧交易
+                if (string.IsNullOrEmpty(op.prepay_id) || string.IsNullOrEmpty(op.open_id)) op.open_id = openId;
             }
         }
 

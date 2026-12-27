@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
@@ -16,8 +17,9 @@ namespace SnowmeetApi.Models
         public int order_id { get; set; }
         public string token { get; set; } = "";          // 小程序卡片口令
         public int staff_id { get; set; }                // 选「他人储值支付」的店员
-        public int? payer_member_id { get; set; }        // 出储值的人
-        public int? payment_id { get; set; }             // 储值那笔付款
+        // 可以几个人先后出储值（2026-12-27 用户定），每笔看 order_payment；下面三个只记最近一次
+        public int? payer_member_id { get; set; }
+        public int? payment_id { get; set; }
         public DateTime? paid_date { get; set; }
         public DateTime create_date { get; set; } = DateTime.Now;
     }
@@ -29,6 +31,13 @@ namespace SnowmeetApi.Models
         public bool settled { get; set; }                // 订单已付清
         public double depositPaid { get; set; }          // 已用他人储值付了多少
         public double remaining { get; set; }            // 还差多少
-        public string payerText { get; set; } = "";
+        public List<CareProxyPayer> payers { get; set; } = new();   // 每笔储值是谁付的，按付款先后
+    }
+
+    public class CareProxyPayer
+    {
+        public int? memberId { get; set; }
+        public string text { get; set; } = "";
+        public double amount { get; set; }
     }
 }

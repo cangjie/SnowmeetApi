@@ -382,7 +382,8 @@ public class RestaurantSelfPayTests
         Assert.Equal(0, R(await C(f).Create(new(), "session-1")).code);
         var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
         Assert.Equal(0, R(await C(f).Scan(new() { code = s.code }, "session-new")).code);
-        Assert.Equal(1, R(await C(f).Scan(new() { code = s.code }, "session-3")).code);
+        // 还没人提交：转发给别人也能打开，谁提交算谁付（用户 2026-12-27 定）
+        Assert.Equal(0, R(await C(f).Scan(new() { code = s.code }, "session-3")).code);
         Assert.Equal(0, R(await C(f).SelectTables(new() { id = s.id, tables = new() { new() { tableNo = "厅1", amount = 12 }, new() { tableNo = "卡2" } } }, "session-1")).code);
         var body = new RestaurantSelfPayController.SubmitBody { code = s.code, amounts = new() { 12.5m, 20m } };
         Assert.Equal(0, R(await C(f).Submit(body, "session-new")).code);
@@ -1091,6 +1092,77 @@ public class RestaurantSelfPayTests
         Assert.Contains("已失效", (await Submit(newer, 100m, "session-new")).message);
         Assert.Equal(paid, (await f.NewContext().orderPayment.Where(p => p.order_id == orderId && p.valid == 1).ToListAsync()).Sum(p => p.amount));
         Assert.Equal(CoachFixture.StudentA, (await f.NewContext().order.SingleAsync(o => o.id == orderId)).member_id);
+    }
+
+    // 微信收款发的是小程序卡片：没付成功之前可以转发给别人付，付成功后不再换人
+    [Fact]
+    public async Task ForwardedCardCanBePaidBySomeoneElseUntilItIsPaid()
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, _) = await PreCreated(f);
+        string code = View(R(await C(f).CreateForOrder(new() { orderId = orderId, payChannel = "wechat" }, "session-1"))).GetProperty("code").GetString()!;
+        Assert.Equal(0, R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "session-3")).code);
+        var first = R(await C(f).Submit(new() { code = code, totalAmount = 20m }, "session-3"));
+        Assert.True(first.code == 0, first.message);
+        int firstPayment = View(first).GetProperty("paymentId").GetInt32();
+
+        // 朋友打开看看，不影响原来那笔
+        Assert.Equal(0, R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "session-4")).code);
+        Assert.Equal(1, (await f.NewContext().orderPayment.SingleAsync(p => p.id == firstPayment)).valid);
+        // 朋友提交：原来那笔作废，换成朋友付
+        var second = R(await C(f).Submit(new() { code = code, totalAmount = 20m }, "session-4"));
+        Assert.True(second.code == 0, second.message);
+        int secondPayment = View(second).GetProperty("paymentId").GetInt32();
+        Assert.NotEqual(firstPayment, secondPayment);
+        Assert.Equal(0, (await f.NewContext().orderPayment.SingleAsync(p => p.id == firstPayment)).valid);
+        Assert.Equal(4, (await f.NewContext().orderPayment.SingleAsync(p => p.id == secondPayment)).member_id);
+
+        await MarkPaid(f, orderId, secondPayment);
+        Assert.Equal(1, R(await C(f).Submit(new() { code = code, totalAmount = 20m }, "session-3")).code);
+        Assert.Equal(1, await f.NewContext().orderPayment.CountAsync(p => p.order_id == orderId && p.valid == 1));
+    }
+
+    // 换人付款要先关掉前一个人的微信交易；关不掉（可能正在付）就不让第二个人付，付完的更不行
+    [Theory]
+    [InlineData("餐饮")]
+    [InlineData("零售")]
+    [InlineData("租赁")]
+    public async Task ASecondPayerIsRefusedWhenTheFirstTradeCannotBeClosedOrIsPaid(string type)
+    {
+        await using var f = await CoachFixture.Create();
+        var (orderId, _) = await PreCreated(f);
+        var db = f.NewContext();
+        var order = await db.order.AsTracking().SingleAsync(o => o.id == orderId);
+        order.type = type; if (type != "餐饮") order.order_source = null;
+        var payment = new OrderPayment { order_id = orderId, amount = order.paying_amount ?? order.total_amount, pay_method = "微信支付", mch_id = 15, status = "待支付", valid = 1,
+            member_id = 3, open_id = "someone-else", out_trade_no = "T_ZF_01", prepay_id = "p1", create_date = DateTime.Now };
+        db.orderPayment.Add(payment); await db.SaveChangesAsync();
+        var closed = new List<string?>();
+        OrderController Pay() => new(f.NewContext(), f.Config, new HttpContextAccessor { HttpContext = new DefaultHttpContext() })
+            { WepayCloser = p => { closed.Add(p.out_trade_no); return Task.FromResult(false); } };
+        async Task<ApiResult<OrderPayment?>> Try() => (ApiResult<OrderPayment?>)((OkObjectResult)(await Pay().WechatPayByOrderPayment(payment.id, "session-4")).Result!).Value!;
+        var busy = await Try();
+        Assert.Equal((1, "别人正在付款，请稍后再试"), (busy.code, busy.message));
+        Assert.Equal(new[] { "T_ZF_01" }, closed);
+        var kept = await f.NewContext().orderPayment.SingleAsync(p => p.id == payment.id);
+        Assert.Equal(("someone-else", "T_ZF_01", "p1"), (kept.open_id, kept.out_trade_no, kept.prepay_id));
+
+        // 第二个人先过身份核验，也要认得出换了人
+        if (type == "租赁")
+        {
+            var confirmed = await new PaymentIdentityController(f.NewContext(), f.Config).ConfirmPayIdentity(
+                new() { paymentId = payment.id, payerType = "wechat", action = "choose", choice = "proxy", scannerId = "" }, "session-4");
+            var identity = (ApiResult<PaymentIdentityController.CheckPayerIdentityResult>)((OkObjectResult)confirmed.Result!).Value!;
+            Assert.True(identity.code == 0, identity.message);
+            Assert.Equal("someone-else", (await f.NewContext().orderPayment.SingleAsync(p => p.id == payment.id)).open_id);
+            Assert.Equal("别人正在付款，请稍后再试", (await Try()).message);
+            closed.RemoveAt(1);
+        }
+
+        payment.status = "支付成功"; await db.SaveChangesAsync();
+        var paid = await Try();
+        Assert.Equal((1, "支付单已完成或已取消"), (paid.code, paid.message));
+        Assert.Single(closed);
     }
 
     [Fact]

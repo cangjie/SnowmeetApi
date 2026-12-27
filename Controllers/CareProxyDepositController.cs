@@ -37,6 +37,13 @@ namespace SnowmeetApi.Controllers
             public string services { get; set; } = "";
         }
 
+        public class PayerLine
+        {
+            public string text { get; set; } = "";
+            public double amount { get; set; }
+            public bool isMe { get; set; }
+        }
+
         public class CardView
         {
             public string shop { get; set; } = "";
@@ -46,12 +53,11 @@ namespace SnowmeetApi.Controllers
             public List<CareLine> cares { get; set; } = new();
             public double totalAmount { get; set; }
             public double depositPaid { get; set; }
-            public string payerText { get; set; } = "";
+            public List<PayerLine> payers { get; set; } = new();
             public double remaining { get; set; }
             public bool settled { get; set; }
             public bool closed { get; set; }
             public bool isOrderMember { get; set; }     // 打开卡片的是送板顾客本人
-            public bool isPayer { get; set; }           // 打开卡片的是已经出过储值的人
             public double depositBalance { get; set; }  // 打开卡片的人可用的储值
             public double depositToPay { get; set; }    // 这次会从 TA 的储值里扣多少；0 = 不能付
         }
@@ -147,7 +153,7 @@ namespace SnowmeetApi.Controllers
             return Success(await BuildCard(row, viewer));
         }
 
-        /// <summary>打开卡片的人用自己的储值支付。不够就扣光，差额由送板顾客自己付。</summary>
+        /// <summary>打开卡片的人用自己的储值支付。不够就扣光，剩下的别人可以接着付，也可以由送板顾客自己付。</summary>
         [HttpPost]
         public async Task<ActionResult<ApiResult<CardView?>>> Pay([FromBody] PayRequest body, [FromQuery] string sessionKey,
             [FromQuery] string sessionType = "wechat_mini_openid")
@@ -160,8 +166,6 @@ namespace SnowmeetApi.Controllers
             {
                 var order = await PayableOrder(row.order_id);
                 if (order.member_id == payer.id) throw new InvalidOperationException("请把卡片转发给要付款的人");
-                if ((await CareDepositPartService.GetDepositPaymentsAsync(_db, order.id)).Count > 0)
-                    throw new InvalidOperationException("已经有人用储值支付过了，剩下的由送板顾客自己支付");
                 await DepositSummaryService.LockMemberAsync(_db, payer.id);
                 double remaining = Money(order.paying_amount ?? 0);
                 double amount = Math.Min(await UsableDeposit(payer.id), remaining);
@@ -281,14 +285,14 @@ namespace SnowmeetApi.Controllers
                 }).ToList(),
                 totalAmount = Money(order.total_amount),
                 depositPaid = info.depositPaid,
-                payerText = info.payerText,
+                payers = info.payers.Select(p => new PayerLine { text = p.text, amount = p.amount,
+                    isMe = viewer != null && p.memberId == viewer.id }).ToList(),
                 remaining = info.remaining,
                 settled = info.settled,
                 closed = order.closed == 1 || order.valid != 1,
-                isOrderMember = viewer != null && viewer.id == order.member_id,
-                isPayer = viewer != null && viewer.id == row.payer_member_id
+                isOrderMember = viewer != null && viewer.id == order.member_id
             };
-            if (viewer != null && !view.settled && !view.closed && !view.isOrderMember && row.payment_id == null)
+            if (viewer != null && !view.settled && !view.closed && !view.isOrderMember)
             {
                 view.depositBalance = await UsableDeposit(viewer.id);
                 view.depositToPay = Math.Min(view.depositBalance, view.remaining);
