@@ -73,7 +73,7 @@ namespace SnowmeetApi.Controllers
             // 2026-11-17 用户定：万龙租赁商户（1604236346）下的租赁订单是「非分账订单」：不带 profit_sharing 标识、need_share = 0
             // （不管调用方传了什么；以后不再冻结这些资金）。
             // 2026-11-25 用户定：新账号 1006012310（1018）反过来，凡是支付给它的一律是分账订单：带 profit_sharing、need_share = 1，
-            // 资金冻结在「待分账」里防止自动提现，日后手动解冻。
+            // 资金冻结在「待分账」里防止自动提现，分账成功后第三天自动解冻（12-27 改）。
             if (SnowmeetApi.Helpers.WanlongShareRules.IsNoShareOrder(order.type, payment.mch_id))
             {
                 payment.need_share = 0;

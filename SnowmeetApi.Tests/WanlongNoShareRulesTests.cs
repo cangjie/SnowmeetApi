@@ -44,7 +44,7 @@ public class WanlongNoShareRulesTests
         => Assert.Equal(expected, WanlongShareRules.IsNoShareOrder(orderType, mchId));
 
     // ---------- 1b) 新商户 1006012310（wepay_key 1018）：所有付款都是分账订单 ----------
-    // 2026-11-25 用户定：为防止这个微信支付账号自动提现，凡是支付给它的，下单一律带 profit_sharing（资金冻结在「待分账」里），日后由人手动解冻。
+    // 2026-11-25 用户定：为防止这个微信支付账号自动提现，凡是支付给它的，下单一律带 profit_sharing（资金冻结在「待分账」里），分账成功后第三天自动解冻（12-27 改）。
     // 老商户 5 的租赁订单仍是非分账订单；其它商户照调用方的意思。
 
     [Theory]
@@ -204,14 +204,14 @@ public class WanlongNoShareRulesTests
         Assert.True(await CanClose(db, 4));
     }
 
-    // ---------- 4) 新商户 1018 的付款只由人手动解冻，夜间任务不碰 ----------
+    // ---------- 4) 新商户 1018：分账成功后第三天夜里自动解冻，其余继续冻结（2026-12-27 用户定，取代 11-25「只能手动解冻」） ----------
 
     // 订单 1 的付款 4：分账成功已经 5 天（按旧规则早该解冻），商户和订单类型由调用方定。
-    private static async Task<ApplicationDBContext> PaymentSharedFiveDaysAgoAsync(int mchId)
+    private static async Task<ApplicationDBContext> PaymentSharedFiveDaysAgoAsync(int mchId, int daysAgo = 5)
     {
         var db = await ShareFixture.ClosedWanlongOrderAsync("微信支付", 5000, 0, 400);
         await db.orderPayment.Where(p => p.id == 4).ExecuteUpdateAsync(s => s.SetProperty(p => p.mch_id, mchId));
-        var shared = DateTime.Today.AddDays(-5).AddHours(9);
+        var shared = DateTime.Today.AddDays(-daysAgo).AddHours(23);
         db.orderShare.Add(new OrderShare { id = 900, order_id = 1, relation_id = 4, amount = 1, valid = true, dealed = true,
             create_date = shared.AddHours(-1), auto_share = true });
         db.paymentShare.Add(new PaymentShare { id = 901, payment_id = 4, share_id = 900, out_trade_no = "WT_ZL_261031_00001_FZ_01", amount = 1,
@@ -221,10 +221,36 @@ public class WanlongNoShareRulesTests
         return db;
     }
 
-    [Fact]
-    public async Task A_payment_to_the_new_merchant_is_never_unfrozen_by_the_nightly_job_even_long_after_a_successful_share()
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]    // 成功当天算第一天，第三天夜里解冻
+    [InlineData(5, true)]
+    public async Task A_payment_to_the_new_merchant_is_unfrozen_on_the_third_day_after_a_successful_share(int daysAgo, bool expected)
+    {
+        await using var db = await PaymentSharedFiveDaysAgoAsync(WanlongShareRules.WanlongRentalNewMchId, daysAgo);
+
+        Assert.Equal(expected, await CanClose(db, 4));
+    }
+
+    [Theory]
+    [InlineData("未分账")]
+    [InlineData("未关单")]
+    [InlineData("另一条待提交")]
+    [InlineData("另一条被拒绝")]
+    public async Task A_payment_to_the_new_merchant_stays_frozen_until_the_order_is_closed_and_every_share_succeeded(string reason)
     {
         await using var db = await PaymentSharedFiveDaysAgoAsync(WanlongShareRules.WanlongRentalNewMchId);
+        if (reason == "未分账") await db.paymentShare.Where(s => s.id == 901).ExecuteDeleteAsync();
+        else if (reason == "未关单") await db.order.Where(o => o.id == 1).ExecuteUpdateAsync(s => s.SetProperty(o => o.closed, 0));
+        else
+        {
+            db.orderShare.Add(new OrderShare { id = 910, order_id = 1, relation_id = 4, amount = 2, valid = true, auto_share = true });
+            db.paymentShare.Add(new PaymentShare { id = 911, payment_id = 4, share_id = 910, out_trade_no = "WT_ZL_261031_00001_FZ_02", amount = 2, valid = true,
+                success = reason == "另一条被拒绝" ? false : null, response_time = reason == "另一条被拒绝" ? DateTime.Today.AddDays(-5) : null });
+            await db.SaveChangesAsync();
+        }
+        db.ChangeTracker.Clear();
 
         Assert.False(await CanClose(db, 4));
     }

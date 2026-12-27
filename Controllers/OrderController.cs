@@ -2452,7 +2452,7 @@ namespace SnowmeetApi.Controllers
             }
             else if (WanlongShareRules.FreezeAllPayments(payMchId))
             {
-                // 2026-11-25 用户定：新账号 1006012310（1018）的付款一律是分账订单（need_share = 1，下单带 profit_sharing），防自动提现、日后手动解冻。
+                // 2026-11-25 用户定：新账号 1006012310（1018）的付款一律是分账订单（need_share = 1，下单带 profit_sharing），防自动提现、分账成功后第三天自动解冻（12-27 改）。
                 if (payment.need_share != 1)
                 {
                     payment.need_share = 1;

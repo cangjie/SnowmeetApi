@@ -55,9 +55,10 @@ namespace SnowmeetApi.Helpers
 
         /// <summary>
         /// 2026-11-25 用户定：为防止新微信支付账号 1006012310（wepay_key 1018）自动提现，凡是支付给它的（不分订单类型）一律是分账订单——
-        /// 下微信单带 profit_sharing，付款记录 need_share = 1，资金冻结在「待分账」里，日后由人手动解冻。
-        /// 所以这类付款：下单时一律带分账标识；夜间「关闭微信分账」任务不解冻（见 OrderShareController.ClosableWechatPaymentIdsAsync）。
-        /// 微信对直连商户的冻结期最长 30 天，到期会自动解冻，手动解冻要赶在这之前。
+        /// 下微信单带 profit_sharing，付款记录 need_share = 1，资金冻结在「待分账」里。
+        /// 2026-12-27 用户改：自动分账成功后第三天，夜间「关闭微信分账」任务自动解冻剩余资金
+        /// （ShareWorkflowRules.WanlongUnfreezeWaitDays，条件见 OrderShareController.ClosableWechatPaymentIdsAsync）；
+        /// 没关单、没有分账、还有分账没成功的付款仍然冻结，只能人手动解冻，或等微信满 30 天自动解冻。
         /// 这条取代 11-22 那条「新账号同样是非分账订单」。
         /// </summary>
         public static bool FreezeAllPayments(int? mchId) => mchId == WanlongRentalNewMchId;

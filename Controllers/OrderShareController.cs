@@ -530,9 +530,23 @@ namespace SnowmeetApi.Controllers
                 if (latestBank.TryGetValue(p.order_id, out var bankDate)) times.Add(bankDate);
                 return times.Count == 0 ? null : times.Max();
             }
-            // 新商户 1018（1006012310）的付款一律冻结，只由人手动解冻（2026-11-25 用户定，防自动提现），夜间任务不碰。
-            return payments.Where(p => !pending.Contains(p.id) && !WanlongShareRules.FreezeAllPayments(p.mch_id) &&
-                ((orderTypes.TryGetValue(p.order_id, out var orderType) && WanlongShareRules.UnfreezeImmediately(orderType, p.mch_id)) ||
+            // 新商户 1018（1006012310）的付款一律先冻结（2026-11-25 用户定，防自动提现）；
+            // 2026-12-27 用户改：微信分账成功后第三天夜里自动解冻。解冻不可逆，所以只放行：订单已关、有成功的微信分账
+            // （银行转账记账不算）、没有任何还没成功的分账（包括被微信拒绝、等人处理后重提的）。其余仍然不碰。
+            var frozenIds = payments.Where(p => WanlongShareRules.FreezeAllPayments(p.mch_id)).Select(p => p.id).ToList();
+            var frozenOrderIds = payments.Where(p => WanlongShareRules.FreezeAllPayments(p.mch_id)).Select(p => p.order_id).Distinct().ToList();
+            var closedOrderIds = (await _db.order.AsNoTracking()
+                .Where(o => frozenOrderIds.Contains(o.id) && o.closed == 1 && o.close_date != null).Select(o => o.id).ToListAsync()).ToHashSet();
+            var unfinishedIds = (await _db.paymentShare.AsNoTracking()
+                .Where(s => frozenIds.Contains(s.payment_id) && s.valid && s.success != true && !s.can_not_share
+                    && s.orderShare.valid && s.orderShare.batch_id == null)
+                .Select(s => s.payment_id).ToListAsync()).ToHashSet();
+            bool FrozenPaymentDue(OrderPayment p)
+                => closedOrderIds.Contains(p.order_id) && !unfinishedIds.Contains(p.id)
+                    && p.paymentShares.Select(s => s.response_time).Max() is DateTime shared
+                    && ShareWorkflowRules.UnfreezeWaitOver(shared, now, ShareWorkflowRules.WanlongUnfreezeWaitDays);
+            return payments.Where(p => !pending.Contains(p.id) && (WanlongShareRules.FreezeAllPayments(p.mch_id) ? FrozenPaymentDue(p) :
+                (orderTypes.TryGetValue(p.order_id, out var orderType) && WanlongShareRules.UnfreezeImmediately(orderType, p.mch_id)) ||
                 (LastShareTime(p) is DateTime lastShare && ShareWorkflowRules.UnfreezeWaitOver(lastShare, now))))
                 .Select(p => p.id).ToHashSet();
         }

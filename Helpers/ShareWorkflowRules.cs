@@ -24,8 +24,14 @@ public static class ShareWorkflowRules
     /// 最近一次分账成功（或银行转账记账）的时间是否已经过了等待期。按日期比、不按小时：
     /// 11-17 任何时刻分账成功，11-18 夜里的任务就算到期；11-18 当天成功的，要等 11-19 夜里。
     /// </summary>
-    public static bool UnfreezeWaitOver(DateTime lastShareTime, DateTime now)
-        => lastShareTime.Date <= now.Date.AddDays(-WechatUnfreezeWaitDays);
+    public static bool UnfreezeWaitOver(DateTime lastShareTime, DateTime now, int waitDays = WechatUnfreezeWaitDays)
+        => lastShareTime.Date <= now.Date.AddDays(-waitDays);
+
+    /// <summary>
+    /// 万龙租赁新商户 1006012310（wepay_key 1018）的等待天数。2026-12-27 用户定：自动分账成功后第三天自动解冻，
+    /// 成功当天算第一天：12-24 成功的，12-26 夜里解冻。要再改，只改这一个值。
+    /// </summary>
+    public const int WanlongUnfreezeWaitDays = 2;
 
     public static bool CanUsePayment(Models.Order order, OrderPayment payment)
     {
