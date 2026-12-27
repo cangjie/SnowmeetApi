@@ -666,6 +666,26 @@ namespace SnowmeetApi.Controllers.Fnb
         }
 
         [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> SaveDishSpec(
+            [FromBody] MeituanDishStockService.SaveDishSpecRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                await _dishStock.SaveSpecAsync(staff.id, staff.name ?? "", body, ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved = 1 } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
         public async Task<ActionResult<ApiResult<object?>>> SaveDishPlaces(
             [FromBody] MeituanDishStockService.SaveDishPlacesRequest body,
             string? sessionKey = null,

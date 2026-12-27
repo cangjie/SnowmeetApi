@@ -86,6 +86,10 @@ namespace SnowmeetApi.Services.Fnb
             public int? sort_order { get; set; }
             /// <summary>店里给菜起的简称，没设为 null</summary>
             public string? short_name { get; set; }
+            /// <summary>单瓶容量（毫升），没设为 null</summary>
+            public int? bottle_ml { get; set; }
+            /// <summary>整件数量（一件多少瓶），没设为 null</summary>
+            public int? bottles_per_case { get; set; }
         }
 
         public sealed class DishPlace
@@ -116,6 +120,14 @@ namespace SnowmeetApi.Services.Fnb
             public decimal qty { get; set; }
             /// <summary>这个位置推算应有多少，只用来写盘点异常记录</summary>
             public decimal? theoretical_qty { get; set; }
+        }
+
+        public sealed class SaveDishSpecRequest
+        {
+            public string dish_code { get; set; } = "";
+            public string? dish_tag { get; set; }
+            public int? bottle_ml { get; set; }
+            public int? bottles_per_case { get; set; }
         }
 
         public sealed class SaveDishShortNameItem
@@ -586,6 +598,15 @@ namespace SnowmeetApi.Services.Fnb
             foreach (var it in items)
                 it.short_name = shortNames.GetValueOrDefault((it.dish_code, it.dish_tag));
 
+            var specs = (await _db.meituanDishSpec.AsNoTracking().ToListAsync(ct))
+                .ToDictionary(x => (x.dish_code, x.dish_tag));
+            foreach (var it in items)
+            {
+                if (!specs.TryGetValue((it.dish_code, it.dish_tag), out var spec)) continue;
+                it.bottle_ml = spec.bottle_ml;
+                it.bottles_per_case = spec.bottles_per_case;
+            }
+
             items = items
                 .OrderBy(x => x.sort_order.HasValue ? 0 : 1)
                 .ThenBy(x => x.sort_order ?? int.MaxValue)
@@ -948,6 +969,31 @@ namespace SnowmeetApi.Services.Fnb
             }
             await _db.SaveChangesAsync(ct);
             return ordered.Select(x => new DishPlace { id = x.id, name = x.name }).ToList();
+        }
+
+        /// <summary>设置一个菜的规格；某一项留空表示不设，两项都空就删掉规格</summary>
+        public async Task SaveSpecAsync(int staffId, string staffName, SaveDishSpecRequest body, CancellationToken ct = default)
+        {
+            string code = (body?.dish_code ?? "").Trim(), tag = (body?.dish_tag ?? "").Trim();
+            if (code.Length == 0) throw new ArgumentException("没有要保存的商品");
+            if (body!.bottle_ml is < 1 or > 99999) throw new ArgumentException("单瓶容量要在 1 到 99999 毫升之间");
+            if (body.bottles_per_case is < 1 or > 9999) throw new ArgumentException("整件数量要在 1 到 9999 瓶之间");
+
+            var row = await _db.meituanDishSpec.AsTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct);
+            if (body.bottle_ml == null && body.bottles_per_case == null)
+            {
+                if (row != null) _db.meituanDishSpec.Remove(row);
+            }
+            else
+            {
+                if (row == null) _db.meituanDishSpec.Add(row = new MeituanDishSpec { dish_code = code, dish_tag = tag });
+                row.bottle_ml = body.bottle_ml;
+                row.bottles_per_case = body.bottles_per_case;
+                row.updated_staff_id = staffId;
+                row.updated_staff_name = (staffName ?? "").Trim();
+                row.update_date = DateTime.Now;
+            }
+            await _db.SaveChangesAsync(ct);
         }
 
         /// <summary>只改提交的菜；简称留空表示取消简称</summary>

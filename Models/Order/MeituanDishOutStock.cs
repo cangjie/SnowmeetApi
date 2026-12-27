@@ -241,6 +241,24 @@ namespace SnowmeetApi.Models
         public DateTime update_date { get; set; } = DateTime.Now;
     }
 
+    // 盘点页「设置规格」：单瓶容量和整件数量，两项都可以不填
+    [Table("meituan_dish_spec")]
+    public class MeituanDishSpec
+    {
+        [Key]
+        public int id { get; set; }
+        [MaxLength(64)]
+        public string dish_code { get; set; } = "";
+        [MaxLength(128)]
+        public string dish_tag { get; set; } = "";
+        public int? bottle_ml { get; set; }
+        public int? bottles_per_case { get; set; }
+        public int? updated_staff_id { get; set; }
+        [MaxLength(64)]
+        public string? updated_staff_name { get; set; }
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
+
     [Table("meituan_dish_short_name")]
     public class MeituanDishShortName
     {

@@ -414,6 +414,35 @@ public class MeituanDishStockSortTests
     }
 
     [Fact]
+    public async Task Spec_SetChangeAndClear_OnlyTouchesTheSubmittedDish()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        db.meituanDishOutStockOp.AddRange(new[] { ("D1", ""), ("D1", "大"), ("D2", "") }.Select(d => new MeituanDishOutStockOp { dish_code = d.Item1, dish_tag = d.Item2,
+            dish_name = "东方树叶", category_name = "饮料", plan_type = "按总数设置", set_qty = 10, op_time = new DateTime(2026, 12, 20, 10, 0, 0) }));
+        await db.SaveChangesAsync();
+        var svc = new MeituanDishStockService(db);
+        Task Save(string code, int? ml, int? perCase, string? tag = null) => svc.SaveSpecAsync(1, "店长", new() { dish_code = code, dish_tag = tag, bottle_ml = ml, bottles_per_case = perCase });
+        async Task<string> Specs() => string.Join(" ", (await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), nowOverride: new DateTime(2026, 12, 21, 21, 0, 0)))
+            .items.OrderBy(x => x.dish_code).ThenBy(x => x.dish_tag).Select(x => $"{x.bottle_ml?.ToString() ?? "-"}/{x.bottles_per_case?.ToString() ?? "-"}"));
+
+        Assert.Equal("-/- -/- -/-", await Specs());
+        await Save("D1", 500, 15);
+        await Save("D2", null, 24);
+        Assert.Equal("500/15 -/- -/24", await Specs());
+        await Save("D1", 900, 12, "大");
+        await Save("D1", 550, null);
+        Assert.Equal("550/- 900/12 -/24", await Specs());
+        await Save("D2", null, null);
+        await Save("D2", null, null); // 本来就没有，再清一次也不报错
+        Assert.Equal("550/- 900/12 -/-", await Specs());
+        Assert.Equal(2, await db.meituanDishSpec.CountAsync());
+        foreach (var (code, ml, n) in new (string, int?, int?)[] { ("D1", 0, 1), ("D1", 100000, 1), ("D1", 500, 0), ("D1", 500, 10000), (" ", 500, 1) })
+            await Assert.ThrowsAsync<ArgumentException>(() => Save(code, ml, n));
+        Assert.Equal("550/- 900/12 -/-", await Specs());
+    }
+
+    [Fact]
     public async Task ShortNames_SetChangeAndClear_OnlyTouchSubmittedDishes()
     {
         var (db, conn) = CreateDb();
