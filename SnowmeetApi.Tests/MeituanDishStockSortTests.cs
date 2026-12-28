@@ -350,28 +350,28 @@ public class MeituanDishStockSortTests
             var snap = await svc.GetSnapshotAsync(new DateTime(2026, 12, to), categoriesCsv: "全部", stocktakeId: id,
                 nowOverride: new DateTime(2026, 12, 23, 21, 0, 0), rangeStart: new DateTime(2026, 12, from));
             var x = snap.items.Single(i => i.dish_code == code);
-            Assert.Equal(x.theoretical_qty, x.place_qtys?.Sum());
+            if (x.place_qtys != null) Assert.Equal(x.theoretical_qty, x.place_qtys.Sum());
             Assert.Equal(x.theoretical_qty, x.opening_qty + x.stock_in_qty - x.sale_qty + x.adjust_qty);
-            Assert.Equal(x.opening_qty, x.opening_place_qtys?.Sum());
+            if (x.opening_place_qtys != null) Assert.Equal(x.opening_qty, x.opening_place_qtys.Sum());
             string F(decimal? v) => v?.ToString("0.###") ?? "-";
             return string.Join(" ", new[] { x.opening_qty, x.stock_in_qty, x.sale_qty, x.adjust_qty }.Concat((x.place_qtys ?? new List<decimal> { }).Select(q => (decimal?)q)).Append(x.theoretical_qty).Select(F))
                 + (id.HasValue ? $" | {string.Join(" ", x.saved_place_qtys!.Select(q => F(q)))} {F(x.saved_actual_qty)}" : "");
         }
 
-        // 期初 入库 销售 差 餐柜 餐库 便柜 结余
-        Assert.Equal("0 20 2 0 18 0 0 18", await Row(20, 20));
+        // 期初 入库 销售 差 餐柜 餐库 便柜 结余；没盘点过的只有结余，不分位置
+        Assert.Equal("0 20 2 0 18", await Row(20, 20));
         Assert.Equal("18 0 2 -1 3 10 2 15", await Row(21, 21));
         // 卖 5：餐柜 3 扣完再扣餐库 2；退的 1 回餐柜
         Assert.Equal("15 0 4 0 1 8 2 11", await Row(22, 22));
-        // 期初分位置：盘点前全在默认位置，盘点后是盘到的数再减掉之后卖的
-        async Task<string> Opening(int day) => string.Join(" ", (await svc.GetSnapshotAsync(new DateTime(2026, 12, day), categoriesCsv: "全部",
-            nowOverride: new DateTime(2026, 12, 23, 21, 0, 0), rangeStart: new DateTime(2026, 12, day))).items.Single(i => i.dish_code == "D1").opening_place_qtys!.Select(q => q.ToString("0.###")));
-        Assert.Equal(new[] { "0 0 0", "18 0 0", "3 10 2", "1 8 2" }, new[] { await Opening(20), await Opening(21), await Opening(22), await Opening(23) });
+        // 期初分位置：盘点前不知道放在哪，盘点后是盘到的数再减掉之后卖的
+        async Task<string> Opening(int day) => string.Join(" ", ((await svc.GetSnapshotAsync(new DateTime(2026, 12, day), categoriesCsv: "全部",
+            nowOverride: new DateTime(2026, 12, 23, 21, 0, 0), rangeStart: new DateTime(2026, 12, day))).items.Single(i => i.dish_code == "D1").opening_place_qtys ?? new()).Select(q => q.ToString("0.###")));
+        Assert.Equal(new[] { "", "", "3 10 2", "1 8 2" }, new[] { await Opening(20), await Opening(21), await Opening(22), await Opening(23) });
         // 美团重新设总数后以美团为准；调低算入库负数，不算销售
         Assert.Equal("11 17 0 0 18 8 2 28", await Row(23, 23));
         Assert.Equal("0 37 8 -1 18 8 2 28", await Row(20, 23));
         // 看盘点单时，结余是盘点之前的，填的数另外给
-        Assert.Equal("18 0 2 0 16 0 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
+        Assert.Equal("18 0 2 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
         // 没设总数的，盘点后也有结余；第一次盘到的算入库
         Assert.Equal("0 12 0 0 12 0 0 12", await Row(21, 21, "D2"));
         Assert.Equal("12 0 9 0 3 0 0 3", await Row(22, 22, "D2"));
@@ -381,7 +381,7 @@ public class MeituanDishStockSortTests
         var second = await svc.SaveStocktakeAsync(2, "另一个人", new MeituanDishStockService.SaveStocktakeRequest { stocktake_date = "2026-12-21", as_of_time = "2026-12-21 22:00:00",
             lines = new() { new() { dish_code = "D1", dish_name = "D1", theoretical_qty = 15, places = At(14, 0, 0) } } });
         Assert.Equal("18 0 2 -1 3 10 2 15 | 14 0 0 14", await Row(21, 21, id: second.id));
-        Assert.Equal("18 0 2 0 16 0 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
+        Assert.Equal("18 0 2 0 16 | 3 10 2 15", await Row(21, 21, id: first.id));
         Assert.Equal("18 0 2 -2 14 0 0 14", await Row(21, 21));
 
         // 增减位置：餐库删掉后，盘在那里的算到默认位置；看以前那张单仍显示餐库这一列
@@ -403,7 +403,7 @@ public class MeituanDishStockSortTests
         Assert.Equal("便柜,前台,冰箱", await Change($"{ids[2]}:便柜,{ids[0]}:前台,0:冰箱", ids[1]));
         Assert.Equal("位置已被别人改过，请重新打开再改", await Change($"{ids[1]}:餐库"));
         Assert.Equal("便柜,前台,冰箱", await Change("")); // 没提到的都留着
-        Assert.Equal("18 0 2 0 16 0 0 0 16 | 2 3 0 10 15", await Row(21, 21, id: first.id));
+        Assert.Equal("18 0 2 0 16 | 2 3 0 10 15", await Row(21, 21, id: first.id));
         Assert.Equal("18 0 2 -2 0 14 0 14", await Row(21, 21));
         var old = await svc.GetSnapshotAsync(new DateTime(2026, 12, 21), stocktakeId: first.id, rangeStart: new DateTime(2026, 12, 21));
         Assert.Equal("便柜,前台,冰箱,餐库*", string.Join(",", old.places.Select(x => x.name + (x.removed ? "*" : ""))));

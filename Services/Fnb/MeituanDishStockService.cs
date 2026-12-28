@@ -69,14 +69,14 @@ namespace SnowmeetApi.Services.Fnb
             /// <summary>按时间段查询时才有。期初 + 入库 − 销售 + 差 = 结余（theoretical_qty）。
             /// 入库是设总数带来的增减（调低为负），销售已减去退菜，差是期内盘点的盈亏</summary>
             public decimal? opening_qty { get; set; }
-            /// <summary>期初分在各位置多少，和返回的 places 一一对应</summary>
+            /// <summary>期初分在各位置多少，和返回的 places 一一对应；期初之前没盘点过的为 null，不知道放在哪</summary>
             public List<decimal>? opening_place_qtys { get; set; }
             public decimal? stock_in_qty { get; set; }
             public decimal? sale_qty { get; set; }
             public decimal? adjust_qty { get; set; }
             /// <summary>结余；之前盘点过的从盘点数接着算。看某张盘点单时是那次盘点之前的</summary>
             public decimal? theoretical_qty { get; set; }
-            /// <summary>结余分在各位置多少，和返回的 places 一一对应；没有结余的为 null</summary>
+            /// <summary>结余分在各位置多少，和返回的 places 一一对应；没有结余、或从没盘点过（不知道放在哪）的为 null</summary>
             public List<decimal>? place_qtys { get; set; }
             public decimal? saved_actual_qty { get; set; }
             /// <summary>所看的盘点单在各位置填的数，和 places 一一对应</summary>
@@ -273,6 +273,8 @@ namespace SnowmeetApi.Services.Fnb
             /// <summary>现在有没有库存数：设过总数或盘点过，且之后没有取消设置</summary>
             public bool Known;
             public bool EverKnown;
+            /// <summary>盘点过没有。没盘点过时 Places 只有合计可用，分在哪个位置是不知道的</summary>
+            public bool Counted, OpeningCounted;
             public decimal Opening, In, Out, Return, SetChange, Sale, Adjust;
             /// <summary>各位置的数量，加起来就是结余；第一个是默认位置</summary>
             public decimal[] Places = Array.Empty<decimal>();
@@ -332,13 +334,14 @@ namespace SnowmeetApi.Services.Fnb
                     // 之前没有库存数的，第一次盘到的和第一次设总数一样算入库，不算盘点差异
                     if (led.Known) adjust = led.Stock - before;
                     else set = led.Stock - before;
-                    led.Known = true;
+                    led.Known = led.Counted = true;
                 }
                 led.EverKnown = true;
                 if (!(x.Time >= periodStart))
                 {
                     led.Opening = led.Stock;
                     led.OpeningPlaces = led.Places.ToArray();
+                    led.OpeningCounted = led.Counted;
                     continue;
                 }
                 led.SetChange += set;
@@ -570,12 +573,12 @@ namespace SnowmeetApi.Services.Fnb
                     out_qty = hasFlow ? led.Out : null,
                     period_return_qty = hasFlow ? led.Return : null,
                     opening_qty = hasFlow ? led.Opening : null,
-                    opening_place_qtys = hasFlow ? led.OpeningPlaces.ToList() : null,
+                    opening_place_qtys = hasFlow && led.OpeningCounted ? led.OpeningPlaces.ToList() : null,
                     stock_in_qty = hasFlow ? led.SetChange : null,
                     sale_qty = hasFlow ? led.Sale : null,
                     adjust_qty = hasFlow ? led.Adjust : null,
                     theoretical_qty = led.Known ? led.Stock : null,
-                    place_qtys = led.Known ? led.Places.ToList() : null,
+                    place_qtys = led.Known && led.Counted ? led.Places.ToList() : null,
                     saved_actual_qty = savedLine?.actual_qty,
                     saved_place_qtys = savedLine?.actual_qty == null ? null : PlacesOf(savedLine, places).ToList(),
                     saved_diff_qty = savedLine?.diff_qty,
