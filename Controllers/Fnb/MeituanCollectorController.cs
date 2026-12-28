@@ -567,7 +567,9 @@ namespace SnowmeetApi.Controllers.Fnb
             int? stocktakeId = null,
             bool refresh = false,
             string? sessionKey = null,
-            string? startDate = null)
+            string? startDate = null,
+            bool draft = false,
+            bool openDraft = false)
         {
             var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
             if (!authorized) return Unauthorized();
@@ -597,12 +599,33 @@ namespace SnowmeetApi.Controllers.Fnb
                     refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近同步数据";
             }
 
-            var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct, rangeStart: rangeStart);
+            var snapshot = await _dishStock.GetSnapshotAsync(targetDate, targetTime, categories, stocktakeId, ct: ct, rangeStart: rangeStart,
+                draftStaffId: draft ? callerStaff?.id : null, openDraft: openDraft);
             snapshot.refresh_warning = refreshWarning;
             // 显示最近一次成功查询美团的时间；明细表只在有扣减时才有新行，不能代表查询时间
             if (_monitor.Current.dish_stock_queried_at is DateTime queriedAt)
                 snapshot.last_sync_at = queriedAt.ToString("yyyy-MM-dd HH:mm:ss");
             return Ok(new ApiResult<MeituanDishStockService.DishStockSnapshotResponse?> { code = 0, message = "", data = snapshot });
+        }
+
+        /// <summary>边盘边存草稿，各人各自的；点「保存盘点」才生效</summary>
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<MeituanDishStockService.SaveDraftResponse?>>> SaveDishStocktakeDraft(
+            [FromBody] MeituanDishStockService.SaveDraftRequest body,
+            string? sessionKey = null)
+        {
+            if (string.IsNullOrWhiteSpace(sessionKey)) return Unauthorized();
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey, "wechat_mini_openid");
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                var saved = await _dishStock.SaveDraftAsync(staff.id, body, ct: HttpContext?.RequestAborted ?? CancellationToken.None);
+                return Ok(new ApiResult<MeituanDishStockService.SaveDraftResponse?> { code = 0, message = "", data = saved });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<MeituanDishStockService.SaveDraftResponse?> { code = 1, message = ex.Message, data = null });
+            }
         }
 
         [HttpPost]

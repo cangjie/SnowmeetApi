@@ -141,6 +141,10 @@ namespace SnowmeetApi.Models
         public decimal? diff_qty { get; set; }
         [MaxLength(255)]
         public string? note { get; set; }
+        /// <summary>这个商品是几点盘的，之后卖的从盘到的数里再扣；为空（旧小程序存的）按整张单的 as_of_time 算</summary>
+        public DateTime? count_time { get; set; }
+        [NotMapped]
+        public DateTime CountedAt => count_time ?? stocktake!.as_of_time;
         public DateTime create_date { get; set; } = DateTime.Now;
         [ForeignKey("stocktake_id")]
         public MeituanDishStocktake? stocktake { get; set; }
@@ -159,6 +163,29 @@ namespace SnowmeetApi.Models
         public decimal qty { get; set; }
         [ForeignKey("line_id")]
         public MeituanDishStocktakeLine? line { get; set; }
+    }
+
+    /// <summary>还没保存生效的盘点草稿：每人每天每张盘点单一条，保存后删掉</summary>
+    [Table("meituan_dish_stocktake_draft")]
+    public class MeituanDishStocktakeDraft
+    {
+        [Key]
+        public int id { get; set; }
+        public int staff_id { get; set; }
+        public DateTime stocktake_date { get; set; }
+        /// <summary>在哪张已保存的盘点单上接着改；0 是还没保存过的新盘点</summary>
+        public int stocktake_id { get; set; }
+        /// <summary>第一个商品的盘点时间，保存成新盘点单时用它</summary>
+        public DateTime as_of_time { get; set; }
+        [MaxLength(200)]
+        public string categories { get; set; } = "";
+        /// <summary>没改过备注为 null</summary>
+        [MaxLength(500)]
+        public string? remark { get; set; }
+        /// <summary>各商品填的数和盘点时间，List&lt;StocktakeDraftItem&gt;</summary>
+        public string items_json { get; set; } = "[]";
+        public DateTime create_date { get; set; } = DateTime.Now;
+        public DateTime update_date { get; set; } = DateTime.Now;
     }
 
     /// <summary>盘点异常记录：保存盘点时总数的实际值和理论值对不上的商品，一个商品一条</summary>
@@ -225,8 +252,20 @@ namespace SnowmeetApi.Models
         public DateTime update_date { get; set; } = DateTime.Now;
     }
 
+    // 盘点页「调整排序」：通用的一套，全店共用
     [Table("meituan_dish_stock_sort")]
-    public class MeituanDishStockSort
+    public class MeituanDishStockSort : MeituanDishSortRow
+    {
+    }
+
+    // 各存放位置自己的一套，没设过的位置用通用的
+    [Table("meituan_dish_place_sort")]
+    public class MeituanDishPlaceSort : MeituanDishSortRow
+    {
+        public int place_id { get; set; }
+    }
+
+    public abstract class MeituanDishSortRow
     {
         [Key]
         public int id { get; set; }

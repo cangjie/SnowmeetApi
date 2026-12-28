@@ -71,6 +71,36 @@ public class MeituanDishStockSortTests
     }
 
     [Fact]
+    public async Task SaveSort_EachPlaceKeepsItsOwnOrder()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        var now = DateTime.Today.AddHours(10);
+        foreach (var code in new[] { "D1", "D2", "D3" })
+            db.meituanDishOutStockOp.Add(new MeituanDishOutStockOp { dish_code = code, dish_name = code, dish_tag = "", category_name = "饮料", plan_type = "按总数设置", set_qty = 10, op_time = now, captured_at = now });
+        db.meituanDishPlace.AddRange(new MeituanDishPlace { id = 1, name = "餐柜", sort_order = 1 }, new MeituanDishPlace { id = 2, name = "餐库", sort_order = 2 }, new MeituanDishPlace { id = 3, name = "旧柜", sort_order = 3, valid = 0 });
+        await db.SaveChangesAsync();
+        var svc = new MeituanDishStockService(db);
+        Task<int> Save(int place, params string[] codes) => svc.SaveSortAsync(10, "店长", new MeituanDishStockService.SaveDishSortRequest
+        {
+            place_id = place,
+            items = codes.Select((c, i) => new MeituanDishStockService.SaveDishSortItem { dish_code = c, sort_order = i + 1 }).ToList()
+        });
+        async Task<string> Show() => string.Join(" ", (await svc.GetSnapshotAsync(DateTime.Today, null, "饮料")).items
+            .Select(x => $"{x.dish_code}:{x.sort_order}/{string.Join(",", x.place_sorts.OrderBy(p => p.Key).Select(p => $"{p.Key}={p.Value}"))}"));
+
+        await Save(0, "D1", "D2", "D3");
+        await Save(1, "D3", "D1", "D2");
+        await Save(2, "D2", "D3", "D1");
+        Assert.Equal("D1:1/1=2,2=3 D2:2/1=3,2=1 D3:3/1=1,2=2", await Show());
+        // 改一套不影响别的；没提交的接在后面
+        await Save(1, "D2");
+        await Save(0, "D3", "D2", "D1");
+        Assert.Equal("D3:1/1=2,2=2 D2:2/1=1,2=1 D1:3/1=3,2=3", await Show());
+        await Assert.ThrowsAsync<ArgumentException>(() => Save(3, "D1"));
+    }
+
+    [Fact]
     public async Task SaveSort_SubsetSubmission_RenormalizesWithoutDuplicateSortOrder()
     {
         var (db, conn) = CreateDb();
@@ -411,6 +441,73 @@ public class MeituanDishStockSortTests
         var hist = await svc.GetDishHistoryAsync("D1", days: 0);
         Assert.Equal(28m, hist.current_stock);
         Assert.Equal(new[] { "28", "30", "10", "9", "14", "15", "16", "18", "20" }, hist.events.Select(e => e.stock_after?.ToString("0.###")).ToArray());
+    }
+
+    [Fact]
+    public async Task Stocktake_EachDishKeepsItsOwnCountTime_AndDraftsArePerStaff()
+    {
+        var (db, conn) = CreateDb();
+        await using var _ = conn;
+        // A 12:05 盘、12:30 又卖 1；B 13:00 盘、12:30 卖过 2；C 是酒水
+        var wine = Set("2026-12-21 09:00:00", 6, "C"); wine.category_name = "酒水";
+        db.meituanDishOutStockOp.AddRange(Set("2026-12-21 09:00:00", 10, "A"), Set("2026-12-21 09:00:00", 8, "B"), wine);
+        db.meituanDishOutStockDelta.AddRange(Delta("2026-12-21 12:30:00", 1, 0, "A"), Delta("2026-12-21 12:30:00", 2, 0, "B"));
+        db.meituanDishPlace.AddRange(new MeituanDishPlace { name = "餐柜", sort_order = 1 }, new MeituanDishPlace { name = "餐库", sort_order = 2 });
+        await db.SaveChangesAsync();
+        var ids = db.meituanDishPlace.OrderBy(x => x.sort_order).Select(x => x.id).ToArray();
+        var svc = new MeituanDishStockService(db) { AllowPastStocktake = () => true };
+        var day = new DateTime(2026, 12, 21);
+        DateTime At(string t) => day.Add(TimeSpan.Parse(t));
+        List<MeituanDishStockService.PlaceQty> Q(params decimal[] q) => q.Select((v, i) => new MeituanDishStockService.PlaceQty { place_id = ids[i], qty = v }).ToList();
+        Task<MeituanDishStockService.SaveDraftResponse> Draft(string time, int sheet, int staff, params MeituanDishStockService.SaveDraftItemInput[] items) =>
+            svc.SaveDraftAsync(staff, new() { stocktake_date = "2026-12-21", stocktake_id = sheet, categories = "饮料", items = items.ToList() }, At(time));
+        MeituanDishStockService.SaveDraftItemInput In(string code, double? age, params decimal[] q) => new() { dish_code = code, dish_tag = "", category_name = code == "C" ? "酒水" : "饮料", qtys = Q(q), age_seconds = age };
+        Task<MeituanDishStockService.DishStockSnapshotResponse> Snap(string time, int? sheet = null, int staff = 1, bool open = false) =>
+            svc.GetSnapshotAsync(day, categoriesCsv: "全部", stocktakeId: sheet, nowOverride: At(time), rangeStart: day, draftStaffId: staff, openDraft: open);
+        string Rows(IEnumerable<MeituanDishStockService.DishStockSnapshotItem> items) => string.Join(" ", items.OrderBy(x => x.dish_code)
+            .Select(x => $"{x.dish_code}:卖{x.sale_qty:0.#}剩{x.theoretical_qty:0.#}{(x.count_time == null ? "" : "@" + x.count_time[11..16])}"));
+
+        // 没网晚传了 60 秒，盘点时间仍是填的那一刻
+        var first = await Draft("12:06:00", 0, 1, In("A", 60, 7, 3));
+        Assert.Equal(("A:卖0剩10@12:05", "2026-12-21 12:05:00"), (Rows(first.items), first.draft!.as_of_time));
+        // 13:00 回来：A 停在 12:05，没盘的 B 是现在的
+        db.ChangeTracker.Clear();
+        var back = await Snap("13:00:00", open: true);
+        Assert.Equal(("A:卖0剩10@12:05 B:卖2剩6", "饮料"), (Rows(back.items), back.categories));
+        Assert.Equal("7+3", string.Join("+", back.draft!.items.Single().qtys.Select(x => $"{x.qty:0.#}")));
+        // 只点「无误」、数没变，盘点时间不动；重新填了数就改成现在的
+        var a = In("A", null, 7, 3); a.confirmed = true;
+        Assert.Equal("A:卖0剩10@12:05 B:卖2剩6@13:00 C:卖0剩6@13:00", Rows((await Draft("13:00:00", 0, 1, a, In("B", 0, 5), In("C", 0, 6))).items));
+        // 各看各的
+        Assert.Null((await Snap("13:00:00", staff: 2)).draft);
+        await Draft("13:00:00", 0, 2, In("B", 0, 1));
+        Assert.Equal(3, (await Snap("13:01:00")).draft!.items.Count);
+        Assert.Equal("A:卖1剩9@13:01", Rows((await Draft("13:01:00", 0, 3, In("A", 0, 9))).items));
+        // 草稿不影响库存
+        Assert.Equal("A:卖1剩9 B:卖2剩6 C:卖0剩6", Rows((await Snap("13:01:00", staff: 9)).items));
+
+        // 只保存饮料：每个商品记自己的盘点时间，A 之后卖的 1 从盘到的数里再扣；酒水草稿接着记在这张单下
+        MeituanDishStockService.SaveStocktakeLineInput Line(string code, decimal theo, string time, params decimal[] q) => new() { dish_code = code, dish_name = code, category_name = "饮料", theoretical_qty = theo, count_time = "2026-12-21 " + time, places = Q(q) };
+        db.ChangeTracker.Clear();
+        var saved = await svc.SaveStocktakeAsync(1, "店员", new() { stocktake_date = "2026-12-21", as_of_time = "2026-12-21 12:05:00", categories = "饮料", draft_stocktake_id = 0,
+            lines = new() { Line("A", 10, "12:05:00", 7, 3), Line("B", 6, "13:00:00", 5, 0) } });
+        Assert.Equal((2, 1), (saved.total_items, saved.diff_items));
+        db.ChangeTracker.Clear();
+        var after = await Snap("14:00:00", staff: 9);
+        Assert.Equal("A:卖1剩9 B:卖2剩5 C:卖0剩6", Rows(after.items));
+        Assert.Equal(new decimal[] { 6, 3 }, after.items.Single(x => x.dish_code == "A").place_qtys!);
+        Assert.Equal((0m, -1m), (after.items.Single(x => x.dish_code == "A").adjust_qty, after.items.Single(x => x.dish_code == "B").adjust_qty));
+        // 重新进来接着这张单盘酒水；看这张单时每个商品停在各自盘点的时刻
+        var again = await Snap("14:00:00", open: true);
+        Assert.Equal((saved.id, "C"), (again.selected_stocktake!.id, again.draft!.items.Single().dish_code));
+        Assert.Equal("A:卖0剩10@12:05 B:卖2剩6@13:00 C:卖0剩6@13:00", Rows((await Snap("14:00:00", saved.id)).items));
+        Assert.Equal("12:05:00", (await svc.GetDishHistoryAsync("A", days: 0)).events.Single(e => e.event_type == "stocktake").event_time[11..]);
+        // 清空、以前日期的不再恢复
+        await svc.SaveDraftAsync(1, new() { stocktake_date = "2026-12-21", stocktake_id = saved.id, clear = true }, At("14:00:00"));
+        Assert.Equal(0, db.meituanDishStocktakeDraft.Count(x => x.staff_id == 1));
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.SaveDraftAsync(2, new() { stocktake_date = "2026-12-21", items = new() { In("B", 0, 2) } }, day.AddDays(1).AddHours(7)));
+        await svc.SaveDraftAsync(2, new() { stocktake_date = "2026-12-22", items = new() { In("B", 0, 2) } }, day.AddDays(1).AddHours(7));
+        Assert.Equal(1, db.meituanDishStocktakeDraft.Count(x => x.staff_id == 2));
     }
 
     [Fact]
