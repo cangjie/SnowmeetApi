@@ -25,6 +25,31 @@ namespace SnowmeetApi.Tests
         Assert.True((title ?? "").Length <= 20);
     }
 
+    [Theory]
+    [InlineData("【万龙】全雪区日场1天雪票", "万龙日场1天自带板雪票")]
+    [InlineData("【万龙】全雪区日场1.5天雪票", "万龙日场1.5天自带板雪票")]
+    [InlineData("【万龙】全雪区日场2天雪票", "万龙日场2天自带板雪票")]
+    [InlineData("【万龙】节假日全雪区日场1天雪票", "万龙日场1天自带板雪票")]
+    [InlineData("【万龙】节假日全雪区日场1.5天雪票", "万龙日场1.5天自带板雪票")]
+    [InlineData("【万龙】节假日全雪区日场2天雪票", "万龙日场2天自带板雪票")]
+    // 下面几种改之前就是对的，保持原样
+    [InlineData("【万龙】全雪区日场4小时雪票", "万龙日场4小时自带板雪票")]
+    [InlineData("【万龙】节假日全雪区日场6小时雪票", "万龙日场6小时自带板雪票")]
+    [InlineData("【万龙】夜场-自带板雪票", "万龙夜场自带板雪票")]
+    [InlineData("【万龙】节假日全雪区夜场自带板雪票", "万龙夜场自带板雪票")]
+    [InlineData("【万龙】全雪区下午场+夜场滑雪票", "万龙夜场自带板雪票")]
+    [InlineData("【万龙】节假日云龙通(云顶+万龙通滑)日场1天自带板雪票（万龙取票）", "云龙通1天自带板雪票（万龙取票）")]
+    // 含雪具的票不能写成自带板；认不出的票用全名，最多 20 字
+    [InlineData("【万龙】全雪区日场1天雪票(含雪具)-11.6", "万龙全雪区日场1天雪票(含雪具)-11.")]
+    [InlineData("【万龙】早场雪票", "万龙早场雪票")]
+    [InlineData(null, "")]
+    public void 万龙的通知票名(string? name, string expected)
+    {
+        string title = SkipassSaleRules.WanlongNotifyTitle(name);
+        Assert.Equal(expected, title);
+        Assert.True(title.Length <= 20);
+    }
+
         // ---------- 谁算在职店员（看进货价、代别人操作票用；订票本身不再限制） ----------
 
         [Fact]

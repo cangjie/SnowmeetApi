@@ -2106,31 +2106,7 @@ namespace SnowmeetApi.Controllers
             switch(skiPass.resort)
             {
                 case "万龙":
-                    if (skiPass.product_name.IndexOf("夜场") >= 0)
-                    {
-                        title = "万龙夜场自带板雪票";
-                    }
-                    else if (skiPass.product_name.IndexOf("4小时") >= 0)
-                    {
-                        title = "万龙日场4小时自带板雪票";
-                    }
-                    else if (skiPass.product_name.IndexOf("6小时") >= 0)
-                    {
-                        title = "万龙日场6小时自带板雪票";
-                    }
-                    else if (skiPass.product_name.IndexOf("万龙日场1天自带板雪票") >= 0)
-                    {
-                        title = "万龙日场1天自带板雪票";
-                    }
-                    else if (skiPass.product_name.IndexOf("万龙日场1.5天自带板雪票") >= 0)
-                    {
-                        title = "万龙日场1.5天自带板雪票";
-                    }
-                    else if (skiPass.product_name.IndexOf("万龙日场2天自带板雪票") >= 0)
-                    {
-                        title = "万龙日场2天自带板雪票";
-                    }
-                    title = SkipassSaleRules.YunlongtongNotifyTitle(skiPass.product_name) ?? title;
+                    title = SkipassSaleRules.WanlongNotifyTitle(skiPass.product_name);
                     cardNo = skiPass.card_no;
                     break;
                 case "南山":

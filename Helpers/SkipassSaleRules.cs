@@ -56,6 +56,24 @@ namespace SnowmeetApi.Helpers
             return "云龙通" + days.Value + "自带板雪票（万龙取票）";
         }
 
+        // 万龙的出码通知票名。「【万龙】全雪区日场1天雪票」「【万龙】节假日全雪区日场1.5天雪票」→「万龙日场1.5天自带板雪票」。
+        // 天数按票名里的数字取，不再比对整段固定文字：商品改过名，比对不上时顾客收到的票名是空的（2026-12-29）。
+        // 认不出的票用商品全名，超过微信模板 20 字上限就截断，不留空。
+        public static string WanlongNotifyTitle(string? productName)
+        {
+            string? yunlongtong = YunlongtongNotifyTitle(productName);
+            if (yunlongtong != null) return yunlongtong;
+            string name = productName ?? "";
+            if (name.Contains("夜场")) return "万龙夜场自带板雪票";
+            if (name.Contains("4小时")) return "万龙日场4小时自带板雪票";
+            if (name.Contains("6小时")) return "万龙日场6小时自带板雪票";
+            Match days = Regex.Match(name, @"\d+(?:\.\d+)?天");
+            bool withGear = Regex.IsMatch(name, "(?<!不)含");
+            if (days.Success && !withGear) return "万龙日场" + days.Value + "自带板雪票";
+            string full = NotifyTitle(name);
+            return full.Length > 20 ? full.Substring(0, 20) : full;
+        }
+
         // 门市价缺失时沿用的加价（与旧同步逻辑的默认值一致）
         public const double DEFAULT_MARGIN = 20;
 
