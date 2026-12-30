@@ -708,6 +708,65 @@ namespace SnowmeetApi.Controllers.Fnb
             }
         }
 
+        /// <summary>一个商品到某个时刻，各到期日还剩多少，以及每次入库登记了什么。at 不填就是现在</summary>
+        [HttpGet]
+        public async Task<ActionResult<ApiResult<MeituanDishStockService.DishExpiryDetail?>>> DishExpiry(
+            string? dishCode = null, string? dishTag = null, string? at = null, string? sessionKey = null)
+        {
+            var (authorized, _) = await AuthorizedStaffContext(sessionKey);
+            if (!authorized) return Unauthorized();
+            try
+            {
+                var res = await _dishStock.GetDishExpiryAsync(dishCode, dishTag, DateTime.TryParse(at?.Trim(), out var t) ? t : null,
+                    ct: HttpContext?.RequestAborted ?? CancellationToken.None);
+                return Ok(new ApiResult<MeituanDishStockService.DishExpiryDetail?> { code = 0, message = "", data = res });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<MeituanDishStockService.DishExpiryDetail?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> SaveDishBatches(
+            [FromBody] MeituanDishStockService.SaveDishBatchesRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                await _dishStock.SaveBatchesAsync(staff.id, staff.name ?? "", body, ct: ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved = 1 } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> SaveDishSettings(
+            [FromBody] MeituanDishStockService.SaveDishSettingsRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                await _dishStock.SaveSettingsAsync(staff.id, staff.name ?? "", body, ct: ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved = 1 } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
         [HttpPost]
         public async Task<ActionResult<ApiResult<object?>>> SaveDishPlaces(
             [FromBody] MeituanDishStockService.SaveDishPlacesRequest body,

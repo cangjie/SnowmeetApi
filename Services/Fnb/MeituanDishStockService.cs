@@ -11,7 +11,7 @@ using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Services.Fnb
 {
-    public sealed class MeituanDishStockService
+    public sealed partial class MeituanDishStockService
     {
         readonly ApplicationDBContext _db;
 
@@ -93,8 +93,14 @@ namespace SnowmeetApi.Services.Fnb
             public string? count_time { get; set; }
             /// <summary>单瓶容量（毫升），没设为 null</summary>
             public int? bottle_ml { get; set; }
-            /// <summary>整件数量（一件多少瓶），没设为 null</summary>
+            /// <summary>只给旧小程序用，新的看 pack_sizes</summary>
             public int? bottles_per_case { get; set; }
+            /// <summary>人工填的商品名，不同商品可以一样；没设为 null</summary>
+            public string? product_name { get; set; }
+            /// <summary>每件多少瓶，可以有几种，从小到大</summary>
+            public List<int> pack_sizes { get; set; } = new();
+            /// <summary>各到期日还剩多少，合计等于 theoretical_qty。开关没开、没有结余时为 null</summary>
+            public DishExpiryView? expiry { get; set; }
         }
 
         public sealed class DishPlace
@@ -241,6 +247,10 @@ namespace SnowmeetApi.Services.Fnb
             public StocktakeBrief? selected_stocktake { get; set; }
             public List<StocktakeBrief> day_stocktakes { get; set; } = new();
             public List<DishPlace> places { get; set; } = new();
+            /// <summary>到期日功能有没有打开，没打开时小程序不显示任何到期日相关的内容</summary>
+            public bool expiry_on { get; set; }
+            /// <summary>全店用过的商品名，去重</summary>
+            public List<string> product_names { get; set; } = new();
             public List<DishStockSnapshotItem> items { get; set; } = new();
         }
 
@@ -369,10 +379,11 @@ namespace SnowmeetApi.Services.Fnb
 
         // 盘点填的数接着往后算，直到美团那边重新设总数。只有知道库存数的时候扣减才算数。
         // 取消设置后再设总数，和取消前最后的库存比，不把整个总数都算成入库。
-        // periodStart 为空时只推库存，不分期内期外
+        // periodStart 为空时只推库存，不分期内期外。steps 给了就把每一步变动记进去，推算到期日用
         static StockLedger BuildLedger(
             IEnumerable<MeituanDishOutStockOp> ops, IEnumerable<MeituanDishOutStockDelta> deltas,
-            IEnumerable<MeituanDishStocktakeLine> counts, List<DishPlace> places, DateTime? periodStart, DateTime end)
+            IEnumerable<MeituanDishStocktakeLine> counts, List<DishPlace> places, DateTime? periodStart, DateTime end,
+            List<StockStep>? steps = null)
         {
             var timeline = ops.Where(o => o.op_time <= end)
                 .Select(o => (Time: o.op_time, Order: 0, Id: o.id, Raw: (object)o))
@@ -410,6 +421,7 @@ namespace SnowmeetApi.Services.Fnb
                     led.Known = led.Counted = true;
                 }
                 led.EverKnown = true;
+                steps?.Add(new StockStep(x.Time, x.Raw, set, sold, ret, adjust));
                 if (!(x.Time >= periodStart))
                 {
                     led.Opening = led.Stock;
@@ -604,6 +616,7 @@ namespace SnowmeetApi.Services.Fnb
                 .GroupBy(x => (x.dish_code.Trim(), (x.dish_tag ?? "").Trim()))
                 .ToDictionary(g => g.Key, g => g.ToList());
 
+            var expiry = await LoadExpiryAsync(ct); // 开关没开时是 null，后面都不算
             DateTime prevEnd = date.AddHours(BizStartHour);
             DateTime prevStart = prevEnd.AddDays(-1);
             var items = new List<DishStockSnapshotItem>();
@@ -649,7 +662,8 @@ namespace SnowmeetApi.Services.Fnb
                     : new List<MeituanDishOutStockDelta>();
 
                 var counts = countsByKey[key].Where(c => c.CountedAt < end || (c.CountedAt == end && (selectedId == 0 || c.stocktake_id < selectedId)));
-                var led = BuildLedger(opList, all ?? new(), counts, places, periodStart, end);
+                var steps = expiry == null ? null : new List<StockStep>();
+                var led = BuildLedger(opList, all ?? new(), counts, places, periodStart, end, steps);
                 bool hasFlow = periodStart.HasValue && led.EverKnown;
 
                 items.Add(new DishStockSnapshotItem
@@ -681,7 +695,8 @@ namespace SnowmeetApi.Services.Fnb
                     saved_place_qtys = savedLine?.actual_qty == null ? null : PlacesOf(savedLine, places).ToList(),
                     saved_diff_qty = savedLine?.diff_qty,
                     saved_note = savedLine?.note,
-                    count_time = countTime?.ToString("yyyy-MM-dd HH:mm:ss")
+                    count_time = countTime?.ToString("yyyy-MM-dd HH:mm:ss"),
+                    expiry = steps != null && led.Known ? expiry!.ViewOf(key.Code, key.Tag, steps, end) : null
                 });
             }
 
@@ -707,9 +722,14 @@ namespace SnowmeetApi.Services.Fnb
 
             var specs = (await _db.meituanDishSpec.AsNoTracking().ToListAsync(ct))
                 .ToDictionary(x => (x.dish_code, x.dish_tag));
+            var packs = (await _db.meituanDishProduct.AsNoTracking().Where(x => x.valid == 1).ToListAsync(ct))
+                .ToLookup(x => (x.dish_code, x.dish_tag));
             foreach (var it in items)
             {
-                if (!specs.TryGetValue((it.dish_code, it.dish_tag), out var spec)) continue;
+                var spec = specs.GetValueOrDefault((it.dish_code, it.dish_tag));
+                it.pack_sizes = PackSizesOf(packs[(it.dish_code, it.dish_tag)], spec);
+                if (spec == null) continue;
+                it.product_name = spec.product_name;
                 it.bottle_ml = spec.bottle_ml;
                 it.bottles_per_case = spec.bottles_per_case;
             }
@@ -753,6 +773,8 @@ namespace SnowmeetApi.Services.Fnb
                 selected_stocktake = selected != null ? ToBrief(selected) : null,
                 day_stocktakes = dayStocktakes.Select(ToBrief).ToList(),
                 places = places,
+                expiry_on = expiry != null,
+                product_names = specs.Values.Select(x => x.product_name).OfType<string>().Distinct().OrderBy(x => x, StringComparer.Ordinal).ToList(),
                 draft = ToView(draft),
                 items = items
             };
@@ -1216,7 +1238,7 @@ namespace SnowmeetApi.Services.Fnb
             return ordered.Select(x => new DishPlace { id = x.id, name = x.name }).ToList();
         }
 
-        /// <summary>设置一个菜的规格；某一项留空表示不设，两项都空就删掉规格</summary>
+        /// <summary>旧小程序的「设置规格」，新的用 SaveSettingsAsync。两项都空就删掉规格，但设过商品名的只清这两项</summary>
         public async Task SaveSpecAsync(int staffId, string staffName, SaveDishSpecRequest body, CancellationToken ct = default)
         {
             string code = (body?.dish_code ?? "").Trim(), tag = (body?.dish_tag ?? "").Trim();
@@ -1225,7 +1247,7 @@ namespace SnowmeetApi.Services.Fnb
             if (body.bottles_per_case is < 1 or > 9999) throw new ArgumentException("整件数量要在 1 到 9999 瓶之间");
 
             var row = await _db.meituanDishSpec.AsTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct);
-            if (body.bottle_ml == null && body.bottles_per_case == null)
+            if (body.bottle_ml == null && body.bottles_per_case == null && row?.product_name == null)
             {
                 if (row != null) _db.meituanDishSpec.Remove(row);
             }
@@ -1259,8 +1281,38 @@ namespace SnowmeetApi.Services.Fnb
             if (submitted.Count == 0)
                 throw new ArgumentException("没有要保存的简称", nameof(body));
 
+            await SaveSettingsLock.WaitAsync(ct);
+            try
+            {
+                await ApplyShortNamesAsync(staffId, staffName, submitted, ct);
+                await _db.SaveChangesAsync(ct);
+            }
+            finally
+            {
+                SaveSettingsLock.Release();
+            }
+            return submitted.Count;
+        }
+
+        // 查重名用，同一时刻只让一个人存
+        static readonly SemaphoreSlim SaveSettingsLock = new(1, 1);
+
+        /// <summary>简称和商品一对一，重名就报错。把提交的和库里的放在一起比，所以两个商品可以在同一次里互换简称。这里不提交</summary>
+        async Task ApplyShortNamesAsync(int staffId, string staffName, Dictionary<(string code, string tag), string> submitted, CancellationToken ct)
+        {
             var existing = (await _db.meituanDishShortName.AsTracking().ToListAsync(ct))
                 .ToDictionary(x => (x.dish_code, x.dish_tag));
+            var owners = existing.Where(x => !submitted.ContainsKey(x.Key)).Select(x => (x.Key, Name: x.Value.short_name))
+                .Concat(submitted.Where(x => x.Value.Length > 0).Select(x => (x.Key, Name: x.Value)))
+                .ToLookup(x => x.Name, x => x.Key, StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, name) in submitted)
+            {
+                // 没改的不查，不然别的几项也存不了
+                if (name.Length == 0 || existing.GetValueOrDefault(key)?.short_name == name) continue;
+                var other = owners[name].Where(x => x != key).Cast<(string code, string tag)?>().FirstOrDefault();
+                if (other.HasValue)
+                    throw new ArgumentException($"简称「{name}」已经给「{await DishNameAsync(other.Value.code, other.Value.tag, ct)}」用了，换一个");
+            }
             foreach (var (key, name) in submitted)
             {
                 existing.TryGetValue(key, out var row);
@@ -1279,8 +1331,92 @@ namespace SnowmeetApi.Services.Fnb
                 row.updated_staff_name = (staffName ?? "").Trim();
                 row.update_date = DateTime.Now;
             }
-            await _db.SaveChangesAsync(ct);
-            return submitted.Count;
+        }
+
+        async Task<string> DishNameAsync(string code, string tag, CancellationToken ct)
+        {
+            string? name = await _db.meituanDishOutStockOp.AsNoTracking().Where(x => x.dish_code == code && x.dish_tag == tag)
+                    .OrderByDescending(x => x.op_time).Select(x => x.dish_name).FirstOrDefaultAsync(ct)
+                ?? await _db.meituanDishOutStockDelta.AsNoTracking().Where(x => x.dish_code == code && x.dish_tag == tag)
+                    .OrderByDescending(x => x.window_start).Select(x => x.dish_name).FirstOrDefaultAsync(ct);
+            return string.IsNullOrWhiteSpace(name) ? code : name.Trim();
+        }
+
+        // 旧小程序只存在 meituan_dish_spec 里的那种也算上
+        static List<int> PackSizesOf(IEnumerable<MeituanDishProduct> products, MeituanDishSpec? spec) =>
+            products.Select(x => x.units_per_pack).Append(spec?.bottles_per_case).OfType<int>().Distinct().OrderBy(x => x).ToList();
+
+        public sealed class SaveDishSettingsRequest
+        {
+            public string dish_code { get; set; } = "";
+            public string? dish_tag { get; set; }
+            public string? short_name { get; set; }
+            public string? product_name { get; set; }
+            public int? bottle_ml { get; set; }
+            public List<int> pack_sizes { get; set; } = new();
+        }
+
+        /// <summary>一个商品的简称、商品名、单瓶容量、每件数量一起存，空的就是去掉。已登记的到期日不受影响</summary>
+        public async Task SaveSettingsAsync(int staffId, string staffName, SaveDishSettingsRequest body, CancellationToken ct = default)
+        {
+            string code = (body?.dish_code ?? "").Trim(), tag = (body?.dish_tag ?? "").Trim();
+            if (code.Length == 0) throw new ArgumentException("没有选商品");
+            string shortName = (body!.short_name ?? "").Trim(), productName = (body.product_name ?? "").Trim();
+            var sizes = body.pack_sizes ?? new();
+            if (shortName.Length > 20) throw new ArgumentException("简称最多 20 个字");
+            if (productName.Length > 30) throw new ArgumentException("商品名最多 30 个字");
+            if (body.bottle_ml is < 1 or > 99999) throw new ArgumentException("规格要在 1 到 99999 毫升之间");
+            if (sizes.Any(x => x is < 1 or > 9999)) throw new ArgumentException("每件数量要在 1 到 9999 之间");
+            if (sizes.GroupBy(x => x).FirstOrDefault(g => g.Count() > 1) is { } same) throw new ArgumentException($"每件数量 {same.Key} 重复了");
+            if (sizes.Count > 20) throw new ArgumentException("每件数量最多 20 种");
+
+            await SaveSettingsLock.WaitAsync(ct);
+            try
+            {
+                await ApplyShortNamesAsync(staffId, staffName, new() { [(code, tag)] = shortName }, ct);
+                var spec = await _db.meituanDishSpec.AsTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct);
+                if (productName.Length == 0 && body.bottle_ml == null && sizes.Count == 0)
+                {
+                    if (spec != null) _db.meituanDishSpec.Remove(spec);
+                }
+                else
+                {
+                    if (spec == null) _db.meituanDishSpec.Add(spec = new MeituanDishSpec { dish_code = code, dish_tag = tag });
+                    spec.product_name = productName.Length == 0 ? null : productName;
+                    spec.bottle_ml = body.bottle_ml;
+                    spec.bottles_per_case = sizes.Count == 0 ? null : sizes.Min();
+                    spec.updated_staff_id = staffId;
+                    spec.updated_staff_name = (staffName ?? "").Trim();
+                    spec.update_date = DateTime.Now;
+                }
+                var rows = await _db.meituanDishProduct.AsTracking().Where(x => x.dish_code == code && x.dish_tag == tag && x.valid == 1).ToListAsync(ct);
+                foreach (var row in rows.Where(x => x.units_per_pack is not int n || !sizes.Contains(n)))
+                {
+                    row.valid = 0;
+                    row.updated_staff_id = staffId;
+                    row.updated_staff_name = (staffName ?? "").Trim();
+                    row.update_date = DateTime.Now;
+                }
+                await AddPackSizesAsync(staffId, staffName, code, tag, sizes.Where(n => rows.All(x => x.units_per_pack != n)), ct);
+                await _db.SaveChangesAsync(ct);
+            }
+            finally
+            {
+                SaveSettingsLock.Release();
+            }
+        }
+
+        // 只加进来，不提交
+        async Task AddPackSizesAsync(int staffId, string staffName, string code, string tag, IEnumerable<int> sizes, CancellationToken ct)
+        {
+            var list = sizes.ToList();
+            if (list.Count == 0) return;
+            string name = await DishNameAsync(code, tag, ct);
+            if (name.Length > 30) name = name[..30];
+            _db.meituanDishProduct.AddRange(list.Select(n => new MeituanDishProduct
+            {
+                dish_code = code, dish_tag = tag, name = name, units_per_pack = n, updated_staff_id = staffId, updated_staff_name = (staffName ?? "").Trim()
+            }));
         }
 
         public async Task<List<StocktakeBrief>> GetStocktakeHistoryAsync(
@@ -1315,6 +1451,9 @@ namespace SnowmeetApi.Services.Fnb
             public string dish_name { get; set; } = "";
             public string dish_tag { get; set; } = "";
             public string? short_name { get; set; }
+            /// <summary>现在设的商品名和单瓶容量，没设为 null</summary>
+            public string? product_name { get; set; }
+            public int? bottle_ml { get; set; }
             public string as_of_time { get; set; } = "";
             public string staff_name { get; set; } = "";
             public decimal theoretical_qty { get; set; }
@@ -1338,6 +1477,7 @@ namespace SnowmeetApi.Services.Fnb
                 .ToDictionary(x => (x.dish_code, x.dish_tag), x => x.short_name);
             var order = (await _db.meituanDishPlace.AsNoTracking().Where(x => x.valid == 1).ToListAsync(ct))
                 .ToDictionary(x => x.id, x => x.sort_order);
+            var specs = (await _db.meituanDishSpec.AsNoTracking().ToListAsync(ct)).ToDictionary(x => (x.dish_code, x.dish_tag));
             return rows.Select(x => new StocktakeDiffItem
             {
                 id = x.id,
@@ -1346,6 +1486,8 @@ namespace SnowmeetApi.Services.Fnb
                 dish_name = x.dish_name,
                 dish_tag = x.dish_tag,
                 short_name = shortNames.GetValueOrDefault((x.dish_code, x.dish_tag)),
+                product_name = specs.GetValueOrDefault((x.dish_code, x.dish_tag))?.product_name,
+                bottle_ml = specs.GetValueOrDefault((x.dish_code, x.dish_tag))?.bottle_ml,
                 as_of_time = x.as_of_time.ToString("yyyy-MM-dd HH:mm:ss"),
                 staff_name = x.staff_name,
                 theoretical_qty = x.theoretical_qty,

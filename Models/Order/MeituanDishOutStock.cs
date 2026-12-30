@@ -280,7 +280,8 @@ namespace SnowmeetApi.Models
         public DateTime update_date { get; set; } = DateTime.Now;
     }
 
-    // 盘点页「设置规格」：单瓶容量和整件数量，两项都可以不填
+    // 盘点页「商品设置」：商品名、单瓶容量，都可以不填。每件数量可以有几种，在 meituan_dish_product；
+    // bottles_per_case 只给旧小程序用，新的保存时写最小的那种
     [Table("meituan_dish_spec")]
     public class MeituanDishSpec
     {
@@ -290,6 +291,9 @@ namespace SnowmeetApi.Models
         public string dish_code { get; set; } = "";
         [MaxLength(128)]
         public string dish_tag { get; set; } = "";
+        // 人工填的，不同商品可以一样，相当于标签
+        [MaxLength(30)]
+        public string? product_name { get; set; }
         public int? bottle_ml { get; set; }
         public int? bottles_per_case { get; set; }
         public int? updated_staff_id { get; set; }
@@ -312,6 +316,62 @@ namespace SnowmeetApi.Models
         public int? updated_staff_id { get; set; }
         [MaxLength(64)]
         public string? updated_staff_name { get; set; }
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
+
+    // 一个盘点商品的每件数量（units_per_pack），一种一行，去掉的 valid 置 0。
+    // name 是必填列，写美团菜名，不是「商品名」；bottle_ml、sort_order 不再用，容量看 MeituanDishSpec
+    [Table("meituan_dish_product")]
+    public class MeituanDishProduct
+    {
+        [Key]
+        public int id { get; set; }
+        [MaxLength(64)]
+        public string dish_code { get; set; } = "";
+        [MaxLength(128)]
+        public string dish_tag { get; set; } = "";
+        [MaxLength(30)]
+        public string name { get; set; } = "";
+        public int? bottle_ml { get; set; }
+        public int? units_per_pack { get; set; }
+        public int sort_order { get; set; }
+        public int valid { get; set; } = 1;
+        public int? updated_staff_id { get; set; }
+        [MaxLength(64)]
+        public string? updated_staff_name { get; set; }
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
+
+    // 到期日登记：某次入库里到期日相同的一批。source_key 指明是哪次入库，写法见 MeituanDishStockService.Expiry.cs
+    [Table("meituan_dish_batch")]
+    public class MeituanDishBatch
+    {
+        [Key]
+        public int id { get; set; }
+        [MaxLength(64)]
+        public string dish_code { get; set; } = "";
+        [MaxLength(128)]
+        public string dish_tag { get; set; } = "";
+        [MaxLength(40)]
+        public string source_key { get; set; } = "";
+        // 1 表示店员说这次不是进货，数量为 0
+        public int ignored { get; set; }
+        public int? product_id { get; set; }
+        public int pack_count { get; set; }
+        public int? units_per_pack { get; set; }
+        public int loose_qty { get; set; }
+        [Column(TypeName = "decimal(18,3)")]
+        public decimal qty { get; set; }
+        [Column(TypeName = "date")]
+        public DateTime? production_date { get; set; }
+        public int? shelf_months { get; set; }
+        [Column(TypeName = "date")]
+        public DateTime? expire_date { get; set; }
+        public int valid { get; set; } = 1;
+        public int? staff_id { get; set; }
+        [MaxLength(64)]
+        public string? staff_name { get; set; }
+        public DateTime create_date { get; set; } = DateTime.Now;
         public DateTime update_date { get; set; } = DateTime.Now;
     }
 }

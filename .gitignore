@@ -417,6 +417,7 @@ config.meituanCollectorToken
 config.meituanCollectorNotify
 config.meituanCollectorTrigger
 config.allowPastStocktake
+config.dishExpiry
 config.backupAlertToken
 config.backupAlertReceivers
 meituan_collector_state.json
