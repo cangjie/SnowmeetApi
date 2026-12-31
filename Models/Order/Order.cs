@@ -28,7 +28,7 @@ namespace SnowmeetApi.Models
         [NotMapped]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? reportSettlementSource { get; set; }
-        public enum OrderStatus { 待生成, 待支付, 部分支付, 支付成功, 挂账, 全额退款, 部分退款, 退款失败, 订单关闭, 已下单, 已完成 }
+        public enum OrderStatus { 待生成, 待支付, 部分支付, 支付成功, 挂账, 全额退款, 部分退款, 退款失败, 订单关闭, 已下单, 已完成, 已招待 }
         public enum PayFlowStatus { 待生成, 已生成, 待支付, 支付中, 已支付, 已关闭, 部分退款, 全额退款 }
         public enum PayType { 整单支付, 分付, 无需支付, 未支付, 招待 }
         public enum RentStatus { 未支付, 未开始, 租赁中, 部分归还, 全部归还, 部分退押金, 全额退押金, 了结关闭 };
@@ -183,6 +183,9 @@ namespace SnowmeetApi.Models
         public List<RestaurantOrder> restaurantLines { get; set; } = new();
         [NotMapped]
         public MeituanOrderListSummary? meituanSummary { get; set; }
+        /// <summary>出过自助收款码。顾客付款前还没有付款记录，靠它显示「待支付」。</summary>
+        [NotMapped]
+        public bool collectCodeIssued { get; set; }
         [NotMapped]
         public bool hasRestaurantVoucher => (discounts ?? new List<Discount>())
             .Any(d => d.valid == 1 && (d.biz_type ?? "").Trim() == SnowmeetApi.Services.RestaurantVoucherService.DiscountType);
@@ -799,6 +802,10 @@ namespace SnowmeetApi.Models
                 {
                     status = OrderStatus.订单关闭.ToString();
                 }
+                else if (type == "餐饮" && haveEntertain && totalCharge == 0 && paidAmount == 0 && closed == 0)
+                {
+                    status = OrderStatus.已招待.ToString();
+                }
                 else if (totalCharge == 0 && type != "租赁")
                 {
                     status = OrderStatus.已下单.ToString();
@@ -820,7 +827,7 @@ namespace SnowmeetApi.Models
                                 .Where(p => p.valid == 1 && p.status.ToString().Equals(OrderPayment.PaymentStatus.待支付.ToString())).ToList();
                             if (payments.Count == 0 || unpaidPayments.Count == 0)
                             {
-                                status = OrderStatus.待生成.ToString();
+                                status = (collectCodeIssued ? OrderStatus.待支付 : OrderStatus.待生成).ToString();
                             }
                             else if (unpaidPayments.Count > 0)
                             {

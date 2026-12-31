@@ -162,6 +162,51 @@ public class RestaurantTableReuseTests
         Assert.Equal(orderId, data.olderOrders[0].orderId);
         Assert.True(data.olderOrders[0].isPreCreatedUnpaid);
     }
+
+    // 用户 2026-12-31：收款页列出全部未结桌台，已在小程序收过钱的要认得出来
+    [Fact]
+    public async Task ListingAllTablesIncludesOlderOrdersAndWhatWasPaid()
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f);
+        using (var db = f.NewContext())
+        {
+            db.orderPayment.AddRange(
+                new OrderPayment { order_id = orderId, amount = 60, pay_method = "微信支付", status = "支付成功", valid = 1, create_date = DateTime.Now },
+                new OrderPayment { order_id = orderId, amount = 40, pay_method = "微信支付", status = "支付成功", valid = 1, create_date = DateTime.Now },
+                new OrderPayment { order_id = orderId, amount = 7, pay_method = "微信支付", status = "待支付", valid = 1, create_date = DateTime.Now });
+            await db.SaveChangesAsync();
+            await db.order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.dealed, 1));
+        }
+        string Body(string s, string orderNo, string table) => JsonSerializer.Serialize(new { ok = true, scope = s, orders = new[] { new { order_no = orderNo, table_no = table,
+            detail = new { orderBase = new { orderNo, status = 200, amount = 10000, receivable = 10000 } } } } });
+        var handler = new ByQuery(q => q.Contains("scope=older") ? Body("older", no, "厅5") : Body("recent", "TODAY", "厅6"));
+        var trigger = new MeituanCollectorTriggerClient(new HttpClient(handler), () => new MeituanCollectorTriggerClient.TriggerConfig { url = "http://172.31.40.36:9223", token = "tok-secret-123" });
+        var ctrl = new SnowmeetApi.Controllers.Fnb.MeituanCollectorController(null!, trigger, f.NewContext())
+            { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+        var data = ((ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>)((OkObjectResult)(await ctrl.TableUnpaidOrders(null, "session-7", all: true, includeOlder: true)).Result!).Value!).data!;
+
+        Assert.Equal("厅6", Assert.Single(data.orders).tableNo);
+        var older = Assert.Single(data.olderOrders);
+        Assert.Equal("已支付", older.orderState);
+        Assert.Equal(100m, older.orderPaid);
+        Assert.Contains("?table=&scope=older", handler.Queries);
+    }
+    // 用户 2026-12-31：采集机正抓着上一轮，刷新排队等不到，页面却说「连接采集机超时，请检查 9223 端口」
+    [Fact]
+    public async Task RefreshThatIsStillRunningIsNotReportedAsUnreachable()
+    {
+        await using var f = await CoachFixture.Create();
+        var handler = new ByQuery(q => q.Contains("wait=1") ? throw new OperationCanceledException()
+            : JsonSerializer.Serialize(new { ok = true, last_round_at = "2026-12-31 15:50:32", orders = Array.Empty<object>() }));
+        var trigger = new MeituanCollectorTriggerClient(new HttpClient(handler), () => new MeituanCollectorTriggerClient.TriggerConfig { url = "http://172.31.40.36:9223", token = "tok-secret-123" });
+        var ctrl = new SnowmeetApi.Controllers.Fnb.MeituanCollectorController(null!, trigger, f.NewContext())
+            { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+        var data = ((ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>)((OkObjectResult)(await ctrl.TableUnpaidOrders(null, "session-7", refresh: true, all: true)).Result!).Value!).data!;
+        Assert.True(data.collectorOnline);
+        Assert.True(data.refreshPending);
+        Assert.DoesNotContain("9223", data.refreshWarning);
+    }
     sealed class ByQuery(Func<string, string> body) : HttpMessageHandler
     {
         public List<string> Queries { get; } = new();

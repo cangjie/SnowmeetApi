@@ -288,11 +288,13 @@ namespace SnowmeetApi.Controllers.Fnb
             }
 
             string? refreshWarning = null;
+            bool refreshPending = false;
             if (refresh)
             {
                 var trig = await _trigger.TriggerTodayAsync(force: false, wait: true, ct: ct, timeout: TimeSpan.FromSeconds(25));
+                refreshPending = trig.TimedOut;
                 if (!trig.Ok)
-                    refreshWarning = trig.Error ?? "即时刷新未完成，已展示最近缓存";
+                    refreshWarning = refreshPending ? "美团还在抓取，先显示上一次的数据" : trig.Error ?? "即时刷新未完成，已展示最近缓存";
             }
 
             var res = await _trigger.GetAllUnpaidOrdersCachedAsync(bypassCache: refresh, ct);
@@ -313,6 +315,7 @@ namespace SnowmeetApi.Controllers.Fnb
 
             var parsed = MeituanOrderViewService.ParseCollectorUnpaid(el);
             parsed.refreshWarning = refreshWarning;
+            parsed.refreshPending = refreshPending;
 
             var syncItems = MeituanOrderViewService.ParseCollectorUnpaidSyncItems(el);
             MeituanUnpaidSnapshotCache.PutRange(syncItems);
@@ -322,21 +325,21 @@ namespace SnowmeetApi.Controllers.Fnb
                 parsed.orders = parsed.orders
                     .Where(o => MeituanOrderSyncService.NormalizeTableNo(o.tableNo) == normalizedTable)
                     .ToList();
-                if (includeOlder)
+            }
+            if (includeOlder)
+            {
+                var older = await _trigger.GetOlderUnpaidOrdersAsync(all ? "" : normalizedTable, ct);
+                if (!older.Ok || older.Data is not System.Text.Json.JsonElement olderEl)
+                    parsed.refreshWarning ??= "更早的未结单没查到，请点刷新重试";
+                else if (MeituanCollectorTriggerClient.IsOlderScope(olderEl))
                 {
-                    var older = await _trigger.GetOlderUnpaidOrdersAsync(normalizedTable, ct);
-                    if (!older.Ok || older.Data is not System.Text.Json.JsonElement olderEl)
-                        parsed.refreshWarning ??= "更早的未结单没查到，请点刷新重试";
-                    else if (MeituanCollectorTriggerClient.IsOlderScope(olderEl))
+                    MeituanUnpaidSnapshotCache.PutRange(MeituanOrderViewService.ParseCollectorUnpaidSyncItems(olderEl));
+                    var known = parsed.orders.Select(o => o.orderNo).ToHashSet(StringComparer.Ordinal);
+                    foreach (var o in MeituanOrderViewService.ParseCollectorUnpaid(olderEl).orders)
                     {
-                        MeituanUnpaidSnapshotCache.PutRange(MeituanOrderViewService.ParseCollectorUnpaidSyncItems(olderEl));
-                        var known = parsed.orders.Select(o => o.orderNo).ToHashSet(StringComparer.Ordinal);
-                        foreach (var o in MeituanOrderViewService.ParseCollectorUnpaid(olderEl).orders)
-                        {
-                            if (!known.Add(o.orderNo)) continue;
-                            o.IsOlder = true;
-                            parsed.orders.Add(o);
-                        }
+                        if (!known.Add(o.orderNo)) continue;
+                        o.IsOlder = true;
+                        parsed.orders.Add(o);
                     }
                 }
             }
@@ -370,7 +373,8 @@ namespace SnowmeetApi.Controllers.Fnb
                             o.dealed,
                             o.pay_option,
                             o.entertain,
-                            HasPaid = _db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
+                            HasPaid = _db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功"),
+                            Paid = _db.orderPayment.Where(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功").Sum(p => (double?)p.amount) ?? 0
                         }).ToListAsync(ct);
 
                     var linkMap = activeLinks
@@ -389,6 +393,7 @@ namespace SnowmeetApi.Controllers.Fnb
                                 ord.orderId = lk.OrderId;
                                 ord.orderCode = lk.OrderCode;
                                 ord.orderState = MeituanOrderViewService.MiniOrderState(lk.closed, lk.dealed, lk.pay_option, lk.entertain, lk.HasPaid);
+                                ord.orderPaid = decimal.Round((decimal)lk.Paid, 2);
                                 ord.restaurantOrderId = lk.RestaurantOrderId;
                                 ord.matchTier = lk.match_tier;
                                 ord.matchReason = lk.match_reason;

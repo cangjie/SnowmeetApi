@@ -162,7 +162,7 @@ public sealed class RestaurantDiscountService
             return false;
         }
 
-        var extracted = ExtractDiscountsFromMeituanLatestJson(meituanOrder.latest_json);
+        var extracted = ExtractDiscounts(meituanOrder.latest_json, out var waivedByEntertain);
         if (extracted.Count == 0)
         {
             return false;
@@ -187,6 +187,23 @@ public sealed class RestaurantDiscountService
         }
 
         var now = DateTime.Now;
+
+        // 备注招待、按挂账结的单，美团应收仍是全额，招待的钱要从待收里减掉（用户 2026-12-31）。
+        // 上次同步时已经减过的先加回来：明细金额不随招待变，比现在的应付多出来的就是减过的。
+        var oldEntertain = existingValid
+            .Where(d => d.sub_biz_type == MeituanSyncSubBizType && (d.biz_type ?? "").Trim() == EntertainBizType)
+            .Sum(d => Math.Round((decimal)d.amount, 2, MidpointRounding.AwayFromZero));
+        var dueChanged = waivedByEntertain > 0m;
+        if (oldEntertain > 0m)
+        {
+            var lines = await _db.restaurantOrder.AsNoTracking().Where(r => r.order_id == orderId && !r.deleted && r.amount != null)
+                .Select(r => r.amount!.Value).ToListAsync(ct);
+            var coupons = existingValid.Where(d => (d.biz_type ?? "").Trim() == CouponBizType).Sum(d => (decimal)d.amount);
+            var restored = Math.Clamp(Math.Round(lines.Sum() - coupons - paidOrDue, 2, MidpointRounding.AwayFromZero), 0m, oldEntertain);
+            paidOrDue += restored;
+            dueChanged |= restored > 0m;
+        }
+        paidOrDue = Math.Max(0m, paidOrDue - waivedByEntertain);
 
         foreach (var d in existingValid.Where(d => d.sub_biz_type == MeituanSyncSubBizType))
         {
@@ -221,6 +238,14 @@ public sealed class RestaurantDiscountService
             order.entertain = 1;
         }
         order.update_date = now;
+        if (dueChanged && order.closed == 0)
+        {
+            RestaurantMeituanFollowService.ApplyDue(order, paidOrDue, await RestaurantMeituanFollowService.NetPaidAsync(_db, orderId, ct), now);
+            // 待收变了，原来给顾客的收款码作废；顾客正在付的不拦
+            var sessions = await _db.restaurantSelfPaySession.AsTracking()
+                .Where(x => x.order_id == orderId && !x.stopped && x.submission_json == null).ToListAsync(ct);
+            foreach (var s in sessions) s.stopped = true;
+        }
 
         await _db.SaveChangesAsync(ct);
         return true;
@@ -294,8 +319,12 @@ public sealed class RestaurantDiscountService
         });
     }
 
-    public static List<SelfPayDiscountItem> ExtractDiscountsFromMeituanLatestJson(string latestJson)
+    public static List<SelfPayDiscountItem> ExtractDiscountsFromMeituanLatestJson(string latestJson) => ExtractDiscounts(latestJson, out _);
+
+    // waivedByEntertain：备注招待、用挂账结掉的金额，美团没有从应收里减
+    private static List<SelfPayDiscountItem> ExtractDiscounts(string latestJson, out decimal waivedByEntertain)
     {
+        waivedByEntertain = 0m;
         var list = new List<SelfPayDiscountItem>();
         if (string.IsNullOrWhiteSpace(latestJson)) return list;
 
@@ -365,6 +394,7 @@ public sealed class RestaurantDiscountService
                     var entertainYuan = FenToYuan(entertainFen);
                     if (entertainYuan > 0)
                     {
+                        waivedByEntertain = entertainYuan;
                         list.Add(new SelfPayDiscountItem(EntertainBizType, entertainYuan, comment.Trim()));
                     }
                 }

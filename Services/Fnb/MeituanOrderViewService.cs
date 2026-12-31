@@ -78,6 +78,8 @@ namespace SnowmeetApi.Services.Fnb
             public string orderCode { get; set; } = "";
             // 关联的小程序订单状态，见 MiniOrderState
             public string orderState { get; set; } = "";
+            // 小程序已收的钱，收款页的桌台列表用
+            public decimal orderPaid { get; set; }
             public int? restaurantOrderId { get; set; }
             public string matchTier { get; set; } = "";
             public string matchReason { get; set; } = "";
@@ -130,6 +132,8 @@ namespace SnowmeetApi.Services.Fnb
             public string? fetchedAt { get; set; }
             public string? message { get; set; }
             public string? refreshWarning { get; set; }
+            // 刷新已经在采集机上排队，等不及抓完就先返回了，页面过一会儿再查就有
+            public bool refreshPending { get; set; }
             public MeituanOrderDetailView? matchedOrder { get; set; }
             public List<MeituanOrderDetailView> linkedOrders { get; set; } = new();
             public MeituanOrderDetailView? recentLinkedOrder { get; set; }

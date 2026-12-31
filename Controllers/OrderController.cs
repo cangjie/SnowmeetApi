@@ -158,6 +158,17 @@ namespace SnowmeetApi.Controllers
             return order;
         }
 
+        // 出过收款码就算「待支付」，不管码后来有没有作废（用户 2026-12-31 定）
+        private async Task FillCollectCodeIssuedAsync(IEnumerable<Models.Order> orders)
+        {
+            var unpaid = orders.Where(o => o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.dealed == 0 && o.paidAmount == 0).ToList();
+            if (unpaid.Count == 0) return;
+            var ids = unpaid.Select(o => o.id).ToList();
+            var issued = (await _db.restaurantSelfPaySession.AsNoTracking().Where(s => s.order_id != null && ids.Contains(s.order_id.Value))
+                .Select(s => s.order_id!.Value).Distinct().ToListAsync()).ToHashSet();
+            foreach (var order in unpaid) order.collectCodeIssued = issued.Contains(order.id);
+        }
+
         private static void RecalculateRestaurantOutstanding(Models.Order order)
         {
             if (order.type != "餐饮" || order.order_source != RestaurantOrder.OrderSource || order.valid != 1 || order.closed != 0) return;
@@ -371,6 +382,7 @@ namespace SnowmeetApi.Controllers
             }
 
             foreach (var order in orderList) RecalculateRestaurantOutstanding(order);
+            await FillCollectCodeIssuedAsync(orderList);
             if (isTest != null)
             {
                 orderList = orderList.Where(o => o.is_test == ((bool)isTest ? 1 : 0)).ToList();
@@ -1824,6 +1836,7 @@ namespace SnowmeetApi.Controllers
             }
             else
             {
+                await FillCollectCodeIssuedAsync(new[] { order });
                 // 养护装备和顾客装备列表对不上的项带回给订单详情页做标注
                 await CareEquipmentDiffService.FillAsync(_db, order);
                 if (order.type?.Trim() == "餐饮") await PaymentPayerService.FillAsync(_db, order.payments);

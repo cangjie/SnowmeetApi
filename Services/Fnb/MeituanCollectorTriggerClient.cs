@@ -26,6 +26,8 @@ namespace SnowmeetApi.Services.Fnb
             public bool Ok { get; set; }
             public int StatusCode { get; set; }
             public string? Error { get; set; }
+            /// <summary>等满时限还没结果：多半是采集机正抓着上一轮、这次在排队，不等于连不上。</summary>
+            public bool TimedOut { get; set; }
             public object? Data { get; set; }
         }
 
@@ -252,6 +254,7 @@ namespace SnowmeetApi.Services.Fnb
                 {
                     Ok = false,
                     StatusCode = 0,
+                    TimedOut = true,
                     Error = "连接采集机超时，请检查内网连通性和安全组 9223 端口"
                 };
             }
