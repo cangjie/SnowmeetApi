@@ -397,6 +397,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         await db.SaveChangesAsync();
         return null;
     }
+    // 同一桌的码会被别的店员沿用（金额没变、还没人扫时不重新出码），所以店员都能查看和操作，不限定是谁出的（用户 2026-12-31）
+    private const string SessionMissing = "收款码不存在，请重新生成";
     private async Task<Staff?> StaffFor(string sessionKey) => await Util.GetStaffBySessionKey(db, sessionKey, "wechat_mini_openid");
 
     private static (TableInput[] tables, string? error) CleanTables(List<TableInput>? input)
@@ -754,7 +756,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
         return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
-            if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+            if (s == null) return Ok(Error(SessionMissing));
             if (!await IsLiveForOrderAsync(s)) return Ok(Error("二维码已失效，请重新生成后再分享"));
             var until = DateTime.Now.AddHours(ShareHours);
             if (s.expire_date < until)
@@ -837,7 +839,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public async Task<ActionResult<ApiResult<object?>>> StaffStatus(int id, string sessionKey)
     {
         var staff = await StaffFor(sessionKey); var s = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(x => x.id == id);
-        if (staff == null || staff.title_level < 100 || s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        if (s == null) return Ok(Error(SessionMissing));
         var shown = s;
         s = await PaidThroughAsync(s) ?? s;
         if (IndependentSubmission(s) && s.tables_json != null && (s.payment_id != null || IsFree(s)) && !await TablesApplied(s))
@@ -871,7 +874,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
         return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
-            if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+            if (s == null) return Ok(Error(SessionMissing));
             if (IsCollect(s)) return Ok(Error("请在订单详情里修改桌号"));
             if ((!await IsLiveForOrderAsync(s) && s.order_id == null) || s.scan_date == null) return Ok(Error("扫码已失效"));
             var (tables, tableError) = CleanTables(body.tables);
@@ -919,7 +922,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
         return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
-            if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+            if (s == null) return Ok(Error(SessionMissing));
             if (!IsParallelCode(s.code) || (s.tables_json != null && !IndependentTables(s))) return Ok(Error("此收款使用旧版流程"));
             if ((!await IsLiveForOrderAsync(s) && s.order_id == null) || s.scan_date == null) return Ok(Error("扫码已失效"));
             async Task<bool> Save()
@@ -1083,7 +1086,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
         return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
-            if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+            if (s == null) return Ok(Error(SessionMissing));
             if (s.order_id == null)
             {
                 var tables = Tables(s);
@@ -1122,7 +1125,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         });
     }
 
-    // 本单 0 元（不是招待）：顾客扫码后由出码的店员确认。记下顾客身份（他名下的券可以在订单里核销），
+    // 本单 0 元（不是招待）：顾客扫码后由店员确认。记下顾客身份（他名下的券可以在订单里核销），
     // 不建付款记录，订单当场生效。
     [HttpPost]
     public async Task<ActionResult<ApiResult<object?>>> Free([FromBody] FreeBody body, string sessionKey)
@@ -1132,7 +1135,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         try {
             return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
                 var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
-                if (s == null || s.staff_id != staff.id) return Ok(Error("没有权限"));
+                if (s == null) return Ok(Error(SessionMissing));
                 if (!IsFree(s))
                 {
                     if (s.payment_id != null || s.order_id != null || (s.submission_json != null && Total(s) != 0m))

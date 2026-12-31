@@ -185,7 +185,7 @@ public class RestaurantSelfPayTests
         var s = await f.NewContext().restaurantSelfPaySession.SingleAsync();
         await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3");
         var flag = new RestaurantSelfPayController.TestBody { id = s.id, isTest = true };
-        Assert.Equal(1, R(await C(f).SetTestOrder(flag, "session-7")).code);
+        Assert.Equal(1, R(await C(f).SetTestOrder(flag, "session-3")).code);
         if (markBeforePayment)
         {
             var result = View(R(await C(f).SetTestOrder(flag, "session-1")));
@@ -414,13 +414,13 @@ public class RestaurantSelfPayTests
         Assert.Equal(1, R(await C(f).SelectTables(new() { id = s.id, tables = new() { new() { tableNo = "厅3" } } }, "session-1")).code);
     }
     [Fact]
-    public async Task ExistingOpenIdUsesExistingMemberAndOnlyIssuingStaffCanSelect()
+    public async Task ExistingOpenIdUsesExistingMemberAndOnlyStaffCanSelect()
     {
         await using var f = await CoachFixture.Create(); await C(f).Create(new(), "session-1");
         var s = await f.NewContext().restaurantSelfPaySession.SingleAsync(); await C(f).Scan(new() { code = s.code }, "session-3");
         var tables = new RestaurantSelfPayController.TablesBody { id = s.id, tables = new() { new() { tableNo = "包1" } } };
-        Assert.Equal(1, R(await C(f).SelectTables(tables, "session-7")).code);
-        Assert.Equal(0, R(await C(f).SelectTables(tables, "session-1")).code);
+        Assert.Equal(1, R(await C(f).SelectTables(tables, "session-3")).code);
+        Assert.Equal(0, R(await C(f).SelectTables(tables, "session-7")).code);
         Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, amounts = new() { 8m } }, "session-3")).code);
         Assert.Equal(CoachFixture.StudentA, (await f.NewContext().order.SingleAsync()).member_id);
     }
@@ -538,13 +538,12 @@ public class RestaurantSelfPayTests
     }
 
     [Fact]
-    public async Task ZeroIsOnlyForTheIssuingStaffAndCustomerStillCannotTypeIt()
+    public async Task ZeroIsOnlyForStaffAndCustomerStillCannotTypeIt()
     {
         await using var f = await CoachFixture.Create();
         var s = await Scanned(f);
         Assert.Equal(0, R(await C(f).SelectTables(Pick(s.id, "厅1"), "session-1")).code);
         Assert.Equal("没有权限", R(await C(f).Free(new() { id = s.id }, "session-3")).message);
-        Assert.Equal("没有权限", R(await C(f).Free(new() { id = s.id }, "session-7")).message);
         Assert.Equal("请输入正确的付款金额", R(await C(f).Submit(new() { code = s.code, totalAmount = 0m }, "session-3")).message);
         Assert.Empty(await f.NewContext().order.ToListAsync());
         Assert.False(View(R(await C(f).StaffStatus(s.id, "session-1"))).GetProperty("free").GetBoolean());
@@ -748,6 +747,31 @@ public class RestaurantSelfPayTests
         Assert.True(await f.NewContext().memberSocialAccount.AnyAsync(m => m.member_id == order2.member_id && m.type == "alipay_payerid" && m.num == "ali-open-new" && m.valid == 1));
     }
     // 2026-12-19：旧后端建的单没有美团关联，重新出码续用旧单时要补上，否则再选这桌不会提示“已关联”
+    // 2026-12-31 散1：别的店员点同一桌，沿用了前一位出的码，手机上却一直提示「没有权限」，付完款也不跳转
+    [Fact]
+    public async Task AnotherStaffMemberCanWatchAndUseACodeIssuedByAColleague()
+    {
+        await using var f = await CoachFixture.Create();
+        var body = new RestaurantSelfPayController.CreateBody { flowVersion = 2, allocationMode = "first", billAmount = 500m,
+            meituanOrderNo = "SHARED" + Guid.NewGuid().ToString("N"), meituanReceivable = 500m, tables = new() { new() { tableNo = "散1" } } };
+        var id = View(R(await C(f).Create(body, "session-1"))).GetProperty("id").GetInt32();
+        Assert.Equal(id, View(R(await C(f).Create(body, "session-7"))).GetProperty("id").GetInt32());
+        Assert.Equal("waiting_scan", View(R(await C(f).StaffStatus(id, "session-7"))).GetProperty("stage").GetString());
+        Assert.Equal(0, R(await C(f).Share(new() { id = id }, "session-7")).code);
+        Assert.Equal("没有权限", R(await C(f).StaffStatus(id, "session-3")).message); // 顾客不行
+        Assert.Equal("收款码不存在，请重新生成", R(await C(f).StaffStatus(999999, "session-7")).message);
+
+        var s = await f.NewContext().restaurantSelfPaySession.SingleAsync(x => x.id == id);
+        await C(f).Scan(new() { code = s.code, flowVersion = 2 }, "session-3");
+        Assert.Equal(0, R(await C(f).Submit(new() { code = s.code, totalAmount = 500m }, "session-3")).code);
+        s = await f.NewContext().restaurantSelfPaySession.SingleAsync(x => x.id == id);
+        await MarkPaid(f, s.order_id!.Value, s.payment_id!.Value);
+        var seen = R(await C(f).StaffStatus(id, "session-7"));
+        Assert.Equal(0, seen.code);
+        Assert.Equal(View(R(await C(f).StaffStatus(id, "session-1"))).GetProperty("stage").GetString(), View(seen).GetProperty("stage").GetString());
+        Assert.NotEqual("waiting_scan", View(seen).GetProperty("stage").GetString());
+    }
+
     [Theory]
     [InlineData(28, 1, false)]
     [InlineData(28, 1, true)]
