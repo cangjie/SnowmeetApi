@@ -1184,6 +1184,16 @@ namespace SnowmeetApi.Services.Fnb
                         MeituanUnpaidSnapshotCache.PutRange(fetched);
                         MeituanUnpaidSnapshotCache.TryGet(mtOrderNo, out syncItem);
                     }
+                    // 店员选的可能是前天及更早的未结单
+                    if (syncItem == null)
+                    {
+                        var older = await trigger.GetOlderUnpaidOrdersAsync(NormalizeTableNo(ro.table_no), ct);
+                        if (older.Ok && older.Data is JsonElement olderEl && MeituanCollectorTriggerClient.IsOlderScope(olderEl))
+                        {
+                            MeituanUnpaidSnapshotCache.PutRange(MeituanOrderViewService.ParseCollectorUnpaidSyncItems(olderEl));
+                            MeituanUnpaidSnapshotCache.TryGet(mtOrderNo, out syncItem);
+                        }
+                    }
                 }
 
                 if (syncItem == null)

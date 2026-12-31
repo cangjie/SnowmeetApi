@@ -269,7 +269,8 @@ namespace SnowmeetApi.Controllers.Fnb
             string? tableNo = null,
             string? sessionKey = null,
             [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool refresh = false,
-            [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool all = false)
+            [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool all = false,
+            [ModelBinder(BinderType = typeof(FlexibleBoolModelBinder))] bool includeOlder = false)
         {
             var (authorized, callerStaff) = await AuthorizedStaffContext(sessionKey);
             if (!authorized) return Unauthorized();
@@ -321,6 +322,23 @@ namespace SnowmeetApi.Controllers.Fnb
                 parsed.orders = parsed.orders
                     .Where(o => MeituanOrderSyncService.NormalizeTableNo(o.tableNo) == normalizedTable)
                     .ToList();
+                if (includeOlder)
+                {
+                    var older = await _trigger.GetOlderUnpaidOrdersAsync(normalizedTable, ct);
+                    if (!older.Ok || older.Data is not System.Text.Json.JsonElement olderEl)
+                        parsed.refreshWarning ??= "更早的未结单没查到，请点刷新重试";
+                    else if (MeituanCollectorTriggerClient.IsOlderScope(olderEl))
+                    {
+                        MeituanUnpaidSnapshotCache.PutRange(MeituanOrderViewService.ParseCollectorUnpaidSyncItems(olderEl));
+                        var known = parsed.orders.Select(o => o.orderNo).ToHashSet(StringComparer.Ordinal);
+                        foreach (var o in MeituanOrderViewService.ParseCollectorUnpaid(olderEl).orders)
+                        {
+                            if (!known.Add(o.orderNo)) continue;
+                            o.IsOlder = true;
+                            parsed.orders.Add(o);
+                        }
+                    }
+                }
             }
 
             if (_db != null)
@@ -415,9 +433,10 @@ namespace SnowmeetApi.Controllers.Fnb
                     }
                 }
 
+                SplitOlder(parsed);
                 parsed.matchedOrder = all ? null : parsed.orders.FirstOrDefault();
 
-                if (!all && parsed.orders.Count == 0 && parsed.linkedOrders.Count == 0)
+                if (!all && parsed.orders.Count == 0 && parsed.linkedOrders.Count == 0 && parsed.olderOrders.Count == 0)
                 {
                     var sinceDate = DateTime.Today.AddDays(-1);
                     var recent = await (
@@ -465,6 +484,7 @@ namespace SnowmeetApi.Controllers.Fnb
             }
             else
             {
+                SplitOlder(parsed);
                 parsed.matchedOrder = all ? null : parsed.orders.FirstOrDefault();
             }
 
@@ -474,6 +494,15 @@ namespace SnowmeetApi.Controllers.Fnb
                 message = "",
                 data = parsed
             });
+        }
+
+        // 更早的未结单和今天、昨天的一起查完关联订单，再单独拿出来，免得被自动选中
+        static void SplitOlder(MeituanOrderViewService.TableUnpaidMeituanResponse parsed)
+        {
+            parsed.olderOrders = parsed.orders.Concat(parsed.linkedOrders).Where(o => o.IsOlder)
+                .OrderByDescending(o => o.orderTime, StringComparer.Ordinal).ToList();
+            parsed.orders.RemoveAll(o => o.IsOlder);
+            parsed.linkedOrders.RemoveAll(o => o.IsOlder);
         }
 
         [HttpPost]

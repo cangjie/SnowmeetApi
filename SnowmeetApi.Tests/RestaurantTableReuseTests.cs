@@ -135,6 +135,42 @@ public class RestaurantTableReuseTests
         Assert.False(await StoppedAfterOpeningTable(491));
         Assert.True(await StoppedAfterOpeningTable(500)); // 金额真的又变了，照旧作废
     }
+
+    // 用户 2026-12-31：散1 有张 12-28 的单一直没结，自助收款查不到。更早的单独列出来，新版小程序才查
+    [Theory]
+    [InlineData(true, "older", 1, 1)]
+    [InlineData(true, "recent", 0, 1)] // 采集机还是旧版，不认 scope，返回的是今天昨天的单
+    [InlineData(false, "older", 0, 0)] // 旧版小程序
+    public async Task OlderUnpaidOrdersAreListedApart(bool includeOlder, string scope, int olderCount, int olderCalls)
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f);
+        string Body(string s, string orderNo) => JsonSerializer.Serialize(new { ok = true, scope = s, orders = new[] { new { order_no = orderNo, raw_table_name = "【厅5】", table_no = "厅5",
+            detail = new { orderBase = new { orderNo, status = 200, amount = 10000, receivable = 10000 } } } } });
+        var handler = new ByQuery(q => q.Contains("scope=older") ? Body(scope, no) : Body("recent", "TODAY"));
+        var trigger = new MeituanCollectorTriggerClient(new HttpClient(handler), () => new MeituanCollectorTriggerClient.TriggerConfig { url = "http://172.31.40.36:9223", token = "tok-secret-123" });
+        var ctrl = new SnowmeetApi.Controllers.Fnb.MeituanCollectorController(null!, trigger, f.NewContext())
+            { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+        var data = ((ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>)((OkObjectResult)(await ctrl.TableUnpaidOrders("厅5", "session-7", includeOlder: includeOlder)).Result!).Value!).data!;
+
+        Assert.Equal("TODAY", Assert.Single(data.orders).orderNo);
+        Assert.Equal("TODAY", data.matchedOrder!.orderNo);
+        Assert.Empty(data.linkedOrders);
+        Assert.Equal(olderCount, data.olderOrders.Count);
+        Assert.Equal(olderCalls, handler.Queries.Count(q => q.Contains("scope=older")));
+        if (olderCount == 0) return;
+        Assert.Equal(orderId, data.olderOrders[0].orderId);
+        Assert.True(data.olderOrders[0].isPreCreatedUnpaid);
+    }
+    sealed class ByQuery(Func<string, string> body) : HttpMessageHandler
+    {
+        public List<string> Queries { get; } = new();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+        {
+            Queries.Add(r.RequestUri!.Query);
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body(r.RequestUri.Query), System.Text.Encoding.UTF8, "application/json") });
+        }
+    }
     sealed class Answer(string body) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct) =>

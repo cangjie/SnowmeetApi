@@ -83,6 +83,14 @@ namespace SnowmeetApi.Services.Fnb
             return SendAsync(HttpMethod.Get, $"/unpaid?table={qs}", TimeSpan.FromSeconds(8), ct);
         }
 
+        /// <summary>这桌前天及更早、到现在还没结账的单。采集机版本旧、不认 scope 时会返回今天昨天的单，用 IsOlderScope 认出来。</summary>
+        public Task<TriggerResult> GetOlderUnpaidOrdersAsync(string tableNo, CancellationToken ct = default) =>
+            SendAsync(HttpMethod.Get, $"/unpaid?table={Uri.EscapeDataString(tableNo ?? "")}&scope=older", TimeSpan.FromSeconds(8), ct);
+
+        public static bool IsOlderScope(JsonElement root) =>
+            root.ValueKind == JsonValueKind.Object && root.TryGetProperty("scope", out var scope)
+            && scope.ValueKind == JsonValueKind.String && scope.GetString() == "older";
+
         public sealed record TableItem(string name, string pinyin);
         public sealed record TableList(string? capturedAt, List<TableItem> tables);
 

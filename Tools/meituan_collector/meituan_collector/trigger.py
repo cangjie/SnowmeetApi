@@ -32,62 +32,94 @@ def _normalize_table(raw: str | None) -> str:
     return _TABLE_CLEAN_RE.sub("", (raw or "").strip())
 
 
-def _load_unpaid_orders(out_dir: Path | None, table_filter: str) -> list[dict[str, Any]]:
-    if out_dir is None:
-        return []
-    orders_root = out_dir / "orders"
-    if not orders_root.exists():
-        return []
-    today = datetime.now(BEIJING).date()
-    days = [today.isoformat(), (today - timedelta(days=1)).isoformat()]
+def _compact_unpaid(doc: Any, day: str, category_names: dict[str, str]) -> tuple[int, dict[str, Any]] | None:
+    """店内待结账的单整理成接口返回的样子，附带排序用的下单时间；别的单返回 None。"""
+    if not isinstance(doc, dict) or doc.get("kind") != "店内":
+        return None
+    det = doc.get("detail") or {}
+    ob = det.get("orderBase") or (doc.get("list") or {}).get("orderBase") or {}
+    order_no = str(ob.get("orderNo") or "").strip()
+    if ob.get("status") != 200 or not order_no:
+        return None
+    raw_table = ob.get("tableName")
+    order_time = ob.get("orderTime")
+    return (int(order_time) if isinstance(order_time, (int, float)) else 0), {
+        "order_no": order_no,
+        "business_date": str(ob.get("businessTime") or day).replace("/", "-"),
+        "raw_table_name": raw_table,
+        "table_no": _normalize_table(raw_table if isinstance(raw_table, str) else ""),
+        "updated_at": doc.get("updatedAt"),
+        "version": int(doc.get("version") or 1),
+        "detail": {
+            "orderBase": ob,
+            "itemList": categories.with_names(det.get("itemList"), category_names),
+            "discountList": det.get("discountList") or [],
+            "payList": det.get("payList") or [],
+            "onAccount": det.get("onAccount"),
+        },
+    }
+
+
+def _read_unpaid(path: Path, category_names: dict[str, str]) -> tuple[int, dict[str, Any]] | None:
+    try:
+        return _compact_unpaid(read_json(path), path.parent.name, category_names)
+    except Exception as e:
+        log.warning("读取订单缓存失败 %s：%s", path, e)
+        return None
+
+
+def _newest_first(found: Any, table_filter: str) -> list[dict[str, Any]]:
     norm_filter = _normalize_table(table_filter)
+    ordered = sorted(found, key=lambda x: (x[0], x[1]["order_no"]), reverse=True)
+    return [item for _, item in ordered if not norm_filter or item["table_no"] == norm_filter]
+
+
+def _recent_days() -> list[str]:
+    today = datetime.now(BEIJING).date()
+    return [today.isoformat(), (today - timedelta(days=1)).isoformat()]
+
+
+def _load_unpaid_orders(out_dir: Path | None, table_filter: str) -> list[dict[str, Any]]:
+    """今天、昨天的未结单。KDS 也读这份，不能混进更早的单（见 _load_older_unpaid_orders）。"""
+    if out_dir is None or not (out_dir / "orders").exists():
+        return []
     seen: dict[str, tuple[int, dict[str, Any]]] = {}
     category_names = categories.load_names(out_dir)
+    for day in _recent_days():
+        for path in sorted((out_dir / "orders" / day).glob("店内_*.json")):
+            found = _read_unpaid(path, category_names)
+            if found is not None:
+                seen.setdefault(found[1]["order_no"], found)
+    return _newest_first(seen.values(), table_filter)
 
-    for day in days:
-        day_dir = orders_root / day
-        if not day_dir.is_dir():
+
+def _load_older_unpaid_orders(out_dir: Path | None, table_filter: str,
+                              settled: dict[Path, int]) -> list[dict[str, Any]]:
+    """前天及更早、到现在还没结账的单。每轮抓取都会复查这些单，结了账就不再出现。
+    settled 记着已看过、不是未结的文件和它的修改时间：文件没变就不再读，历史单再多也不会变慢。"""
+    if out_dir is None or not (out_dir / "orders").exists():
+        return []
+    recent = set(_recent_days())
+    # 同一张单换营业日时会搬目录，万一旧目录那份没删掉，以最后写入的为准
+    latest: dict[str, tuple[int, Path]] = {}
+    for path in (out_dir / "orders").glob("*/店内_*.json"):
+        try:
+            mtime = path.stat().st_mtime_ns
+        except FileNotFoundError:
             continue
-        for path in sorted(day_dir.glob("店内_*.json")):
-            try:
-                doc = read_json(path)
-            except Exception as e:
-                log.warning("读取订单缓存失败 %s：%s", path, e)
-                continue
-            if not isinstance(doc, dict) or doc.get("kind") != "店内":
-                continue
-            det = doc.get("detail") or {}
-            ob = det.get("orderBase") or (doc.get("list") or {}).get("orderBase") or {}
-            if ob.get("status") != 200:
-                continue
-            order_no = str(ob.get("orderNo") or "").strip()
-            if not order_no or order_no in seen:
-                continue
-            raw_table = ob.get("tableName")
-            norm_table = _normalize_table(raw_table if isinstance(raw_table, str) else "")
-            if norm_filter and norm_table != norm_filter:
-                continue
-            order_time = ob.get("orderTime")
-            sort_time = int(order_time) if isinstance(order_time, (int, float)) else 0
-            compact = {
-                "order_no": order_no,
-                "business_date": str(ob.get("businessTime") or day).replace("/", "-"),
-                "raw_table_name": raw_table,
-                "table_no": norm_table,
-                "updated_at": doc.get("updatedAt"),
-                "version": int(doc.get("version") or 1),
-                "detail": {
-                    "orderBase": ob,
-                    "itemList": categories.with_names(det.get("itemList"), category_names),
-                    "discountList": det.get("discountList") or [],
-                    "payList": det.get("payList") or [],
-                    "onAccount": det.get("onAccount"),
-                },
-            }
-            seen[order_no] = (sort_time, compact)
-
-    ordered = sorted(seen.values(), key=lambda x: (x[0], x[1]["order_no"]), reverse=True)
-    return [item for _, item in ordered]
+        if path.name not in latest or mtime > latest[path.name][0]:
+            latest[path.name] = (mtime, path)
+    category_names = categories.load_names(out_dir)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for mtime, path in latest.values():
+        if path.parent.name in recent or settled.get(path) == mtime:
+            continue
+        item = _read_unpaid(path, category_names)
+        if item is None:
+            settled[path] = mtime
+        else:
+            found.append(item)
+    return _newest_first(found, table_filter)
 
 
 def _truthy(value: str | None) -> bool:
@@ -156,6 +188,7 @@ class TriggerServer:
         self._dish_rt_waiters: list[asyncio.Future[dict[str, Any]]] = []
         self._server: asyncio.base_events.Server | None = None
         self._unpaid_cache: tuple[float, str | None, list[dict[str, Any]]] | None = None
+        self._older_settled: dict[Path, int] = {}
 
     @property
     def bound_port(self) -> int:
@@ -359,9 +392,15 @@ class TriggerServer:
                     await self._send_json(writer, 405, {"ok": False, "error": "method_not_allowed"})
                     return
                 table_raw = (query.get("table", [""])[0] or "").strip()
-                orders = await self._get_unpaid_orders_cached(table_raw)
+                older = (query.get("scope", [""])[0] or "").strip() == "older"
+                if older:
+                    orders = await asyncio.to_thread(
+                        _load_older_unpaid_orders, self.out_dir, table_raw, self._older_settled)
+                else:
+                    orders = await self._get_unpaid_orders_cached(table_raw)
                 await self._send_json(writer, 200, {
                     "ok": True,
+                    "scope": "older" if older else "recent",
                     "table": table_raw,
                     "normalized_table": _normalize_table(table_raw),
                     "fetched_at": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S"),

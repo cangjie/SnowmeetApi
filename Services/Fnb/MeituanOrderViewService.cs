@@ -105,6 +105,7 @@ namespace SnowmeetApi.Services.Fnb
             public List<MeituanDishView> dishes { get; set; } = new();
             public List<MeituanDiscountView> discounts { get; set; } = new();
             public bool isPreCreatedUnpaid { get; set; }
+            internal bool IsOlder { get; set; }
             public List<SelfPayDiscountItem> miniDiscounts { get; set; } = new();
             // 只有店员看订单时才填，见 GetByOrderIdAsync 的 includeOperations
             public List<RestaurantOperationLog.Entry> operations { get; set; } = new();
@@ -133,6 +134,8 @@ namespace SnowmeetApi.Services.Fnb
             public List<MeituanOrderDetailView> linkedOrders { get; set; } = new();
             public MeituanOrderDetailView? recentLinkedOrder { get; set; }
             public List<MeituanOrderDetailView> orders { get; set; } = new();
+            // 前天及更早、一直没结账的单（关联没关联小程序订单都在这里），只在 includeOlder 时查；不能自动选，要店员点
+            public List<MeituanOrderDetailView> olderOrders { get; set; } = new();
         }
 
         public sealed record ParsedDetail(

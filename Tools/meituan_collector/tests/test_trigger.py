@@ -94,6 +94,42 @@ class TriggerServerTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await srv.stop()
 
+    async def test_older_scope_lists_only_orders_open_since_before_yesterday(self):
+        import os
+        from datetime import datetime
+        from meituan_collector.trigger import BEIJING
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "orders"
+            day = lambda n: (datetime.now(BEIJING).date() - timedelta(days=n)).isoformat()
+
+            def write(days_ago: int, no: str, status: int = 200, table: str = "【散1】", at: int = 0, mtime: int = 1000):
+                f = root / day(days_ago) / f"店内_{no}.json"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"kind": "店内", "detail": {"orderBase": {
+                    "orderNo": no, "status": status, "tableName": table, "orderTime": at}}}, ensure_ascii=False), encoding="utf-8")
+                os.utime(f, (mtime, mtime))
+
+            write(0, "TODAY"); write(1, "YESTERDAY")
+            write(2, "OLD2", at=2); write(9, "OLD9", at=1)
+            write(3, "PAID", status=300); write(3, "OTHER", table="【厅4】")
+            write(5, "MOVED"); write(4, "MOVED", status=300, mtime=2000)  # 旧目录那份没删掉
+
+            srv = TriggerServer("127.0.0.1", 0, out_dir=Path(d))
+            await srv.start()
+            try:
+                async def ask(extra: str) -> tuple[str, list[str]]:
+                    q = urllib.parse.urlencode({"table": "散1"})
+                    _, body = await asyncio.to_thread(_http, f"http://127.0.0.1:{srv.bound_port}/unpaid?{q}{extra}")
+                    return body["scope"], [o["order_no"] for o in body["orders"]]
+
+                self.assertEqual(await ask("&scope=older"), ("older", ["OLD2", "OLD9"]))
+                self.assertEqual(sorted((await ask(""))[1]), ["TODAY", "YESTERDAY"])  # KDS 用的这份不能混进旧单
+                write(2, "OLD2", status=300, mtime=3000)
+                write(3, "PAID", at=5, mtime=3000)  # 反结账后又成了未结
+                self.assertEqual((await ask("&scope=older"))[1], ["PAID", "OLD9"])
+            finally:
+                await srv.stop()
+
     async def test_unpaid_endpoint_filters_and_normalizes_table(self):
         from datetime import datetime
         from meituan_collector.trigger import BEIJING
