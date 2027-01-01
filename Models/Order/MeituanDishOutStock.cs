@@ -357,6 +357,8 @@ namespace SnowmeetApi.Models
         // 1 表示店员说这次不是进货，数量为 0
         public int ignored { get; set; }
         public int? product_id { get; set; }
+        // 哪家送来的，没选为 null
+        public int? supplier_id { get; set; }
         public int pack_count { get; set; }
         public int? units_per_pack { get; set; }
         public int loose_qty { get; set; }
@@ -367,6 +369,26 @@ namespace SnowmeetApi.Models
         public int? shelf_months { get; set; }
         [Column(TypeName = "date")]
         public DateTime? expire_date { get; set; }
+        public int valid { get; set; } = 1;
+        public int? staff_id { get; set; }
+        [MaxLength(64)]
+        public string? staff_name { get; set; }
+        public DateTime create_date { get; set; } = DateTime.Now;
+        public DateTime update_date { get; set; } = DateTime.Now;
+    }
+
+    // 入库登记用的供应商名单，按商品分类分开，店员登记时自己加
+    [Table("meituan_dish_supplier")]
+    public class MeituanDishSupplier
+    {
+        [Key]
+        public int id { get; set; }
+        // 酒水、饮料各有各的名单
+        [MaxLength(128)]
+        public string category_name { get; set; } = "";
+        [MaxLength(30)]
+        public string name { get; set; } = "";
+        // 0 表示不再出现在可选名单里，以前登记的照常显示
         public int valid { get; set; } = 1;
         public int? staff_id { get; set; }
         [MaxLength(64)]

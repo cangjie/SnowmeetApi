@@ -9,12 +9,12 @@ using SnowmeetApi.Models;
 
 namespace SnowmeetApi.Services.Fnb
 {
-    // 沽清盘点的到期日：每次入库的到期日登记、按到期顺序推算各到期日还剩多少。
+    // 沽清盘点的入库登记：每次入库几件、哪家供应商、哪天到期，再按到期顺序推算各到期日还剩多少。
     // 只在 BuildLedger 算好的每一步变动上再分一次批次，不改库存本身，所以各批次合计一定等于结余。
     public sealed partial class MeituanDishStockService
     {
         /// <summary>
-        /// 到期日功能的开关：工作目录 config.dishExpiry 内容为 1 才打开，每次请求都读，改了马上生效、不用重启。
+        /// 入库登记（含到期日）的开关：工作目录 config.dishExpiry 内容为 1 才打开，每次请求都读，改了马上生效、不用重启。
         /// 关着时不碰 meituan_dish_batch 表，盘点和没有这个功能时一样。商品设置（商品名、规格、每件数量）不受它影响。
         /// </summary>
         public Func<bool> ExpiryEnabled { get; set; } = () => MeituanCollectorMonitor.ReadConfigLine("config.dishExpiry") == "1";
@@ -52,7 +52,15 @@ namespace SnowmeetApi.Services.Fnb
             public decimal qty { get; set; }
             public string? production_date { get; set; }
             public int? shelf_months { get; set; }
+            /// <summary>没填到期日的是空字符串</summary>
             public string expire_date { get; set; } = "";
+        }
+
+        public sealed class DishInboundBrief
+        {
+            public string source_key { get; set; } = "";
+            /// <summary>登记过，或者说过不是进货</summary>
+            public bool registered { get; set; }
         }
 
         public sealed class DishInboundView
@@ -68,6 +76,7 @@ namespace SnowmeetApi.Services.Fnb
             public decimal unknown_left { get; set; }
             /// <summary>店员说这次不是进货</summary>
             public bool ignored { get; set; }
+            public string? supplier { get; set; }
             public string? staff_name { get; set; }
             public List<DishBatchView> batches { get; set; } = new();
         }
@@ -80,6 +89,11 @@ namespace SnowmeetApi.Services.Fnb
             public decimal? stock { get; set; }
             /// <summary>商品设置里每件多少瓶，可以有几种，从小到大</summary>
             public List<int> pack_sizes { get; set; } = new();
+            public string category_name { get; set; } = "";
+            /// <summary>这个商品的分类里可选的供应商，最近用过的在前</summary>
+            public List<string> suppliers { get; set; } = new();
+            /// <summary>这个商品上次登记的供应商，登记时默认选它</summary>
+            public string? last_supplier { get; set; }
             /// <summary>各次入库，新的在前</summary>
             public List<DishInboundView> inbounds { get; set; } = new();
         }
@@ -90,6 +104,7 @@ namespace SnowmeetApi.Services.Fnb
             /// <summary>这一行每件多少瓶，可以是商品设置里没有的，存的时候会加进去</summary>
             public int? units_per_pack { get; set; }
             public int loose_qty { get; set; }
+            /// <summary>可以不填，算到期日未知；给现有库存补登时必填</summary>
             public string? expire_date { get; set; }
             /// <summary>包装上只有生产日期的，填生产日期和保质期，到期日由后端算</summary>
             public string? production_date { get; set; }
@@ -104,6 +119,10 @@ namespace SnowmeetApi.Services.Fnb
             public string? source_key { get; set; }
             /// <summary>这次调高总数不是进货，不用登记</summary>
             public bool ignored { get; set; }
+            /// <summary>供应商名字，这个商品的分类里没有的会加进去；空字符串是不选，不传（旧小程序）就保留原来登记的</summary>
+            public string? supplier { get; set; }
+            /// <summary>合计和入库数对不上，店员已经确认过</summary>
+            public bool allow_mismatch { get; set; }
             /// <summary>整次重新提交，原来登记的都换掉；空的表示清掉登记</summary>
             public List<SaveDishBatchItem> items { get; set; } = new();
         }
@@ -117,6 +136,13 @@ namespace SnowmeetApi.Services.Fnb
                 var view = new DishExpiryView();
                 Fill(view, ExpiryReplay.Run(steps, Batches[(code, tag)], end));
                 return view;
+            }
+
+            public List<DishInboundBrief> InboundsOf(string code, string tag, List<StockStep> steps, DateTime? start)
+            {
+                var keys = Batches[(code, tag)].Select(x => x.source_key).ToHashSet();
+                return steps.Where(x => x.Raw is MeituanDishOutStockOp && x.InboundKey != null && x.Time >= start)
+                    .Select(x => new DishInboundBrief { source_key = x.InboundKey!, registered = keys.Contains(x.InboundKey!) }).ToList();
             }
 
             public static void Fill(DishExpiryView view, ExpiryReplay replay)
@@ -194,9 +220,11 @@ namespace SnowmeetApi.Services.Fnb
 
             void In(string key, StockStep step, List<MeituanDishBatch> rows)
             {
-                decimal rest = step.Set - rows.Sum(x => x.qty);
+                // 没填到期日的和没登记的一样，算到期日未知
+                var dated = rows.Where(x => x.expire_date.HasValue).ToList();
+                decimal rest = step.Set - dated.Sum(x => x.qty);
                 var part = AddUnknown(Math.Max(rest, 0m));
-                foreach (var b in rows.Where(x => x.expire_date.HasValue)) AddDated(b.expire_date!.Value, b.qty);
+                foreach (var b in dated) AddDated(b.expire_date!.Value, b.qty);
                 // 登记的比入库多：多出来的说明原有库存里也有，先顶掉到期日未知的
                 if (rest < 0m) Take(-rest, false);
                 Inbounds.Add(new Inbound(key, step.Time, step.Set, step.Raw, part));
@@ -278,7 +306,7 @@ namespace SnowmeetApi.Services.Fnb
             }
         }
 
-        async Task<(List<StockStep> Steps, StockLedger Ledger, string Name)> LoadDishStepsAsync(string code, string tag, DateTime end, CancellationToken ct)
+        async Task<(List<StockStep> Steps, StockLedger Ledger, string Name, string Category)> LoadDishStepsAsync(string code, string tag, DateTime end, CancellationToken ct)
         {
             var ops = await _db.meituanDishOutStockOp.AsNoTracking().Where(x => x.dish_code == code && x.dish_tag == tag && x.op_time <= end).ToListAsync(ct);
             var deltas = await _db.meituanDishOutStockDelta.AsNoTracking().Where(x => x.dish_code == code && x.dish_tag == tag && x.window_start <= end).ToListAsync(ct);
@@ -287,7 +315,10 @@ namespace SnowmeetApi.Services.Fnb
             var steps = new List<StockStep>();
             var led = BuildLedger(ops, deltas, counts, await LoadPlacesAsync(ct), null, end, steps);
             string name = ops.OrderBy(x => x.op_time).LastOrDefault()?.dish_name ?? deltas.OrderBy(x => x.window_start).LastOrDefault()?.dish_name ?? counts.LastOrDefault()?.dish_name ?? "";
-            return (steps, led, name.Trim());
+            string category = ops.OrderByDescending(x => x.op_time).Select(x => x.category_name)
+                .Concat(deltas.OrderByDescending(x => x.window_start).Select(x => x.category_name))
+                .Concat(counts.Select(x => x.category_name)).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "";
+            return (steps, led, name.Trim(), category.Trim());
         }
 
         Task<List<MeituanDishBatch>> LoadDishBatchesAsync(string code, string tag, CancellationToken ct) =>
@@ -297,9 +328,39 @@ namespace SnowmeetApi.Services.Fnb
             await _db.meituanDishProduct.AsNoTracking().Where(x => x.dish_code == code && x.dish_tag == tag && x.valid == 1).ToListAsync(ct),
             await _db.meituanDishSpec.AsNoTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct));
 
+        // 找不到就加一个，已经去掉的重新启用。没选返回 null
+        async Task<int?> SupplierIdAsync(string category, string? text, int staffId, string staffName, DateTime now, CancellationToken ct)
+        {
+            string name = (text ?? "").Trim();
+            if (name.Length == 0) return null;
+            if (name.Length > 30) throw new ArgumentException("供应商名字最多 30 个字");
+            var row = await _db.meituanDishSupplier.AsTracking().FirstOrDefaultAsync(x => x.category_name == category && x.name == name, ct);
+            if (row == null)
+                _db.meituanDishSupplier.Add(row = new MeituanDishSupplier { category_name = category, name = name, staff_id = staffId, staff_name = (staffName ?? "").Trim(), create_date = now, update_date = now });
+            else if (row.valid != 1)
+            {
+                row.valid = 1;
+                row.update_date = now;
+            }
+            await _db.SaveChangesAsync(ct);
+            return row.id;
+        }
+
+        /// <summary>从一个分类的可选名单里去掉一个供应商，别的分类和以前登记的不变</summary>
+        public async Task RemoveSupplierAsync(string? categoryName, string? text, CancellationToken ct = default)
+        {
+            if (!ExpiryEnabled()) throw new ArgumentException("入库登记没有打开");
+            string category = (categoryName ?? "").Trim(), name = (text ?? "").Trim();
+            var row = await _db.meituanDishSupplier.AsTracking().FirstOrDefaultAsync(x => x.category_name == category && x.name == name && x.valid == 1, ct);
+            if (row == null) return;
+            row.valid = 0;
+            row.update_date = DateTime.Now;
+            await _db.SaveChangesAsync(ct);
+        }
+
         (string Code, string Tag) CheckExpiryDish(string? code, string? tag)
         {
-            if (!ExpiryEnabled()) throw new ArgumentException("到期日功能没有打开");
+            if (!ExpiryEnabled()) throw new ArgumentException("入库登记没有打开");
             code = (code ?? "").Trim();
             if (code.Length == 0) throw new ArgumentException("没有选商品");
             return (code, (tag ?? "").Trim());
@@ -311,16 +372,24 @@ namespace SnowmeetApi.Services.Fnb
             var (code, tag) = CheckExpiryDish(dishCode, dishTag);
             DateTime now = nowOverride ?? DateTime.Now;
             DateTime end = at < now ? at.Value : now;
-            var (steps, led, dishName) = await LoadDishStepsAsync(code, tag, end, ct);
+            var (steps, led, dishName, category) = await LoadDishStepsAsync(code, tag, end, ct);
             var batches = await LoadDishBatchesAsync(code, tag, ct);
             var replay = ExpiryReplay.Run(steps, batches, end);
+            var suppliers = await _db.meituanDishSupplier.AsNoTracking().ToListAsync(ct);
+            var supplierNames = suppliers.ToDictionary(x => x.id, x => x.name);
+            var lastUsed = await _db.meituanDishBatch.AsNoTracking().Where(x => x.valid == 1 && x.supplier_id != null)
+                .GroupBy(x => x.supplier_id!.Value).Select(g => new { g.Key, Last = g.Max(x => x.id) }).ToDictionaryAsync(x => x.Key, x => x.Last, ct);
+            int lastId = batches.LastOrDefault(x => x.supplier_id.HasValue)?.supplier_id ?? 0;
 
             var res = new DishExpiryDetail
             {
                 at = end.ToString("yyyy-MM-dd HH:mm:ss"),
                 dish_name = dishName,
                 stock = led.Known ? led.Stock : null,
-                pack_sizes = await LoadPackSizesAsync(code, tag, ct)
+                pack_sizes = await LoadPackSizesAsync(code, tag, ct),
+                category_name = category,
+                suppliers = suppliers.Where(x => x.valid == 1 && x.category_name == category).OrderByDescending(x => lastUsed.GetValueOrDefault(x.id)).ThenByDescending(x => x.id).Select(x => x.name).ToList(),
+                last_supplier = suppliers.FirstOrDefault(x => x.id == lastId && x.valid == 1 && x.category_name == category)?.name
             };
             ExpiryData.Fill(res, replay);
             res.inbounds = replay.Inbounds.AsEnumerable().Reverse().Select(x =>
@@ -335,8 +404,9 @@ namespace SnowmeetApi.Services.Fnb
                     qty = x.Qty,
                     unknown_left = x.Unknown.Qty,
                     ignored = rows.Any(b => b.ignored == 1),
+                    supplier = supplierNames.GetValueOrDefault(rows.LastOrDefault()?.supplier_id ?? 0),
                     staff_name = rows.LastOrDefault()?.staff_name,
-                    batches = rows.Where(b => b.expire_date.HasValue).OrderBy(b => b.expire_date).Select(b => new DishBatchView
+                    batches = rows.Where(b => b.ignored == 0).OrderBy(b => b.expire_date ?? DateTime.MaxValue).ThenBy(b => b.id).Select(b => new DishBatchView
                     {
                         pack_count = b.pack_count,
                         units_per_pack = b.units_per_pack,
@@ -344,7 +414,7 @@ namespace SnowmeetApi.Services.Fnb
                         qty = b.qty,
                         production_date = b.production_date?.ToString("yyyy-MM-dd"),
                         shelf_months = b.shelf_months,
-                        expire_date = b.expire_date!.Value.ToString("yyyy-MM-dd")
+                        expire_date = b.expire_date?.ToString("yyyy-MM-dd") ?? ""
                     }).ToList()
                 };
             }).ToList();
@@ -358,7 +428,7 @@ namespace SnowmeetApi.Services.Fnb
             throw new ArgumentException($"{name}不对");
         }
 
-        /// <summary>登记一次入库的到期日，或者给现有库存补登。只记到期日，不改库存</summary>
+        /// <summary>登记一次入库的件数、供应商、到期日，或者给现有库存补登到期日。只做记录，不改库存</summary>
         public async Task SaveBatchesAsync(int staffId, string staffName, SaveDishBatchesRequest body, DateTime? nowOverride = null, CancellationToken ct = default)
         {
             var (code, tag) = CheckExpiryDish(body?.dish_code, body?.dish_tag);
@@ -376,7 +446,7 @@ namespace SnowmeetApi.Services.Fnb
             try
             {
                 var batches = await LoadDishBatchesAsync(code, tag, ct);
-                var (steps, _, _) = await LoadDishStepsAsync(code, tag, fixTime ?? now, ct);
+                var (steps, _, _, category) = await LoadDishStepsAsync(code, tag, fixTime ?? now, ct);
                 var olds = batches.Where(x => x.source_key == source).ToList();
                 if (!isNew && olds.Count == 0 && steps.All(x => x.InboundKey != source))
                     throw new ArgumentException("找不到这次入库，请关掉重新打开再登记");
@@ -398,7 +468,7 @@ namespace SnowmeetApi.Services.Fnb
                         if (x.shelf_months is not (>= 1 and <= 120)) throw new ArgumentException("保质期要在 1 到 120 个月之间");
                         expire = made.Value.AddMonths(x.shelf_months.Value);
                     }
-                    if (expire == null) throw new ArgumentException("每一行都要填到期日");
+                    if (expire == null && fixTime.HasValue) throw new ArgumentException("每一行都要填到期日");
                     rows.Add(NewBatch(source, x.pack_count, units, x.loose_qty, qty, made, made.HasValue ? x.shelf_months : null, expire));
                 }
                 if (body.ignored) rows.Add(NewBatch(source, 0, null, 0, 0m, null, null, null));
@@ -408,10 +478,15 @@ namespace SnowmeetApi.Services.Fnb
                     decimal unknown = ExpiryReplay.Run(steps, batches.Where(x => x.source_key != source), fixTime.Value).UnknownQty;
                     if (rows.Sum(x => x.qty) > unknown) throw new ArgumentException($"到期日未知的只有 {Math.Max(unknown, 0m):0.###}，不能补登更多");
                 }
-                // 一次入库登记的合计要正好等于入库数
+                // 一次入库登记的合计和入库数对不上，要店员确认过才存：入库数是按推算的结余减出来的，结余不准时实际进的货会对不上
                 decimal filled = rows.Sum(x => x.qty);
-                if (items.Count > 0 && steps.Where(x => x.InboundKey == source).Select(x => (decimal?)x.Set).FirstOrDefault() is decimal inbound && filled != inbound)
-                    throw new ArgumentException($"入库 {inbound:0.###}，各到期日合计是 {filled:0.###}，要一样才能保存");
+                if (!body.allow_mismatch && items.Count > 0 && steps.Where(x => x.InboundKey == source).Select(x => (decimal?)x.Set).FirstOrDefault() is decimal inbound && filled != inbound)
+                    throw new ArgumentException($"入库 {inbound:0.###}，登记的合计是 {filled:0.###}，要一样才能保存");
+
+                int? supplierId = body.ignored || fixTime.HasValue || rows.Count == 0 ? null
+                    : body.supplier == null ? olds.LastOrDefault()?.supplier_id
+                    : await SupplierIdAsync(category, body.supplier, staffId, staffName, now, ct);
+                foreach (var row in rows) row.supplier_id = supplierId;
 
                 var oldIds = olds.Select(x => x.id).ToList();
                 foreach (var old in await _db.meituanDishBatch.AsTracking().Where(x => oldIds.Contains(x.id)).ToListAsync(ct))

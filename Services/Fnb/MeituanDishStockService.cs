@@ -101,6 +101,8 @@ namespace SnowmeetApi.Services.Fnb
             public List<int> pack_sizes { get; set; } = new();
             /// <summary>各到期日还剩多少，合计等于 theoretical_qty。开关没开、没有结余时为 null</summary>
             public DishExpiryView? expiry { get; set; }
+            /// <summary>这段时间里的每次入库（调高总数）登记了没有，早的在前。开关没开时为 null</summary>
+            public List<DishInboundBrief>? inbounds { get; set; }
         }
 
         public sealed class DishPlace
@@ -696,7 +698,8 @@ namespace SnowmeetApi.Services.Fnb
                     saved_diff_qty = savedLine?.diff_qty,
                     saved_note = savedLine?.note,
                     count_time = countTime?.ToString("yyyy-MM-dd HH:mm:ss"),
-                    expiry = steps != null && led.Known ? expiry!.ViewOf(key.Code, key.Tag, steps, end) : null
+                    expiry = steps != null && led.Known ? expiry!.ViewOf(key.Code, key.Tag, steps, end) : null,
+                    inbounds = steps == null ? null : expiry!.InboundsOf(key.Code, key.Tag, steps, periodStart)
                 });
             }
 

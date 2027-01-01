@@ -152,6 +152,70 @@ public class MeituanDishExpiryTests
     }
 
     [Fact]
+    public async Task Inbound_PacksAndSupplier_WithoutExpiry_AndConfirmedMismatch()
+    {
+        var (db, conn, svc) = await Create();
+        await using var _ = conn;
+        db.AddRange(Set("08:00", 10), Set("16:00", 128), Set("17:00", 120), Set("10:00", 24, "D2"));
+        await db.SaveChangesAsync();
+        Task Register(string? supplier, Svc.SaveDishBatchItem[] items, bool allow = false, string code = "D1", string time = "16:00", bool ignored = false) =>
+            svc.SaveBatchesAsync(1, "店员", new() { dish_code = code, source_key = OpKey(time), supplier = supplier, allow_mismatch = allow, ignored = ignored, items = items.ToList() }, At("18:00"));
+        Task<Svc.DishExpiryDetail> Detail(string code = "D1") => svc.GetDishExpiryAsync(code, "", nowOverride: At("18:30"));
+        async Task<string> Marks() => string.Join(" ", (await svc.GetSnapshotAsync(Day, nowOverride: At("18:30"), rangeStart: Day, categoriesCsv: "全部")).items
+            .Single(x => x.dish_code == "D1").inbounds!.Select(x => $"{x.source_key[14..19]}={x.registered}"));
+        static Svc.SaveDishBatchItem NoDate(int packs, int units, int loose = 0) => new() { pack_count = packs, units_per_pack = units, loose_qty = loose };
+
+        // 调低的那次不算入库
+        Assert.Equal("08:00=False 16:00=False", await Marks());
+        // 系统算出来入库 118，实际进了 5 件 120：不确认不给存，确认了照实存，库存不变
+        await Fails("入库 118，登记的合计是 120", () => Register("老王商贸", new[] { NoDate(5, 24) }));
+        Assert.Empty((await Detail()).suppliers);
+        await Register(" 老王商贸 ", new[] { NoDate(5, 24) }, allow: true);
+        Assert.Equal("未知=120", await Left(svc, "18:30"));
+        Assert.Equal("08:00=False 16:00=True", await Marks());
+        var d = await Detail();
+        var row = Assert.Single(d.inbounds[0].batches);
+        Assert.Equal((118m, "老王商贸", 5, 24, 120m, ""), (d.inbounds[0].qty, d.inbounds[0].supplier, row.pack_count, row.units_per_pack!.Value, row.qty, row.expire_date));
+        Assert.Equal("老王商贸", d.last_supplier);
+
+        // 一部分填了到期日；旧小程序不传供应商，原来的留着
+        await Register(null, new[] { Packs(2, 24, 0, "2027-06-01"), NoDate(2, 24, 22) });
+        Assert.Equal("27-06-01=48 未知=72", await Left(svc, "18:30"));
+        Assert.Equal("老王商贸", (await Detail()).inbounds[0].supplier);
+
+        // 同分类的商品共用名单，同名不重复；最近用过的在前；去掉后以前登记的照常显示，再用又回来
+        await Register("老李", new[] { NoDate(1, 24) }, code: "D2", time: "10:00");
+        Assert.Equal(new[] { "老李", "老王商贸" }, (await Detail()).suppliers);
+        await svc.RemoveSupplierAsync("饮料", "老王商贸");
+        d = await Detail();
+        Assert.Equal(("老李", null, "老王商贸"), (Assert.Single(d.suppliers), d.last_supplier, d.inbounds[0].supplier));
+        await Register("老王商贸", new[] { NoDate(4, 24, 22) });
+        Assert.Equal(new[] { "老王商贸", "老李" }, (await Detail()).suppliers);
+        Assert.Equal(2, await db.meituanDishSupplier.CountAsync());
+
+        // 酒水的名单和饮料分开：互相看不到，同名各算各的，去掉一边不影响另一边
+        var beer = Set("11:00", 24, "D3");
+        beer.category_name = "酒水";
+        db.Add(beer);
+        await db.SaveChangesAsync();
+        Assert.Equal((0, "酒水"), ((await Detail("D3")).suppliers.Count, (await Detail("D3")).category_name));
+        await Register("老李", new[] { NoDate(1, 24) }, code: "D3", time: "11:00");
+        Assert.Equal(new[] { "老李" }, (await Detail("D3")).suppliers);
+        await svc.RemoveSupplierAsync("酒水", "老李");
+        Assert.Empty((await Detail("D3")).suppliers);
+        Assert.Equal(new[] { "老王商贸", "老李" }, (await Detail()).suppliers);
+
+        // 不选供应商、不是进货
+        await Register("", new[] { NoDate(4, 24, 22) });
+        Assert.Null((await Detail()).inbounds[0].supplier);
+        await Register(null, Array.Empty<Svc.SaveDishBatchItem>(), ignored: true);
+        d = await Detail();
+        Assert.Equal((true, 0), (d.inbounds[0].ignored, d.inbounds[0].batches.Count));
+        Assert.Equal("08:00=False 16:00=True", await Marks());
+        await Fails("最多 30 个字", () => Register(new string('长', 31), new[] { NoDate(4, 24, 22) }));
+    }
+
+    [Fact]
     public async Task Fix_RegistersExistingStock_ButNoMoreThanUnknown()
     {
         var (db, conn, svc) = await Create();
@@ -203,7 +267,7 @@ public class MeituanDishExpiryTests
         Assert.Equal(new[] { 12, 24 }, (await svc.GetDishExpiryAsync("D1", "", nowOverride: At("17:00"))).pack_sizes);
 
         string k1 = OpKey("08:00"), k2 = OpKey("16:00");
-        await Fails("入库 60，各到期日合计是 48", () => Save(svc, k1, "17:00", Packs(2, 24, 0, "2027-06-01")));
+        await Fails("入库 60，登记的合计是 48", () => Save(svc, k1, "17:00", Packs(2, 24, 0, "2027-06-01")));
         await Save(svc, k1, "17:00", Packs(2, 24, 0, "2027-06-01"), Packs(1, 12, 0, "2027-05-01"));
         await Save(svc, k2, "17:00", Packs(2, 24, 0, "2027-06-01"), Packs(1, 12, 1, "2027-05-01"));
         Assert.Equal("27-05-01=25 27-06-01=96 未知=0", await Left(svc, "17:30"));
@@ -226,7 +290,7 @@ public class MeituanDishExpiryTests
 
         // 生产日期加保质期；各种填错的都不会存进去
         await Save(svc, k2, "17:30", new Svc.SaveDishBatchItem { pack_count = 4, units_per_pack = 15, loose_qty = 1, production_date = "2026-05-31", shelf_months = 9 });
-        await Fails("到期日", () => Save(svc, k2, "17:00", new Svc.SaveDishBatchItem { loose_qty = 1 }));
+        await Fails("到期日", () => Save(svc, null, "17:00", new Svc.SaveDishBatchItem { loose_qty = 1 }));
         await Fails("保质期", () => Save(svc, k2, "17:00", new Svc.SaveDishBatchItem { loose_qty = 1, production_date = "2026-12-01" }));
         await Fails("晚于今天", () => Save(svc, k2, "17:00", new Svc.SaveDishBatchItem { loose_qty = 1, production_date = "2026-12-29", shelf_months = 6 }));
         await Fails("填数量", () => Save(svc, k2, "17:00", new Svc.SaveDishBatchItem { expire_date = "2027-06-10" }));
@@ -362,7 +426,7 @@ public class MeituanDishExpiryTests
         string Json(Svc.DishStockSnapshotResponse r)
         {
             r.expiry_on = false;
-            r.items.ForEach(x => x.expiry = null);
+            r.items.ForEach(x => { x.expiry = null; x.inbounds = null; });
             return JsonSerializer.Serialize(r);
         }
 

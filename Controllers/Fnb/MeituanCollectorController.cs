@@ -781,6 +781,33 @@ namespace SnowmeetApi.Controllers.Fnb
             }
         }
 
+        public sealed class RemoveDishSupplierRequest
+        {
+            public string? category_name { get; set; }
+            public string? name { get; set; }
+        }
+
+        /// <summary>从入库登记的可选名单里去掉一个供应商，以前登记的不变</summary>
+        [HttpPost]
+        public async Task<ActionResult<ApiResult<object?>>> RemoveDishSupplier(
+            [FromBody] RemoveDishSupplierRequest body,
+            string? sessionKey = null,
+            string sessionType = "wechat_mini_openid",
+            CancellationToken ct = default)
+        {
+            var staff = await Util.GetStaffBySessionKey(_db, sessionKey ?? "", sessionType);
+            if (staff == null || staff.title_level < 100) return Unauthorized();
+            try
+            {
+                await _dishStock.RemoveSupplierAsync(body?.category_name, body?.name, ct);
+                return Ok(new ApiResult<object?> { code = 0, message = "", data = new { saved = 1 } });
+            }
+            catch (ArgumentException ex)
+            {
+                return Ok(new ApiResult<object?> { code = 1, message = ex.Message, data = null });
+            }
+        }
+
         [HttpPost]
         public async Task<ActionResult<ApiResult<object?>>> SaveDishSettings(
             [FromBody] MeituanDishStockService.SaveDishSettingsRequest body,
