@@ -358,6 +358,39 @@ namespace SnowmeetApi.Services.Fnb
             await _db.SaveChangesAsync(ct);
         }
 
+        /// <summary>以后登记这个商品不再列出某种每件数量，以前登记的不变</summary>
+        public async Task RemovePackSizeAsync(int staffId, string staffName, string? dishCode, string? dishTag, int units, CancellationToken ct = default)
+        {
+            var (code, tag) = CheckExpiryDish(dishCode, dishTag);
+            await SaveSettingsLock.WaitAsync(ct);
+            try
+            {
+                var now = DateTime.Now;
+                var rows = await _db.meituanDishProduct.AsTracking().Where(x => x.dish_code == code && x.dish_tag == tag && x.valid == 1).ToListAsync(ct);
+                foreach (var row in rows.Where(x => x.units_per_pack == units))
+                {
+                    row.valid = 0;
+                    row.updated_staff_id = staffId;
+                    row.updated_staff_name = (staffName ?? "").Trim();
+                    row.update_date = now;
+                }
+                // 旧小程序存的那份也要去掉，不然还会列出来
+                var spec = await _db.meituanDishSpec.AsTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct);
+                if (spec?.bottles_per_case == units)
+                {
+                    spec.bottles_per_case = rows.Where(x => x.valid == 1).Min(x => x.units_per_pack);
+                    spec.updated_staff_id = staffId;
+                    spec.updated_staff_name = (staffName ?? "").Trim();
+                    spec.update_date = now;
+                }
+                await _db.SaveChangesAsync(ct);
+            }
+            finally
+            {
+                SaveSettingsLock.Release();
+            }
+        }
+
         (string Code, string Tag) CheckExpiryDish(string? code, string? tag)
         {
             if (!ExpiryEnabled()) throw new ArgumentException("入库登记没有打开");

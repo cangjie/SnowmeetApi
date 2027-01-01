@@ -287,6 +287,20 @@ public class MeituanDishExpiryTests
         await SaveSettings(svc, null, "可口可乐", 330, new[] { 12, 15, 24 });
         Assert.Equal("- 可口可乐 330 12/15/24", await Settings(svc));
         Assert.Equal(4, await db.meituanDishProduct.CountAsync());
+        // 新小程序的商品设置不传每件数量：别的全清空也不动它
+        await svc.SaveSettingsAsync(1, "店员", new() { dish_code = "D1" });
+        Assert.Equal("- - - 12/15/24", await Settings(svc));
+        await svc.SaveSettingsAsync(1, "店员", new() { dish_code = "D1", product_name = "可口可乐", bottle_ml = 330 });
+        Assert.Equal("- 可口可乐 330 12/15/24", await Settings(svc));
+        Assert.Equal(4, await db.meituanDishProduct.CountAsync());
+        // 入库登记里长按去掉：只去掉这一种，登记过的不变；全去掉后旧小程序那份也没有了；没有的不报错
+        before = await Left(svc, "17:30");
+        foreach (int n in new[] { 12, 99 }) await svc.RemovePackSizeAsync(1, "店员", "D1", "", n);
+        Assert.Equal("- 可口可乐 330 15/24", await Settings(svc));
+        Assert.Equal(15, (await db.meituanDishSpec.SingleAsync()).bottles_per_case);
+        foreach (int n in new[] { 15, 24 }) await svc.RemovePackSizeAsync(1, "店员", "D1", "", n);
+        Assert.Equal("- 可口可乐 330 ", await Settings(svc));
+        Assert.Equal(before, await Left(svc, "17:30"));
 
         // 生产日期加保质期；各种填错的都不会存进去
         await Save(svc, k2, "17:30", new Svc.SaveDishBatchItem { pack_count = 4, units_per_pack = 15, loose_qty = 1, production_date = "2026-05-31", shelf_months = 9 });

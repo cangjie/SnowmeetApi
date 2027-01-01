@@ -1356,7 +1356,8 @@ namespace SnowmeetApi.Services.Fnb
             public string? short_name { get; set; }
             public string? product_name { get; set; }
             public int? bottle_ml { get; set; }
-            public List<int> pack_sizes { get; set; } = new();
+            /// <summary>不传就不动：新小程序只在入库登记里填每件数量</summary>
+            public List<int>? pack_sizes { get; set; }
         }
 
         /// <summary>一个商品的简称、商品名、单瓶容量、每件数量一起存，空的就是去掉。已登记的到期日不受影响</summary>
@@ -1376,6 +1377,7 @@ namespace SnowmeetApi.Services.Fnb
             await SaveSettingsLock.WaitAsync(ct);
             try
             {
+                if (body.pack_sizes == null) sizes = await LoadPackSizesAsync(code, tag, ct);
                 await ApplyShortNamesAsync(staffId, staffName, new() { [(code, tag)] = shortName }, ct);
                 var spec = await _db.meituanDishSpec.AsTracking().FirstOrDefaultAsync(x => x.dish_code == code && x.dish_tag == tag, ct);
                 if (productName.Length == 0 && body.bottle_ml == null && sizes.Count == 0)
