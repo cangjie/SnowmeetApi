@@ -10,6 +10,8 @@ import csv
 from datetime import date
 from types import SimpleNamespace
 
+from unittest.mock import patch
+from meituan_collector.trigger import _compact_unpaid
 from meituan_collector import changes
 from meituan_collector import config as config_mod
 from meituan_collector.dishes import is_combo_query, is_main_query
@@ -276,8 +278,15 @@ class FullDiffAndUnpaidTest(unittest.IsolatedAsyncioTestCase):
                 return d1
 
             collector._fetch_detail = fake_fetch  # type: ignore[method-assign]
-            await collector._process_order("店内", "999", "170549072612090099", "2026-12-09", item, False, r)
+            times = iter(["2026-12-09 20:00:01", "2026-12-09 20:00:05"])
+            with patch("meituan_collector.orders._now", lambda: next(times)):
+                await collector._process_order("店内", "999", "170549072612090099", "2026-12-09", item, False, r)
             self.assertEqual(fetched, ["999"])
+            # 内容没变也记下这次是什么时候开始查的，收款页刷新单桌靠它判断
+            saved = json.loads(file.read_text(encoding="utf-8"))
+            self.assertEqual((saved["version"], saved["requestedAt"], saved["capturedAt"]),
+                             (1, "2026-12-09 20:00:01", "2026-12-09 20:00:05"))
+            self.assertEqual(_compact_unpaid(saved, "2026-12-09", {})[1]["captured_at"], "2026-12-09 20:00:01")
             self.assertEqual(r.details_fetched, 1)
             self.assertEqual(r.details_skipped, 0)
 

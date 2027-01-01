@@ -616,6 +616,7 @@ class OrderCollector:
             return saved
 
         warnings = [] if follow_unfinished else result.warnings
+        requested_at = _now()
         detail = await self._fetch_detail(order_id, warnings)
         if follow_unfinished:
             base = (detail or {}).get("orderBase") or {}
@@ -648,7 +649,8 @@ class OrderCollector:
                     refunds.append(refund)
         result.details_fetched += 1
         saved = self._save(file, kind, order_no, business_date,
-                           item if item is not None else (old or {}).get("list"), detail, refunds, old, result)
+                           item if item is not None else (old or {}).get("list"), detail, refunds, old, result,
+                           requested_at=requested_at)
         if fp is not None:
             self.state[order_no] = fp
         self._drop_moved(moved_from, file, order_no)
@@ -666,14 +668,17 @@ class OrderCollector:
             pass
 
     def _save(self, file: Path, kind: str, order_no: str, business_date: str, item: dict | None,
-              detail: dict | None, refunds: list[dict], old: dict | None, result: RoundResult) -> dict:
+              detail: dict | None, refunds: list[dict], old: dict | None, result: RoundResult,
+              requested_at: str | None = None) -> dict:
         norm = changes.normalize(detail, refunds)
         new_digest = changes.digest(norm)
         new_full_digest = changes.full_digest(detail, refunds)
         now = _now()
         doc = {
             "kind": kind, "list": item, "detail": detail, "refunds": refunds,
-            "firstCapturedAt": now, "capturedAt": now, "version": 1, "changed": False, "changes": [],
+            "firstCapturedAt": now, "capturedAt": now,
+            # 开始向美团要这张单的时间：内容至少新到这一刻，收款页刷新单桌时据此判断
+            "requestedAt": requested_at or now, "version": 1, "changed": False, "changes": [],
             "digest": new_digest, "fullDigest": new_full_digest,
         }
         if old is not None:

@@ -102,6 +102,8 @@ namespace SnowmeetApi.Services.Fnb
             public string? checkoutTime { get; set; }
             public int currentVersion { get; set; } = 1;
             public string? updateDate { get; set; }
+            // 采集机从美团抓这张单的时间，内容没变也会更新
+            public string? capturedAt { get; set; }
             public int normalDishCount { get; set; }
             public int returnedDishCount { get; set; }
             public List<MeituanDishView> dishes { get; set; } = new();
@@ -130,6 +132,8 @@ namespace SnowmeetApi.Services.Fnb
             public bool roundRunning { get; set; }
             public string? lastRoundAt { get; set; }
             public string? fetchedAt { get; set; }
+            // 服务器现在的北京时间：收款页拿它和 capturedAt 比，不用手机自己的时钟
+            public string serverNow { get; set; } = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
             public string? message { get; set; }
             public string? refreshWarning { get; set; }
             // 刷新已经在采集机上排队，等不及抓完就先返回了，页面过一会儿再查就有
@@ -463,6 +467,7 @@ namespace SnowmeetApi.Services.Fnb
                     checkoutTime = hasOb ? EpochMsToBeijingString(ReadLongNullable(ob, "checkoutTime")) : null,
                     currentVersion = ReadInt(item, "version") is int v and > 0 ? v : 1,
                     updateDate = ReadNullableString(item, "updated_at"),
+                    capturedAt = ReadNullableString(item, "captured_at"),
                     normalDishCount = parsed.NormalDishCount,
                     returnedDishCount = parsed.ReturnedDishCount,
                     dishes = parsed.Dishes,

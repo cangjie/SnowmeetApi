@@ -49,6 +49,7 @@ def _compact_unpaid(doc: Any, day: str, category_names: dict[str, str]) -> tuple
         "raw_table_name": raw_table,
         "table_no": _normalize_table(raw_table if isinstance(raw_table, str) else ""),
         "updated_at": doc.get("updatedAt"),
+        "captured_at": doc.get("requestedAt") or doc.get("capturedAt"),
         "version": int(doc.get("version") or 1),
         "detail": {
             "orderBase": ob,

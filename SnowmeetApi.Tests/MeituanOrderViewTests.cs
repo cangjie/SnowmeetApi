@@ -362,6 +362,7 @@ public class MeituanOrderViewTests
                       "raw_table_name": "【厅2】",
                       "table_no": "厅2",
                       "updated_at": "2026-12-09 22:29:49",
+                      "captured_at": "2026-12-09 22:29:48",
                       "version": 1,
                       "detail": {
                         "orderBase": {
@@ -408,6 +409,8 @@ public class MeituanOrderViewTests
         var orderView = Assert.Single(payload.data.orders);
         Assert.Equal("170549072612090099", orderView.orderNo);
         Assert.Equal(128.00m, orderView.receivable);
+        Assert.Equal("2026-12-09 22:29:48", orderView.capturedAt);
+        Assert.True(Math.Abs((DateTime.UtcNow.AddHours(8) - DateTime.Parse(payload.data.serverNow)).TotalMinutes) < 2);
         Assert.Single(orderView.dishes);
         Assert.Equal(2, handler.Requests.Count);
         Assert.Equal("/trigger/today", handler.Requests[0].RequestUri!.AbsolutePath);
