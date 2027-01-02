@@ -1138,7 +1138,7 @@ namespace SnowmeetApi.Services.Fnb
                 bool mtLinkedElsewhere = await (
                     from l in _db.meituanOrderLink.AsNoTracking()
                     join o in _db.order.AsNoTracking() on l.order_id equals o.id
-                    where l.active && l.meituan_order_no == mtOrderNo && o.valid == 1 && o.is_test == order.is_test
+                    where l.active && l.meituan_order_no == mtOrderNo && o.valid == 1 && (o.is_test == order.is_test || o.closed == 0)
                     select l.id).AnyAsync(ct);
                 if (mtLinkedElsewhere)
                 {

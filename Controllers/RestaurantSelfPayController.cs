@@ -462,6 +462,20 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             : JsonSerializer.Serialize(new { version = 2, tables }), null);
     }
 
+    // 一张美团单只对应一张小程序订单，测试单也算（用户 2027-01-02 定）。作废的、关闭的不算；有同类的先认同类的。
+    // 只看关联表不够：建单时没取到美团快照的还没有关联，单号只记在收款码上。
+    private async Task<Models.Order?> FindMeituanHolderAsync(string mtNo, bool isTest)
+    {
+        var ids = await db.meituanOrderLink.AsNoTracking().Where(l => l.active && l.meituan_order_no == mtNo).Select(l => l.order_id).ToListAsync();
+        var sessions = await db.restaurantSelfPaySession.AsNoTracking()
+            .Where(x => x.order_id != null && x.tables_json != null && x.tables_json.Contains(mtNo)).ToListAsync();
+        ids.AddRange(sessions.Where(x => MeituanOrderSyncService.ExtractPreMatchedMeituanOrderNo(x.tables_json) == mtNo).Select(x => x.order_id!.Value));
+        if (ids.Count == 0) return null;
+        var test = isTest ? 1 : 0;
+        return await db.order.AsTracking().Where(o => ids.Contains(o.id) && o.valid == 1 && o.closed == 0)
+            .OrderByDescending(o => o.is_test == test).ThenByDescending(o => o.id).FirstOrDefaultAsync();
+    }
+
     private sealed record TableOpenOrder(string MeituanOrderNo, decimal Receivable);
 
     // 该桌还没付款、美团也没结账的小程序订单。出码时没带美团单号（店员手动填金额）就沿用它，免得同一笔账建两张单（用户 2026-12-23 定）。
@@ -471,16 +485,18 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         var table = MeituanOrderSyncService.NormalizeTableNo(tableNo);
         if (table.Length == 0) return null;
         var since = DateTime.Now.AddDays(-1);
-        var test = isTest ? 1 : 0;
         var rows = await (
             from l in db.meituanOrderLink.AsNoTracking()
             join m in db.meituanOrder.AsNoTracking() on l.meituan_order_id equals m.id
             join o in db.order.AsNoTracking() on l.order_id equals o.id
             where l.active && m.status == 200 && m.table_no == table
                 && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource && o.create_date >= since
-                && o.valid == 1 && o.closed == 0 && o.dealed == 0 && o.is_test == test && (o.pay_option == null || o.pay_option != "挂账")
+                && o.valid == 1 && o.closed == 0 && o.dealed == 0 && (o.pay_option == null || o.pay_option != "挂账")
                 && !db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
-            select new { l.meituan_order_no, m.receivable }).Distinct().Take(2).ToListAsync();
+            select new { l.meituan_order_no, m.receivable, o.is_test }).Distinct().Take(10).ToListAsync();
+        // 先认同类的单；只有另一类（测试 / 营业）的也要带出来，由出码那一步拦住，不然手动填金额就绕过一对一了
+        var same = rows.Where(x => x.is_test == (isTest ? 1 : 0)).ToList();
+        if (same.Count > 0) rows = same;
         return rows.Count == 1 ? new TableOpenOrder(rows[0].meituan_order_no, rows[0].receivable) : null;
     }
 
@@ -576,6 +592,14 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     existingOrder = await db.order.AsTracking()
                         .FirstOrDefaultAsync(o => o.id == matchedSess.order_id.Value && o.valid == 1 && o.is_test == (isTest ? 1 : 0));
                 }
+            }
+
+            if (existingOrder == null)
+            {
+                existingOrder = await FindMeituanHolderAsync(mtNo, isTest);
+                if (existingOrder != null && existingOrder.is_test != (isTest ? 1 : 0))
+                    return Ok(Error(isTest ? $"这张美团单已有营业订单 {existingOrder.code}，不能再建测试订单"
+                        : $"这张美团单已有测试订单 {existingOrder.code}，请先关闭或删除"));
             }
 
             if (existingOrder != null)

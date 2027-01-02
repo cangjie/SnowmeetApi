@@ -92,6 +92,42 @@ public class RestaurantPrepayFollowTests
         Assert.Equal("已支付", Assert.Single(lines).payment_state);
     }
 
+    // 2027-01-02 厅1：美团的加菜还没同步过来，店员先手动追加并收了 28，同步后又加一次，收齐的单变成还差 28
+    [Theory]
+    [InlineData("厅1", true)]
+    [InlineData("厅1", false)]
+    [InlineData("厅2", true)] // 别的桌的明细和这张美团单没关系，照常加
+    public async Task ADishTheStaffAlreadyAppendedByHandIsNotAddedAgain(string table, bool paid)
+    {
+        await using var f = await CoachFixture.Create(); var t = new Table(f);
+        async Task Check(decimal line, decimal total, decimal remaining)
+        {
+            var o = await f.NewContext().order.SingleAsync(x => x.id == t.OrderId);
+            Assert.Equal((line, total, remaining), ((await f.NewContext().restaurantOrder.SingleAsync(x => x.id == t.LineId)).amount!.Value,
+                Math.Round((decimal)o.total_amount, 2), Math.Round((decimal)(o.paying_amount ?? 0), 2)));
+        }
+        await t.Open(200, [], A, B);
+        decimal got = paid ? 220 : 0;
+        if (paid) await t.Pay(220);
+        await new RestaurantOrderAppendService(f.NewContext()).AppendAsync(t.OrderId,
+            new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = table, amount = 20m, checkoutTime = "2027-01-02 19:22" }, 9);
+        decimal Left(decimal total) => Math.Max(0, total - got);
+        await Check(200, 220, Left(220));
+        await t.Meituan(A, B, Beer);
+        if (table == "厅2") { await Check(220, 240, Left(240)); return; }
+        await Check(200, 220, Left(220));
+        // 之后再加菜、退菜，照常跟
+        await t.Meituan(A, B, Beer, K);
+        await Check(300, 320, Left(320));
+        await t.Meituan(A, B, Beer);
+        await Check(200, 220, Left(220));
+        // 加菜比手动追加的多，只加多出来的
+        await new RestaurantOrderAppendService(f.NewContext()).AppendAsync(t.OrderId,
+            new RestaurantAppendRequest { requestId = Guid.NewGuid().ToString(), tableNo = table, amount = 20m, checkoutTime = "2027-01-02 19:30" }, 9);
+        await t.Meituan(A, B, Beer, Beer, K);
+        await Check(300, 340, Left(340));
+    }
+
     [Fact]
     public async Task UnpaidOrderFollowsAndPartialPaymentKeepsTheRestDue()
     {

@@ -37,6 +37,68 @@ public class RestaurantTableReuseTests
         return s.code;
     }
 
+    // 用户 2027-01-02 后门冷柜：同一张美团单既有测试单又有营业单。一张美团单只对应一张小程序订单，测试单也算
+    [Theory]
+    [InlineData(0, true, true)]
+    [InlineData(0, true, false)]   // 手动填金额也绕不过去
+    [InlineData(0, false, true)]   // 还没关联上、只记在收款码上的也算
+    [InlineData(1, true, true)]
+    [InlineData(1, true, false)]
+    [InlineData(1, false, true)]
+    public async Task OneMeituanBillNeverGetsBothATestAndABusinessOrder(int firstIsBusiness, bool linked, bool withNo)
+    {
+        await using var f = await CoachFixture.Create();
+        f.Db.staff.Add(new Staff { id = 28, name = "测试店员", title_level = 300, valid = 1 });
+        await f.Db.SaveChangesAsync();
+        async Task ActAs(bool tester) => await f.NewContext().staffSocialAccount.Where(x => x.staff_id == (tester ? 9 : 28))
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.staff_id, tester ? 28 : 9));
+        bool business = firstIsBusiness == 1;
+        if (!business) await ActAs(true);
+        var (no, orderId) = await First(f);
+        if (!linked) await f.NewContext().meituanOrderLink.ExecuteDeleteAsync();
+        var first = await f.NewContext().order.SingleAsync(o => o.id == orderId);
+        Assert.Equal(business ? 0 : 1, first.is_test);
+        await ActAs(business);
+
+        var body = new RestaurantSelfPayController.CreateBody { flowVersion = 2, allocationMode = "first", billAmount = 100m,
+            meituanOrderNo = withNo ? no : null, tables = new() { new() { tableNo = "厅5" } } };
+        var r = R(await C(f).Create(body, "session-1"));
+        Assert.Equal(1, r.code);
+        Assert.Equal(business ? $"这张美团单已有营业订单 {first.code}，不能再建测试订单" : $"这张美团单已有测试订单 {first.code}，请先关闭或删除", r.message);
+        Assert.Equal(1, await Orders(f));
+
+        // 原来那张关掉以后可以重新建，新单正常关联、跟着美团改价
+        await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(x => x.SetProperty(o => o.closed, 1));
+        body.meituanOrderNo = no;
+        r = R(await C(f).Create(body, "session-1"));
+        Assert.True(r.code == 0, r.message);
+        Assert.Equal(2, await Orders(f));
+        var next = await f.NewContext().order.OrderByDescending(o => o.id).FirstAsync(o => o.type == "餐饮");
+        Assert.Equal(business ? 1 : 0, next.is_test);
+        Assert.True(await f.NewContext().meituanOrderLink.AnyAsync(l => l.active && l.order_id == next.id && l.meituan_order_no == no));
+        var mt = await f.NewContext().meituanOrder.SingleAsync(m => m.order_no == no);
+        mt.receivable = mt.amount = 120m;
+        Assert.True(await new RestaurantMeituanFollowService(f.NewContext()).FollowAsync(mt, new(200, 100m, 100m)));
+    }
+
+    // 以前已经同时有两张的：各自沿用自己那张，不受影响
+    [Fact]
+    public async Task OrdersThatWereAlreadyDoubledKeepWorking()
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f);
+        f.Db.staff.Add(new Staff { id = 28, name = "测试店员", title_level = 300, valid = 1 });
+        await f.Db.SaveChangesAsync();
+        var test = await new SnowmeetApi.Services.RestaurantOrderService(f.NewContext()).CreateAsync(new() { requestId = Guid.NewGuid().ToString(), tableNo = "厅5", amount = 100m, isTest = true }, 28, true);
+        var old = await f.NewContext().meituanOrderLink.SingleAsync();
+        f.Db.meituanOrderLink.Add(new MeituanOrderLink { meituan_order_id = old.meituan_order_id, meituan_order_no = no, order_id = test.id,
+            restaurant_order_id = (await f.NewContext().restaurantOrder.SingleAsync(r => r.order_id == test.id)).id, match_tier = "PRE_MATCH", match_reason = "", active = true, create_date = DateTime.Now });
+        await f.Db.SaveChangesAsync();
+        Assert.Equal(orderId, (await Issue(f, 100m, no)).GetProperty("orderId").GetInt32());
+        Assert.Equal(orderId, (await Issue(f, 100m)).GetProperty("orderId").GetInt32());
+        Assert.Equal(2, await Orders(f));
+    }
+
     [Theory]
     [InlineData(100)]
     [InlineData(90)]
@@ -134,6 +196,47 @@ public class RestaurantTableReuseTests
         }
         Assert.False(await StoppedAfterOpeningTable(491));
         Assert.True(await StoppedAfterOpeningTable(500)); // 金额真的又变了，照旧作废
+    }
+
+    // 用户 2027-01-02：收银机结了账、小程序还没收到钱的桌，翻台前一直要看得到
+    [Theory]
+    [InlineData("none", 1)]
+    [InlineData("paid", 0)]
+    [InlineData("onAccount", 0)]
+    [InlineData("closed", 0)]
+    [InlineData("meituanOpen", 0)]   // 还没结账的走原来的未收款
+    [InlineData("nextUnpaid", 0)]    // 翻台：美团又开了新单
+    [InlineData("otherTable", 1)]
+    [InlineData("nextLinked", 0)]    // 翻台：新单已经结完
+    [InlineData("nextMini", 0)]      // 翻台：小程序新建了单
+    [InlineData("stillListed", 0)]   // 采集机名单还没更新
+    public async Task TablesSettledInMeituanButUnpaidStayUntilTurnedOver(string change, int expected)
+    {
+        await using var f = await CoachFixture.Create();
+        var (no, orderId) = await First(f);
+        var opened = DateTime.Now.AddHours(-2);
+        await f.NewContext().meituanOrder.Where(m => m.order_no == no).ExecuteUpdateAsync(s => s.SetProperty(m => m.status, change == "meituanOpen" ? 200 : 300)
+            .SetProperty(m => m.status_name, "已结账").SetProperty(m => m.order_time, opened).SetProperty(m => m.checkout_time, DateTime.Now.AddMinutes(-30)));
+        await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.create_date, DateTime.Now.AddHours(-1)));
+        if (change == "paid") { f.Db.orderPayment.Add(new OrderPayment { order_id = orderId, amount = 100, pay_method = "现金", status = "支付成功", valid = 1 }); await f.Db.SaveChangesAsync(); }
+        if (change == "onAccount") await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.pay_option, "挂账"));
+        if (change == "closed") await f.NewContext().order.Where(o => o.id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.closed, 1));
+        if (change == "nextLinked") { f.Db.meituanOrder.Add(new MeituanOrder { order_no = "NEXT", meituan_order_id = "NEXT", kind = "店内", status = 300, status_name = "已结账", table_no = "厅5",
+            order_time = DateTime.Now.AddMinutes(-10), business_date = DateTime.Today, content_hash = "h", latest_json = "{}" }); await f.Db.SaveChangesAsync(); }
+        if (change == "nextMini") await new SnowmeetApi.Services.RestaurantOrderService(f.NewContext()).CreateAsync(new() { requestId = Guid.NewGuid().ToString(), tableNo = "厅5", amount = 30m }, 9);
+
+        var listed = change == "stillListed" ? no : "NEXT";
+        var table = change == "otherTable" ? "厅6" : "厅5";
+        var body = JsonSerializer.Serialize(new { ok = true, orders = change is "nextUnpaid" or "otherTable" or "stillListed" ? new[] { new { order_no = listed, raw_table_name = $"【{table}】", table_no = table,
+            detail = new { orderBase = new { orderNo = listed, status = 200, amount = 5000, receivable = 5000, orderTime = new DateTimeOffset(DateTime.Now.AddMinutes(-5)).ToUnixTimeMilliseconds() } } } } : [] });
+        var trigger = new MeituanCollectorTriggerClient(new HttpClient(new Answer(body)), () => new MeituanCollectorTriggerClient.TriggerConfig { url = "http://172.31.40.36:9223", token = "tok-secret-123" });
+        var ctrl = new SnowmeetApi.Controllers.Fnb.MeituanCollectorController(null!, trigger, f.NewContext())
+            { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+        var data = ((ApiResult<MeituanOrderViewService.TableUnpaidMeituanResponse>)((OkObjectResult)(await ctrl.TableUnpaidOrders(null, "session-7", false, true)).Result!).Value!).data!;
+        Assert.Equal(expected, data.settledUnpaidOrders.Count);
+        if (expected == 0) return;
+        var row = data.settledUnpaidOrders[0];
+        Assert.Equal((no, "厅5", 100m, (int?)orderId, "未支付"), (row.orderNo, row.tableNo, row.receivable, row.orderId, row.orderState));
     }
 
     // 用户 2026-12-31：散1 有张 12-28 的单一直没结，自助收款查不到。更早的单独列出来，新版小程序才查

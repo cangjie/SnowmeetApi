@@ -320,6 +320,8 @@ namespace SnowmeetApi.Controllers.Fnb
             var syncItems = MeituanOrderViewService.ParseCollectorUnpaidSyncItems(el);
             MeituanUnpaidSnapshotCache.PutRange(syncItems);
 
+            if (all && _db != null) parsed.settledUnpaidOrders = await LoadSettledUnpaidAsync(parsed.orders, includeTestLinks, ct);
+
             if (!all)
             {
                 parsed.orders = parsed.orders
@@ -499,6 +501,53 @@ namespace SnowmeetApi.Controllers.Fnb
                 message = "",
                 data = parsed
             });
+        }
+
+        // 收银机上结了账、小程序还没收到钱的单，翻台前一直要在桌台上看得到（用户 2027-01-02）。
+        // 翻台 = 这桌后来又开了单：美团现在的未结单、库里的美团单、或者小程序新建的单，有一样就算。
+        // 翻台后的单要是没用过小程序、直接在收银机结掉了，库里没有它，这里看不出来。
+        async Task<List<MeituanOrderViewService.MeituanOrderDetailView>> LoadSettledUnpaidAsync(
+            IReadOnlyList<MeituanOrderViewService.MeituanOrderDetailView> open, bool includeTest, System.Threading.CancellationToken ct)
+        {
+            var testSince = DateTime.Today.AddDays(-1); // 以前的测试单不再提
+            var rows = await (
+                from l in _db!.meituanOrderLink.AsNoTracking()
+                join mo in _db.meituanOrder.AsNoTracking() on l.meituan_order_id equals mo.id
+                join o in _db.order.AsNoTracking() on l.order_id equals o.id
+                where l.active && mo.status == 300 && mo.table_no != null && mo.table_no != "" && mo.order_time != null
+                      && o.valid == 1 && o.closed == 0 && o.dealed == 0 && (o.pay_option == null || o.pay_option != "挂账")
+                      && (o.is_test == 0 || (includeTest && o.create_date >= testSince))
+                      && !_db.orderPayment.Any(p => p.order_id == o.id && p.valid == 1 && p.status == "支付成功")
+                      && !_db.meituanOrder.Any(n => n.table_no == mo.table_no && n.order_time > mo.order_time)
+                orderby mo.order_time descending
+                select new { l, mo, o.code, o.paying_amount, o.is_test }).ToListAsync(ct);
+            if (rows.Count == 0) return new();
+
+            var since = rows.Min(r => r.mo.checkout_time ?? r.mo.order_time!.Value);
+            var later = await (
+                from r in _db.restaurantOrder.AsNoTracking()
+                join o in _db.order.AsNoTracking() on r.order_id equals o.id
+                where !r.deleted && o.valid == 1 && o.create_date > since
+                select new { r.order_id, r.table_no, o.create_date }).ToListAsync(ct);
+            bool TurnedOver(string table, DateTime opened, DateTime settled, int orderId) =>
+                open.Any(x => MeituanOrderSyncService.NormalizeTableNo(x.tableNo) == table && DateTime.TryParse(x.orderTime, out var at) && at > opened)
+                || later.Any(x => x.order_id != orderId && x.create_date > settled && MeituanOrderSyncService.NormalizeTableNo(x.table_no) == table);
+
+            // 刚结账、采集机的未结名单还没更新的，名单里已经有它，不重复列
+            return rows.Where(r => open.All(x => x.orderNo != r.mo.order_no) && !TurnedOver(r.mo.table_no!, r.mo.order_time!.Value, r.mo.checkout_time ?? r.mo.order_time.Value, r.l.order_id))
+                .Select(r => new MeituanOrderViewService.MeituanOrderDetailView
+                {
+                    orderNo = r.mo.order_no,
+                    status = r.mo.status,
+                    statusName = r.mo.status_name ?? "已结账",
+                    tableNo = r.mo.table_no,
+                    receivable = decimal.Round(r.paying_amount > 0 ? (decimal)r.paying_amount : r.mo.receivable, 2),
+                    orderTime = r.mo.order_time!.Value.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                    orderId = r.l.order_id,
+                    orderCode = r.code ?? "",
+                    orderState = "未支付",
+                    restaurantOrderId = r.l.restaurant_order_id
+                }).ToList();
         }
 
         // 更早的未结单和今天、昨天的一起查完关联订单，再单独拿出来，免得被自动选中

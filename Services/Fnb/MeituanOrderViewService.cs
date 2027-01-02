@@ -140,6 +140,8 @@ namespace SnowmeetApi.Services.Fnb
             public bool refreshPending { get; set; }
             public MeituanOrderDetailView? matchedOrder { get; set; }
             public List<MeituanOrderDetailView> linkedOrders { get; set; } = new();
+            // 美团已结账、小程序还没付款、桌子还没翻台的；只在查全部桌台时返回
+            public List<MeituanOrderDetailView> settledUnpaidOrders { get; set; } = new();
             public MeituanOrderDetailView? recentLinkedOrder { get; set; }
             public List<MeituanOrderDetailView> orders { get; set; } = new();
             // 前天及更早、一直没结账的单（关联没关联小程序订单都在这里），只在 includeOlder 时查；不能自动选，要店员点

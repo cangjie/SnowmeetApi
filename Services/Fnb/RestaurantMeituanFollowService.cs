@@ -21,6 +21,7 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
     public sealed record Previous(int Status, decimal Amount, decimal Receivable);
     const string LogScene = "修改餐饮明细";
     const string MemoPrefix = "美团同步应收 ";
+    static readonly Regex FollowMemo = new(@"→(\d+(?:\.\d+)?)(?:，含手动追加 (\d+(?:\.\d+)?))?$", RegexOptions.Compiled);
     static readonly Regex RateReason = new(@"^(\d+(?:\.\d+)?)折$", RegexOptions.Compiled);
 
     static decimal R2(decimal v) => Math.Round(v, 2, MidpointRounding.AwayFromZero);
@@ -30,7 +31,8 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
     {
         // 美团已结账的旧单不动；关闭、作废的美团单可能是并台转台，也不自动清零
         if (prev.Status != 200 || (mt.status != 200 && mt.status != 300)) return false;
-        var links = await db.meituanOrderLink.AsNoTracking().Where(l => l.active && l.meituan_order_no == mt.order_no).ToListAsync(ct);
+        var links = await db.meituanOrderLink.AsNoTracking().Where(l => l.active && l.meituan_order_no == mt.order_no
+            && db.order.Any(o => o.id == l.order_id && o.valid == 1 && o.closed == 0)).ToListAsync(ct); // 关掉的测试单不算，不然新单不跟着改价
         if (links.Count != 1 || links[0].match_tier == "ON_ACCOUNT") return false;
         var link = links[0];
         if (await db.meituanOrderLink.AsNoTracking().CountAsync(l => l.active && l.order_id == link.order_id, ct) != 1) return false;
@@ -48,17 +50,29 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
             var valid = await db.discount.AsTracking().Where(d => d.order_id == order.id && d.valid == 1).ToListAsync(ct);
             var mini = valid.Where(d => d.sub_biz_type == RestaurantDiscountService.MiniSelfPaySubBizType).OrderBy(d => d.id).ToList();
             var oldMini = mini.Sum(Amt);
-            var oldBase = R2(line.amount!.Value + oldMini);
-            if (!(await KnownBasesAsync(order.id, line.id, prev, ct)).Contains(oldBase)) return false;
+            // 店员常在美团的加菜同步过来之前，先在小程序里手动追加同一笔钱（用户 2027-01-02）：追加过的从美团涨的里面扣掉，不再加一次。
+            // covered 是以前已经这样扣过的，记在上次同步的日志里
+            var table = MeituanOrderSyncService.NormalizeTableNo(line.table_no);
+            var appended = R2((await db.restaurantOrder.AsNoTracking().Where(r => r.order_id == order.id && r.id != line.id && !r.deleted
+                    && r.amount != null && r.entertain != true).ToListAsync(ct))
+                .Where(r => MeituanOrderSyncService.NormalizeTableNo(r.table_no) == table).Sum(r => r.amount!.Value));
+            var (known, logged) = await KnownBasesAsync(order.id, line.id, prev, ct);
+            var covered = Math.Min(logged, appended);
+            var oldBase = R2(line.amount!.Value + oldMini + covered);
+            if (!known.Contains(oldBase)) return false;
 
             // 店员常把小程序里的优惠在美团上照着再做一遍，这部分不能再扣一次：两边都有优惠时只跟原价的变化
             var newBase = R2(mini.Count == 0 || mt.discount == 0m ? mt.receivable : oldBase + mt.amount - prev.Amount);
             if (newBase == oldBase || newBase < 0m) return false;
+            var newCovered = covered + Math.Min(appended - covered, Math.Max(0m, newBase - oldBase));
+            var newGross = R2(newBase - newCovered);
 
             var now = DateTime.Now;
             var kept = Recalculate(mini, newBase, mt.latest_json);
             var newMini = kept.Sum(x => x.Amount);
-            var newAmount = Math.Max(0m, newBase - newMini);
+            // 追加的明细比美团剩下的还多、或者优惠大过这条明细：说不清该减哪条，留给店员
+            if (newCovered > 0m && newGross < newMini) return false;
+            var newAmount = Math.Max(0m, newGross - newMini);
             if (newAmount < line.discount_amount) return false;
             string Snapshot() => JsonSerializer.Serialize(new { line.table_no, line.amount, line.discount_amount, line.entertain, line.checkout_time, line.memo });
             var before = Snapshot();
@@ -72,7 +86,7 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
                         memo = d.memo, staff_id = d.staff_id, member_id = d.member_id, valid = 1, create_date = now, update_date = now });
             }
             // 原价只按这条明细的变化量增减，其它明细和优惠不受影响
-            order.total_amount = (double)R2((decimal)order.total_amount + (newAmount + newMini) - oldBase);
+            order.total_amount = (double)R2((decimal)order.total_amount + (newAmount + newMini) - (oldBase - covered));
             line.amount = newAmount;
             var due = Math.Max(0m, R2((decimal)order.total_amount - valid.Where(d => !mini.Contains(d)).Sum(d => (decimal)d.amount) - newMini));
             var netPaid = await NetPaidAsync(db, order.id, ct);
@@ -81,7 +95,8 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
             foreach (var s in await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == order.id && !x.stopped && x.submission_json == null).ToListAsync(ct))
                 s.stopped = true;
             db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("restaurant_order", "detail", line.id, LogScene, null, null, before, Snapshot(),
-                FormattableString.Invariant($"{MemoPrefix}{oldBase:0.00}→{newBase:0.00}")));
+                FormattableString.Invariant($"{MemoPrefix}{oldBase:0.00}→{newBase:0.00}")
+                + (newCovered > 0m ? FormattableString.Invariant($"，含手动追加 {newCovered:0.00}") : "")));
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
             return true;
@@ -108,7 +123,7 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
     }
 
     // 订单金额等于其中任何一个，说明没被人手动改过：变化前的美团应收、出码时的美团应收、上次同步到的应收
-    async Task<HashSet<decimal>> KnownBasesAsync(int orderId, int lineId, Previous prev, CancellationToken ct)
+    async Task<(HashSet<decimal> known, decimal covered)> KnownBasesAsync(int orderId, int lineId, Previous prev, CancellationToken ct)
     {
         var result = new HashSet<decimal> { R2(prev.Receivable) };
         var session = await db.restaurantSelfPaySession.AsNoTracking().Where(s => s.order_id == orderId).OrderByDescending(s => s.id)
@@ -117,8 +132,9 @@ public sealed class RestaurantMeituanFollowService(ApplicationDBContext db)
         var memo = await db.coreDataModLog.AsNoTracking().Where(l => l.table_name == "restaurant_order" && l.field_name == "detail" && l.key_value == lineId
                 && l.scene == LogScene && l.manual_memo != null && l.manual_memo.StartsWith(MemoPrefix))
             .OrderByDescending(l => l.id).Select(l => l.manual_memo).FirstOrDefaultAsync(ct);
-        if (memo != null && decimal.TryParse(memo[(memo.IndexOf('→') + 1)..], NumberStyles.Number, CultureInfo.InvariantCulture, out var applied)) result.Add(R2(applied));
-        return result;
+        var applied = FollowMemo.Match(memo ?? "");
+        if (applied.Success) result.Add(R2(decimal.Parse(applied.Groups[1].Value, CultureInfo.InvariantCulture)));
+        return (result, applied.Groups[2].Success ? decimal.Parse(applied.Groups[2].Value, CultureInfo.InvariantCulture) : 0m);
     }
 
     sealed record Kept(Discount Source, decimal Amount);
