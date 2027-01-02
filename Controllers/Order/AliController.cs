@@ -506,7 +506,7 @@ namespace SnowmeetApi.Controllers
             {
                 return null;
             }
-            string notify = "https://" + _http.HttpContext.Request.Host.Value + "/api/Ali/CallBack";
+            string notify = "https://" + SnowmeetApi.Helpers.PaymentNotifyRules.Host(_http.HttpContext.Request.Host) + "/api/Ali/CallBack";
             AlipayTradePrecreateRequest request = new AlipayTradePrecreateRequest();
             request.SetNotifyUrl(notify);
             payment.notify = notify;

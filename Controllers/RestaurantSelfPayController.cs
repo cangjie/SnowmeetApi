@@ -730,7 +730,8 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
-        return await CreateForOrderCore(body, staff, false);
+        await SettlePaidWepayAsync(body?.orderId ?? 0);
+        return await CreateForOrderCore(body!, staff, false);
     }
 
     private async Task<ActionResult<ApiResult<object?>>> CreateForOrderCore(OrderCodeBody body, Staff staff, bool staffPay)
@@ -1105,6 +1106,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 throw new InvalidOperationException("订单不存在或已关闭");
             memberId = await PayForMemberService.EnsureAsync(db, contact, "餐饮挂账");
         }
+        await SettlePaidWepayAsync(orderId);
         return await RentAppendOrderLock.Run(db, orderId, async () => {
             var order = await db.order.AsTracking().Include(o => o.discounts).FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1);
             if (order == null || order.closed == 1 || order.type != "餐饮") throw new InvalidOperationException("订单不存在或已关闭");
@@ -1212,6 +1214,44 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         return (orderId, null);
     }
 
+    // 测试时替换，不真的去问微信
+    internal Func<OrderPayment, Task<string?>>? WepayPaidQuery { get; set; }
+
+    // 上一笔微信其实付成了、只是通知没到：再收款之前先问微信，付成的补记上，免得取消不掉或重复收。返回补记的金额
+    private async Task<decimal> SettlePaidWepayAsync(int orderId)
+    {
+        var pending = await db.orderPayment.AsNoTracking().Where(p => p.order_id == orderId && p.valid == 1 && p.status == "待支付"
+            && p.pay_method == "微信支付" && p.prepay_id != null && p.out_trade_no != null
+            && db.order.Any(o => o.id == orderId && o.type == "餐饮" && o.order_source == RestaurantOrder.OrderSource)).ToListAsync();
+        decimal settled = 0;
+        foreach (var payment in pending)
+        {
+            string? transId;
+            try { transId = await (WepayPaidQuery ?? new TenpayController(db, config, http).QueryPaidTransactionAsync)(payment); }
+            catch (Exception ex) { Console.Error.WriteLine($"向微信核实付款失败 paymentId={payment.id}: {ex.Message}"); continue; }
+            if (transId == null) continue;
+            var now = DateTime.Now;
+            // 通知可能同时到，只有把待支付改成功的那一边往下登记
+            if (await db.orderPayment.Where(p => p.id == payment.id && p.valid == 1 && p.status == "待支付").ExecuteUpdateAsync(x => x
+                .SetProperty(p => p.status, "支付成功").SetProperty(p => p.wepay_trans_id, transId)
+                .SetProperty(p => p.paid_date, now).SetProperty(p => p.update_date, now)) == 1)
+            {
+                db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("order_payment", "status", payment.id, "向微信核实已支付", null, null, "待支付", "支付成功", null));
+                await db.SaveChangesAsync();
+                await new OrderController(db, config, http).DealSuccessPaidOrder(orderId, payment.id);
+            }
+            settled += (decimal)payment.amount;
+        }
+        db.ChangeTracker.Clear();
+        return settled;
+    }
+    // 补记了上一笔，这次就不再收；页面提示后按最新的应付接着收
+    private async Task<object> SettledView(int orderId, decimal settled)
+    {
+        var order = await db.order.AsNoTracking().SingleAsync(o => o.id == orderId);
+        return new { orderId, settled, orderCode = order.code ?? "", remaining = Math.Round((decimal)(order.paying_amount ?? 0), 2) };
+    }
+
     private static readonly string[] CounterMethods = { "现金", "京东收银" };
 
     // 现金、京东收银：店员填金额点确认就算收到。可以少收（剩下的继续待付），多收的算预付余额
@@ -1226,6 +1266,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         {
             var (orderId, error) = await PrepareCollectAsync(body!);
             if (error != null) return Ok(Error(error));
+            if (await SettlePaidWepayAsync(orderId) is var settled and > 0) return Ok(OkData(await SettledView(orderId, settled)));
             var paidError = await new OrderController(db, config, http).CollectRestaurantAtCounterAsync(orderId, method, body!.amount, body.due, sessionKey);
             if (paidError != null) return Ok(Error(paidError));
             // 应付变了，之前出的码都不能再收
@@ -1251,6 +1292,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             if (await CustomerSession(sessionKey, false) == null) return Ok(Error("登录信息失效，请重新登录"));
             var (orderId, error) = await PrepareCollectAsync(body!);
             if (error != null) return Ok(Error(error));
+            if (await SettlePaidWepayAsync(orderId) is var settled and > 0) return Ok(OkData(await SettledView(orderId, settled)));
             var issued = await CreateForOrderCore(new OrderCodeBody { orderId = orderId, payForPhone = phone }, staff, true);
             if (Unwrap(issued) is { code: not 0 } failed) return Ok(failed);
             var s = await db.restaurantSelfPaySession.AsNoTracking().Where(x => x.order_id == orderId && x.staff_id == staff.id).OrderByDescending(x => x.id).FirstAsync();

@@ -2797,7 +2797,7 @@ namespace SnowmeetApi.Controllers
                     return Ok(new ApiResult<OrderPayment?>() { code = 1, message = "支付宝证书加载失败：" + e.Message, data = null });
                 }
 
-                string notifyUrl = "https://" + _http.HttpContext.Request.Host.Value + "/api/Ali/CallBack";
+                string notifyUrl = "https://" + SnowmeetApi.Helpers.PaymentNotifyRules.Host(_http.HttpContext.Request.Host) + "/api/Ali/CallBack";
                 AlipayTradeCreateRequest req = new AlipayTradeCreateRequest();
                 req.SetNotifyUrl(notifyUrl);
                 Aop.Api.Domain.AlipayTradeCreateModel model = new Aop.Api.Domain.AlipayTradeCreateModel();

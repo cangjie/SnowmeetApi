@@ -101,7 +101,7 @@ namespace SnowmeetApi.Controllers
                 details.Add(item);
             }
             detail.GoodsList = details;
-            string notifyUrl = "https://" + _http.HttpContext.Request.Host.Value + "/api/Tenpay/TenpayPaymentCallBack/" + payment.mch_id.ToString();
+            string notifyUrl = "https://" + SnowmeetApi.Helpers.PaymentNotifyRules.Host(_http.HttpContext.Request.Host) + "/api/Tenpay/TenpayPaymentCallBack/" + payment.mch_id.ToString();
             payment.notify = notifyUrl;
             _db.orderPayment.Entry(payment).State = EntityState.Modified;
             await _db.SaveChangesAsync();
@@ -2093,6 +2093,19 @@ namespace SnowmeetApi.Controllers
             }
             return mchId;
         }
+        // 向微信查这笔付成了没有：付成了返回微信交易号，没付成返回 null
+        [NonAction]
+        public async Task<string?> QueryPaidTransactionAsync(OrderPayment payment)
+        {
+            WepayKey key = await _db.wepayKeys.AsNoTracking().FirstAsync(k => k.id == payment.mch_id);
+            var client = await GetClient(key.id);
+            var res = await client.ExecuteGetPayTransactionByOutTradeNumberAsync(new GetPayTransactionByOutTradeNumberRequest
+            {
+                OutTradeNumber = payment.out_trade_no.Trim(),
+                MerchantId = key.mch_id.Trim()
+            });
+            return res.TradeState == "SUCCESS" ? res.TransactionId : null;
+        }
         [HttpGet("{paymentId}")]
         public async Task<bool> ClosePayment(OrderPayment payment)
         {
@@ -2112,6 +2125,7 @@ namespace SnowmeetApi.Controllers
             }
             else
             {
+                Console.WriteLine($"微信关单失败 paymentId={payment.id}: {res.ErrorCode} {res.ErrorMessage}");
                 return false;
             }
         }

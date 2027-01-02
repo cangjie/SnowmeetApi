@@ -141,6 +141,69 @@ public class RestaurantCounterCollectTests
         Assert.Equal("现金", (await f.NewContext().orderPayment.SingleAsync(p => p.order_id == body.orderId && p.valid == 1)).pay_method);
     }
 
+    // 2027-01-02：店员代付付成了，微信通知没到，再点就报「原收款未能取消」。改成先问微信，付成的补记上，不再收一次
+    [Theory]
+    [InlineData("staff", 100, 0)]
+    [InlineData("staff", 60, 40)]
+    [InlineData("cash", 100, 0)]
+    [InlineData("code", 100, 0)]
+    [InlineData("account", 100, 0)]
+    public async Task APaidWepayWhoseNoticeNeverArrivedIsRecordedInsteadOfCollectedAgain(string next, int amount, int remaining)
+    {
+        await using var f = await CoachFixture.Create();
+        var body = await Target(f, "order");
+        body.amount = amount;
+        var paymentId = View(R(await C(f).StaffPay(body, "session-1"))).GetProperty("paymentId").GetInt32();
+        await f.NewContext().orderPayment.Where(p => p.id == paymentId).ExecuteUpdateAsync(s => s.SetProperty(p => p.prepay_id, "wx1").SetProperty(p => p.out_trade_no, "T_ZF_01"));
+        int asked = 0;
+        var c = C(f);
+        c.WepayPaidQuery = p => { asked++; Assert.Equal(paymentId, p.id); return Task.FromResult<string?>("4200"); };
+        body.payMethod = "现金"; body.amount = 100m;
+        var result = next switch
+        {
+            "staff" => R(await c.StaffPay(body, "session-1")),
+            "cash" => R(await c.Collect(body, "session-1")),
+            "code" => R(await c.CreateForOrder(new() { orderId = body.orderId }, "session-1")),
+            _ => R(await c.MarkOrderOnAccount(new() { orderId = body.orderId, onAccountName = "张三", phone = "13712340001" }, "session-1"))
+        };
+        if (next is "staff" or "cash")
+            Assert.Equal((amount, remaining), (View(result).GetProperty("settled").GetInt32(), View(result).GetProperty("remaining").GetInt32()));
+        else Assert.Equal(1, result.code);
+        Assert.Equal(1, asked);
+        var payment = await f.NewContext().orderPayment.SingleAsync(p => p.order_id == body.orderId);
+        Assert.Equal(("支付成功", "4200", 1), (payment.status, payment.wepay_trans_id, payment.valid));
+        Assert.NotNull(payment.paid_date);
+        var order = await f.NewContext().order.SingleAsync(o => o.id == body.orderId);
+        Assert.Equal((remaining > 0 ? 0 : 1, (double)remaining), (order.dealed, order.paying_amount ?? 0));
+        Assert.Null(order.member_id);
+        Assert.NotEqual("挂账", order.pay_option);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhenWepaySaysUnpaidOrCannotAnswerNothingIsRecorded(bool broken)
+    {
+        await using var f = await CoachFixture.Create();
+        var body = await Target(f, "order");
+        body.amount = 100m;
+        var paymentId = View(R(await C(f).StaffPay(body, "session-1"))).GetProperty("paymentId").GetInt32();
+        await f.NewContext().orderPayment.Where(p => p.id == paymentId).ExecuteUpdateAsync(s => s.SetProperty(p => p.prepay_id, "wx1").SetProperty(p => p.out_trade_no, "T_ZF_01"));
+        var c = C(f);
+        c.WepayPaidQuery = _ => broken ? throw new Exception("timeout") : Task.FromResult<string?>(null);
+        // 测试环境没有商户密钥，关不了微信单：照旧报错，不会多收
+        Assert.Equal(1, R(await c.StaffPay(body, "session-1")).code);
+        Assert.Equal("待支付", (await f.NewContext().orderPayment.SingleAsync(p => p.order_id == body.orderId)).status);
+        Assert.Equal(0, (await f.NewContext().order.SingleAsync(o => o.id == body.orderId)).dealed);
+    }
+
+    [Theory]
+    [InlineData("localhost:5001", "mini.snowmeet.top")]
+    [InlineData("127.0.0.1:5001", "mini.snowmeet.top")]
+    [InlineData("mini.snowmeet.top", "mini.snowmeet.top")]
+    public void LocalTestingSendsPaymentNoticesOnline(string host, string expected)
+        => Assert.Equal(expected, SnowmeetApi.Helpers.PaymentNotifyRules.Host(new HostString(host)));
+
     [Theory]
     [InlineData("code")]
     [InlineData("meituan")]
