@@ -1603,6 +1603,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                                 pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
                                 member_id = s.member_id, open_id = payerOpenId, create_date = DateTime.Now };
                         newPayment.is_proxy_pay = IsProxyMarked(s) || (PayForMemberId(s) is int payForId ? payForId != s.member_id : IsStaffPay(s) || collect && order.member_id != null && order.member_id != s.member_id);
+                        if (IsStaffPay(s)) newPayment.is_staff_paid = 1;
                         db.orderPayment.Add(newPayment);
                         await db.SaveChangesAsync();
                         s.payment_id = newPayment.id;
@@ -1688,6 +1689,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                             pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
                             member_id = memberId, open_id = payerOpenId, create_date = DateTime.Now };
                     payment.is_proxy_pay = IsProxyMarked(s) || (payForMemberId != null ? payForMemberId != memberId : IsStaffPay(s) || collect && order.member_id != null && order.member_id != memberId);
+                    if (IsStaffPay(s)) payment.is_staff_paid = 1;
                     db.orderPayment.Add(payment); await db.SaveChangesAsync(); s.payment_id = payment.id;
                     await db.SaveChangesAsync(); await paymentTx.CommitAsync();
                     return true;

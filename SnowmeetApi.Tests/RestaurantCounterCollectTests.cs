@@ -110,6 +110,7 @@ public class RestaurantCounterCollectTests
         var payment = await f.NewContext().orderPayment.SingleAsync(p => p.order_id == orderId && p.valid == 1);
         Assert.Equal((paymentId, 60d, "微信支付", "待支付"), (payment.id, payment.amount, payment.pay_method, payment.status));
         Assert.True(payment.is_proxy_pay);
+        Assert.Equal(1, payment.is_staff_paid);
         Assert.True((await RestaurantSelfPayAccess.Check(f.NewContext(), paymentId, "session-1")).allowed);
 
         var db = f.NewContext();
@@ -134,7 +135,8 @@ public class RestaurantCounterCollectTests
         var code = View(R(await C(f).CreateForOrder(new() { orderId = body.orderId }, "session-1"))).GetProperty("code").GetString()!;
         View(R(await C(f).Scan(new() { code = code, flowVersion = 2 }, "session-3")));
         View(R(await C(f).Submit(new() { code = code, totalAmount = 100m }, "session-3")));
-        Assert.False((await f.NewContext().orderPayment.SingleAsync(p => p.order_id == body.orderId && p.valid == 1)).is_proxy_pay);
+        var byCustomer = await f.NewContext().orderPayment.SingleAsync(p => p.order_id == body.orderId && p.valid == 1);
+        Assert.Equal((false, (int?)null), (byCustomer.is_proxy_pay, byCustomer.is_staff_paid));
         // 顾客还没付成，店员改收现金：微信那笔作废，只记现金
         body.payMethod = "现金";
         View(R(await C(f).Collect(body, "session-1")));

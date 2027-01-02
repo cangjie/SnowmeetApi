@@ -58,7 +58,7 @@ namespace SnowmeetApi.Models
         public Staff? staff {get; set;}
         [ForeignKey("member_id")]
         public Member? member {get; set;}
-        public int? is_staff_paid {get; set;}
+        public int? is_staff_paid {get; set;}   // 1 = 餐饮「店员代付」：店员用自己的微信付的
         public DateTime? update_date {get; set;}
         public DateTime create_date { get; set; } = DateTime.Now;
         public DateTime? paid_date {get; set;} = null;
