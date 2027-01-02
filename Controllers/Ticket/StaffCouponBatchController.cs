@@ -49,7 +49,7 @@ public sealed class StaffCouponBatchController(ApplicationDBContext db) : Contro
                 return Success(new { batchId = original.id });
             }
             int open = await (from b in db.ticketShareBatch.AsNoTracking() join s in db.staffCouponBatch.AsNoTracking() on b.id equals s.batch_id
-                where s.staff_id == staff!.id && b.valid == 1 && b.max_claims != null && b.claim_count < b.max_claims
+                where s.staff_id == staff!.id && s.order_id == null && b.valid == 1 && b.max_claims != null && b.claim_count < b.max_claims
                 select b.max_claims!.Value - b.claim_count).SumAsync();
             if (open + input.total > 1000) return Error("尚未领取的批次余量合计不能超过 1000 张");
             var batch = new TicketShareBatch { template_id = tpl.id, staff_id = staff!.id, share_type = MiniTicketRules.StaffBatch,
@@ -72,7 +72,9 @@ public sealed class StaffCouponBatchController(ApplicationDBContext db) : Contro
         var rows = await (from b in db.ticketShareBatch.AsNoTracking()
             join st in db.staff.AsNoTracking() on b.staff_id equals st.id into staffs
             from st in staffs.DefaultIfEmpty()
-            where b.template_id == templateId && b.valid != TicketShareBatch.Deleted orderby b.id descending
+            where b.template_id == templateId && b.valid != TicketShareBatch.Deleted
+                && !db.staffCouponBatch.Any(s => s.batch_id == b.id && s.order_id != null) // 餐饮订单赠的在订单详情里看
+            orderby b.id descending
             select new { batch = b, staffName = st == null ? "" : st.name }).ToListAsync();
         var ids = rows.Select(x => x.batch.id).ToList();
         var settings = await db.staffCouponBatch.AsNoTracking().Where(s => ids.Contains(s.batch_id)).ToListAsync();

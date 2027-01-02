@@ -13,6 +13,8 @@ public class StaffCouponBatch
     public int per_person_limit { get; set; }
     [MaxLength(10)] public string mode { get; set; } = "multiple";
     [MaxLength(32)] public string request_id { get; set; } = "";
+    /// <summary>餐饮订单赠券时记是哪张订单赠的；mode：multiple = 扫码每人领一张，direct = 直接发给订单会员。</summary>
+    public int? order_id { get; set; }
 }
 
 [Table("staff_coupon_batch_ticket")]

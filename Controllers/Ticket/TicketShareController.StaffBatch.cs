@@ -29,21 +29,33 @@ public partial class TicketShareController
             if (await _db.ticketShareClaim.AsNoTracking().AnyAsync(c => c.batch_id == batchId && c.member_id == member.id)) return MiniError("你已经领取过这个批次");
             int count = settings.per_person_limit;
             if (count < 1 || batch.max_claims == null || batch.claim_count + count > batch.max_claims) return MiniError("这次分享的券已经领完了");
-            var codes = new System.Collections.Generic.List<string>();
-            for (int i = 0; i < count; i++) {
-                string code = await new TicketController(_db, _config).GetNewTicketCode();
-                if (string.IsNullOrWhiteSpace(code) || codes.Contains(code)) throw new InvalidOperationException("券码生成失败，请重试");
-                codes.Add(code);
-                _db.ticket.Add(new Ticket { code = code, template_id = tpl.id, name = (tpl.name ?? "").Trim(), memo = (tpl.memo ?? "").Trim(),
-                    member_id = member.id, open_id = (member.wechatMiniOpenId ?? "").Trim(), start_date = now, expire_date = expiry,
-                    used = 0, is_active = 1, valid = 1, shared = 0, printed = 0, staff_id = batch.staff_id,
-                    channel = "店员批次分享", miniapp_recept_path = (tpl.miniapp_recept_path ?? "").Trim(), create_date = now });
-                _db.staffCouponBatchTicket.Add(new StaffCouponBatchTicket { ticket_code = code, batch_id = batch.id, member_id = member.id, create_date = now });
-            }
-            _db.ticketShareClaim.Add(new TicketShareClaim { batch_id = batch.id, member_id = member.id, ticket_code = codes[0], claim_date = now.Date, create_date = now });
+            var codes = await IssueBatchTickets(_db, _config, batch, settings, tpl, member, count, now);
             batch.claim_count += count; batch.update_date = now;
             await _db.SaveChangesAsync();
             return new ApiResult<object> { code = 0, message = "", data = new { code = codes[0], count, name = (tpl.name ?? "").Trim() } };
         }));
+    }
+
+    // 按批次给一个会员发券，只加到上下文里，由调用方保存。顾客扫码领取、餐饮订单直接发给会员共用
+    internal static async Task<System.Collections.Generic.List<string>> IssueBatchTickets(Data.ApplicationDBContext db, Microsoft.Extensions.Configuration.IConfiguration config,
+        TicketShareBatch batch, StaffCouponBatch settings, TicketTemplate tpl, Member member, int count, DateTime now)
+    {
+        // 不写 ticket.order_id：会员页会把它当成「用在这张订单上的券」。哪张餐饮单赠的看 staff_coupon_batch.order_id
+        string? orderCode = settings.order_id == null ? null
+            : await db.order.AsNoTracking().Where(o => o.id == settings.order_id).Select(o => o.code).FirstOrDefaultAsync();
+        var codes = new System.Collections.Generic.List<string>();
+        for (int i = 0; i < count; i++) {
+            string code = await new TicketController(db, config).GetNewTicketCode();
+            if (string.IsNullOrWhiteSpace(code) || codes.Contains(code)) throw new InvalidOperationException("券码生成失败，请重试");
+            codes.Add(code);
+            db.ticket.Add(new Ticket { code = code, template_id = tpl.id, name = (tpl.name ?? "").Trim(), memo = (tpl.memo ?? "").Trim(),
+                member_id = member.id, open_id = (member.wechatMiniOpenId ?? "").Trim(), start_date = now, expire_date = TicketTemplateRules.ResolveTicketExpireDate(tpl, now),
+                used = 0, is_active = 1, valid = 1, shared = 0, printed = 0, staff_id = batch.staff_id,
+                channel = settings.order_id == null ? "店员批次分享" : "餐饮赠券", create_memo = settings.order_id == null ? "" : "餐饮订单 " + orderCode + " 赠送",
+                miniapp_recept_path = (tpl.miniapp_recept_path ?? "").Trim(), create_date = now });
+            db.staffCouponBatchTicket.Add(new StaffCouponBatchTicket { ticket_code = code, batch_id = batch.id, member_id = member.id, create_date = now });
+        }
+        db.ticketShareClaim.Add(new TicketShareClaim { batch_id = batch.id, member_id = member.id, ticket_code = codes[0], claim_date = now.Date, create_date = now });
+        return codes;
     }
 }
