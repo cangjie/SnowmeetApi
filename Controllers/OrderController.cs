@@ -1840,6 +1840,15 @@ namespace SnowmeetApi.Controllers
                 // 养护装备和顾客装备列表对不上的项带回给订单详情页做标注
                 await CareEquipmentDiffService.FillAsync(_db, order);
                 if (order.type?.Trim() == "餐饮") await PaymentPayerService.FillAsync(_db, order.payments);
+                if (order.type?.Trim() == "餐饮" && (order.pay_option ?? "").Trim() == "挂账")
+                {
+                    // 哪位店员点的挂账：美团自动建的挂账单没有这条记录
+                    var mark = await (from l in _db.coreDataModLog.AsNoTracking()
+                        join s in _db.staff.AsNoTracking() on l.staff_id equals (int?)s.id
+                        where l.table_name == "Order" && l.field_name == "pay_option" && l.key_value == order.id && l.current_value == "挂账"
+                        orderby l.id descending select new { s.name, l.create_date }).FirstOrDefaultAsync();
+                    if (mark != null) order.onAccountStaff = (mark.name ?? "").Trim() + " " + mark.create_date.ToString("yyyy-MM-dd HH:mm");
+                }
                 return Ok(new ApiResult<SnowmeetApi.Models.Order>()
                 {
                     code = 0,
@@ -2757,7 +2766,8 @@ namespace SnowmeetApi.Controllers
             {
                 // 餐饮店员代付按要归的会员比，不按订单现在的会员
                 int? ownerId = await RestaurantSelfPayController.PayForMemberOfPaymentAsync(_db, payment.id) ?? order.member_id;
-                payment.is_proxy_pay = payerMemberId != null && payerMemberId != ownerId;
+                payment.is_proxy_pay = payerMemberId != null && payerMemberId != ownerId
+                    || await RestaurantSelfPayController.ProxyMarkedPaymentAsync(_db, payment.id);
             }
             payment.member_id = payerMemberId;
             // 付款记录上的单号必须一直是建当前这笔交易用的那个：支付回调按单号找记录。
@@ -2903,8 +2913,23 @@ namespace SnowmeetApi.Controllers
             string? payMethod, bool payLater, string sessionKey, string sessionType = "wechat_mini_openid", double? amount = null)
             => await WithRestaurantPaymentLock(orderId, () => WithCarePaymentLock(orderId, () => EffectUnpaidOrderCore(orderId, payMethod, payLater, sessionKey, sessionType, amount), dispatchVoucher: true));
 
+        // 餐饮现金、京东收银：店员填多少收多少，少收的剩下继续待付。due 是店员屏幕上的应付，和现在对不上就不收（防重复点、金额变了）。
+        // 返回错误提示，成功返回 null
+        internal Task<string?> CollectRestaurantAtCounterAsync(int orderId, string payMethod, decimal amount, decimal? due, string sessionKey)
+            => WithRestaurantPaymentLock(orderId, async () =>
+            {
+                var order = await GetOrder(orderId);
+                var error = RestaurantOnlinePaymentError(order, null);
+                if (error != null) return error == "本单无需在线支付" ? "订单已收款，不用再收" : error;
+                if (due != null && Math.Round((decimal)order.paying_amount!.Value, 2, MidpointRounding.AwayFromZero) != due)
+                    return "应付金额有变化，请核对后重试";
+                var result = await EffectUnpaidOrderCore(orderId, payMethod, false, sessionKey, "wechat_mini_openid", (double)amount, true);
+                dynamic outcome = ((ObjectResult)result.Result!).Value!;
+                return outcome.code == 0 ? null : (string)outcome.message;
+            });
+
         private async Task<ActionResult<ApiResult<Models.Order?>>> EffectUnpaidOrderCore(int orderId,
-            string? payMethod, bool payLater, string sessionKey, string sessionType, double? amount = null)
+            string? payMethod, bool payLater, string sessionKey, string sessionType, double? amount = null, bool counterAmount = false)
         {
             StaffController _staffHelper = new StaffController(_db);
             Staff staff = await _staffHelper.GetStaffBySessionKey(sessionKey, sessionType);
@@ -2988,7 +3013,8 @@ namespace SnowmeetApi.Controllers
             else if (payMethod != null && !payMethod.Trim().Equals("微信支付") && !payMethod.Trim().Equals("支付宝"))
             {
                 double payAmount = (double)(order.paying_amount ?? 0);
-                if (!payLater && order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource
+                if (counterAmount) payAmount = amount!.Value;
+                else if (!payLater && order.type == "餐饮" && order.order_source == RestaurantOrder.OrderSource
                     && (order.pay_option ?? "").Trim() == "挂账" && amount != null)
                 {
                     if (!double.IsFinite(amount.Value) || amount.Value <= 0
@@ -3196,7 +3222,10 @@ namespace SnowmeetApi.Controllers
                     // 已挂会员的养护单一律不转给付款人（别人代付时券、卡、季卡开卡、养护完成赠券都归原会员），
                     // 不论走的是哪条付款路径（OrderVerifiedRules.KeepOrderMemberOnPaid）
                     // 支付宝付免验证订单同样不转归属：付款人没验证过手机号，是谁付的只记在付款记录上（AlipayPayRules）
-                    if (paidOp.is_proxy_pay == false && paidOp.member_id != null
+                    // 餐饮店员勾的「他人代付」只是记录：订单还没有会员时，照旧归付款人
+                    bool proxyRecordOnly = paidOp.is_proxy_pay && order.type?.Trim() == "餐饮" && order.member_id == null
+                        && await RestaurantSelfPayController.ProxyMarkedPaymentAsync(_db, paidOp.id);
+                    if ((paidOp.is_proxy_pay == false || proxyRecordOnly) && paidOp.member_id != null
                         && !OrderVerifiedRules.KeepOrderMemberOnPaid(order.type, order.member_id)
                         && !(paidOp.pay_method?.Trim() == "支付宝"
                              && await AlipayPayRules.SkipsPhoneVerifyAsync(_db, order.member_id)))

@@ -124,6 +124,10 @@ namespace SnowmeetApi.Models
         public DateTime? update_date { get; set; } = null;
         public bool hide {get; set;} = false;
         public bool wechat_unverified { get; set; } = false;
+        // 餐饮挂账：点挂账的店员和时间，只在店员查订单详情时填
+        [NotMapped]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? onAccountStaff { get; set; }
         [NotMapped]
         public string textColor { get; set; } = "";
         [NotMapped]

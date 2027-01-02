@@ -42,7 +42,9 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     public class CreateBody { public int flowVersion { get; set; } public List<TableInput>? tables { get; set; } public string? allocationMode { get; set; } public decimal? billAmount { get; set; } public string? payChannel { get; set; } public string? meituanOrderNo { get; set; } public decimal? meituanReceivable { get; set; } public List<SelfPayDiscountItem>? discounts { get; set; } public string? payForPhone { get; set; } }
     public class OrderCodeBody { public int orderId { get; set; } public string? payChannel { get; set; } public string? payForPhone { get; set; } }
     public class PayForBody { public string? phone { get; set; } }
-    public class MarkOnAccountBody { public int id { get; set; } public string? onAccountName { get; set; } public string? memo { get; set; } }
+    public class MarkOnAccountBody { public int id { get; set; } public string? onAccountName { get; set; } public string? memo { get; set; } public string? phone { get; set; } }
+    // 店员当场收款。id 是收款码（自助收款页），orderId 是订单（订单收款页），给一个就行；due 是店员屏幕上的应付
+    public class CollectBody { public int id { get; set; } public int orderId { get; set; } public string? payMethod { get; set; } public decimal amount { get; set; } public decimal? due { get; set; } public string? phone { get; set; } }
     internal Func<string, string>? AlipayPhoneDecryptor { get; set; }
     private static ApiResult<object?> Error(string message) => new() { code = 1, message = message };
     private static ApiResult<object?> OkData(object? data) => new() { code = 0, message = "", data = data };
@@ -251,6 +253,46 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         ? JsonNode.Parse(json)!.AsObject()[name] : null;
     private static string? PayForPhone(RestaurantSelfPaySession? s) => (string?)JsonField(s?.tables_json, "payForPhone");
     private static int? PayForMemberId(RestaurantSelfPaySession s) => (int?)JsonField(s.tables_json, "payForMemberId");
+    // 店员在自己手机上直接付的：没填顾客手机号时订单也不归店员
+    private static bool IsStaffPay(RestaurantSelfPaySession s) => (bool?)JsonField(s.tables_json, "staffPay") == true;
+    // 店员在收款页勾了「他人代付」（用户 2027-01-02 定）：只在付款记录 is_proxy_pay 上记一笔，以后算积分时可能不计；不改变订单归谁。
+    // 所以会出现付款人就是订单会员、却标了代付的：真正的客人没有记录到，比如秘书替领导付款
+    private static bool IsProxyMarked(RestaurantSelfPaySession s) => (bool?)JsonField(s.tables_json, "proxyPay") == true;
+    internal static async Task<bool> ProxyMarkedPaymentAsync(ApplicationDBContext db, int paymentId)
+    {
+        var s = await db.restaurantSelfPaySession.AsNoTracking().FirstOrDefaultAsync(x => x.payment_id == paymentId);
+        return s != null && IsProxyMarked(s);
+    }
+    public class ProxyPayBody { public int id { get; set; } public bool proxyPay { get; set; } }
+
+    // 收款码出好以后勾选、取消「他人代付」：不换码。同一单还有效的码和还没付成的付款单一起改
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<object?>>> SetProxyPay([FromBody] ProxyPayBody body, string sessionKey)
+    {
+        var staff = await StaffFor(sessionKey);
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
+            var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
+            if (s == null) return Ok(Error(SessionMissing));
+            if (!IndependentTables(s)) return Ok(Error("请先确认桌号"));
+            if (s.payment_id != null && await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == s.payment_id && p.status == "支付成功"))
+                return Ok(Error("已经付款，不能再改"));
+            var sessions = s.order_id == null ? new List<RestaurantSelfPaySession> { s }
+                : await db.restaurantSelfPaySession.AsTracking().Where(x => x.order_id == s.order_id && (x.id == s.id || !x.stopped)).ToListAsync();
+            int? orderMember = s.order_id == null ? null : await db.order.AsNoTracking().Where(o => o.id == s.order_id).Select(o => o.member_id).FirstOrDefaultAsync();
+            foreach (var x in sessions.Where(x => IndependentTables(x) && !IsStaffPay(x)))
+            {
+                var node = JsonNode.Parse(x.tables_json!)!.AsObject();
+                if (body.proxyPay) node["proxyPay"] = true; else node.Remove("proxyPay");
+                x.tables_json = node.ToJsonString();
+                var payment = x.payment_id == null ? null : await db.orderPayment.AsTracking().FirstOrDefaultAsync(p => p.id == x.payment_id && p.valid == 1 && p.status == "待支付");
+                if (payment != null) payment.is_proxy_pay = body.proxyPay || (PayForMemberId(x) is int owner ? owner != payment.member_id
+                    : IsCollect(x) && orderMember != null && orderMember != payment.member_id);
+            }
+            await db.SaveChangesAsync();
+            return Ok(OkData(await View(s, false)));
+        });
+    }
     private static string AttachDiscounts(string json, IReadOnlyList<SelfPayDiscountItem>? discounts)
     {
         if (discounts == null || discounts.Count == 0) return json;
@@ -356,7 +398,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             allocationMode = DefaultAllocation(s) ? "first" : "manual",
             isTest = TestOrder(s), testLocked = false,
             tablesApplied = applied, paymentSucceeded = paid, orderReady, free,
-            meituanOrderNo = customer ? null : MatchedMeituanOrderNo(s),
+            meituanOrderNo = customer ? null : MatchedMeituanOrderNo(s), proxyPay = !customer && IsProxyMarked(s),
             discounts = customer ? null : ExtractDiscounts(s.tables_json),
             // 码对应的订单已经建好（匹配了美团单、订单详情出的）才有明细；手填金额的码付款前没有订单
             bill = customer && live && s.order_id != null && IsPreCreatedOrderSession(s) ? await SelfPayCustomerBill.LoadAsync(db, s.order_id.Value) : null,
@@ -688,6 +730,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        return await CreateForOrderCore(body, staff, false);
+    }
+
+    private async Task<ActionResult<ApiResult<object?>>> CreateForOrderCore(OrderCodeBody body, Staff staff, bool staffPay)
+    {
         var channel = (body?.payChannel ?? "wechat").Trim().ToLowerInvariant();
         if (channel != "wechat" && channel != "alipay") return Ok(Error("支付方式无效"));
         try
@@ -717,7 +764,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                     return Ok(Error("原收款未能取消，请先核查支付状态"));
                 await db.SaveChangesAsync();
                 // 来回切换微信、支付宝时，没扫过的码还用原来那个
-                var reusable = active.FirstOrDefault(x => !x.stopped && x.scan_date == null && x.staff_id == staff.id && IsCollect(x) && PayChannel(x) == channel);
+                var reusable = staffPay ? null : active.FirstOrDefault(x => !x.stopped && !IsStaffPay(x) && x.scan_date == null && x.staff_id == staff.id && IsCollect(x) && PayChannel(x) == channel);
                 if (reusable != null) return Ok(OkData(await View(reusable, false)));
 
                 // 沿用上一个码里记的美团单号、桌号和优惠，美团匹配和同步都要用
@@ -733,7 +780,11 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
                 node["isTest"] = order.is_test == 1;
                 node["preCreatedOrder"] = true;
                 node["collectDue"] = due;
-                node.Remove("payForPhone"); node.Remove("payForMemberId");
+                node.Remove("payForPhone"); node.Remove("payForMemberId"); node.Remove("staffPay");
+                // 「他人代付」只管这一笔：换码时沿用，已经付成的（收剩下的钱）重新勾
+                if (staffPay || (latest?.payment_id != null && await db.orderPayment.AsNoTracking().AnyAsync(p => p.id == latest.payment_id && p.status == "支付成功")))
+                    node.Remove("proxyPay");
+                if (staffPay) node["staffPay"] = true;
                 if (mtReceivable is decimal mt) node["mtReceivable"] = Math.Round(mt, 2); else node.Remove("mtReceivable");
                 var token = Guid.NewGuid().ToString("N").Substring(0, 31);
                 var session = new RestaurantSelfPaySession { code = (channel == "alipay" ? "rs_a" : "rs_v") + token, staff_id = staff.id,
@@ -1031,7 +1082,7 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         });
     }
 
-    public class MarkOrderOnAccountBody { public int orderId { get; set; } public string? onAccountName { get; set; } public string? memo { get; set; } }
+    public class MarkOrderOnAccountBody { public int orderId { get; set; } public string? onAccountName { get; set; } public string? memo { get; set; } public string? phone { get; set; } }
 
     // 订单详情页把未收款的餐饮单转挂账（收款页走下面的 MarkOnAccount）
     [HttpPost]
@@ -1039,12 +1090,21 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
     {
         var staff = await StaffFor(sessionKey);
         if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
-        try { return Ok(OkData(await MarkOrderOnAccountCore(body.orderId, body.onAccountName, body.memo, staff.id, "餐饮订单详情转挂账"))); }
+        try { return Ok(OkData(await MarkOrderOnAccountCore(body.orderId, body.onAccountName, body.memo, staff.id, "餐饮订单详情转挂账", body.phone))); }
         catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
     }
 
-    private async Task<object> MarkOrderOnAccountCore(int orderId, string? onAccountName, string? memo, int staffId, string scene)
+    private async Task<object> MarkOrderOnAccountCore(int orderId, string? onAccountName, string? memo, int staffId, string scene, string? phone)
     {
+        // 新版小程序必须带顾客姓名和电话；旧版不带 phone，照旧
+        var contact = CheckOnAccountContact(onAccountName, phone);
+        int? memberId = null;
+        if (contact != null)
+        {
+            if (!await db.order.AsNoTracking().AnyAsync(o => o.id == orderId && o.valid == 1 && o.closed == 0 && o.type == "餐饮"))
+                throw new InvalidOperationException("订单不存在或已关闭");
+            memberId = await PayForMemberService.EnsureAsync(db, contact, "餐饮挂账");
+        }
         return await RentAppendOrderLock.Run(db, orderId, async () => {
             var order = await db.order.AsTracking().Include(o => o.discounts).FirstOrDefaultAsync(o => o.id == orderId && o.valid == 1);
             if (order == null || order.closed == 1 || order.type != "餐饮") throw new InvalidOperationException("订单不存在或已关闭");
@@ -1060,6 +1120,14 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             order.paying_amount = (double)due;
             order.source_order_no = "oa_selfpay:" + order.id;
             order.update_date = DateTime.Now;
+            if (contact != null)
+            {
+                // 挂账归这位顾客：姓名电话记在订单上，以后还款、核对都按他
+                if (order.member_id != memberId) order.wechat_unverified = false;
+                order.member_id = memberId;
+                order.contact_name = onAccountName!.Trim();
+                order.contact_num = contact;
+            }
             var nameTrimmed = string.IsNullOrWhiteSpace(onAccountName) ? null : onAccountName.Trim();
             var memoTrimmed = string.IsNullOrWhiteSpace(memo) ? null : memo.Trim();
             var lines = await db.restaurantOrder.AsTracking().Where(r => r.order_id == orderId && !r.deleted).ToListAsync();
@@ -1075,9 +1143,132 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
             db.coreDataModLog.Add(CoreDataModLog.CreateManualLog("Order", "pay_option", order.id, scene,
                 order.member_id, staffId, prevPayOption, "挂账", memoTrimmed));
             await db.SaveChangesAsync();
+            if (contact != null) await new OrderController(db, config, http).SupplementMemberProfileFromOrder(order);
             return new { orderId = order.id, orderCode = order.code ?? "" };
         });
     }
+
+    private static string? CheckOnAccountContact(string? name, string? phone)
+    {
+        if (phone == null) return null;
+        var length = (name ?? "").Trim().Length;
+        if (length == 0) throw new InvalidOperationException("请填写顾客姓名");
+        if (length > 50) throw new InvalidOperationException("顾客姓名太长");
+        return PayForMemberService.NormalizePhone(phone) ?? throw new InvalidOperationException("请填写顾客手机号");
+    }
+
+    // 手填金额的码平时要等顾客付款才建订单；店员当场收款、挂账时先按应付金额建好。调用时已持有这个码的锁。返回错误提示，成功返回 null
+    private async Task<string?> EnsureSessionOrderAsync(RestaurantSelfPaySession s)
+    {
+        if (s.order_id == null)
+        {
+            var tables = Tables(s);
+            if (tables.Length == 0 || s.bill_amount == null) return "请先确认桌号和账单金额";
+            var req = new RestaurantOrderRequest
+            {
+                requestId = LineId(s.code, 0).ToString(),
+                tableNo = tables[0].tableNo,
+                amount = s.bill_amount.Value,
+                isTest = TestOrder(s)
+            };
+            var created = await new RestaurantOrderService(db).CreateAsync(req, s.staff_id, TestOrder(s));
+            created.source_order_no = s.code;
+            created.dealed = 0;
+            created.paying_amount = (double)s.bill_amount.Value;
+            s.order_id = created.id;
+            await db.SaveChangesAsync();
+            var preDiscounts = ExtractDiscounts(s.tables_json);
+            if (preDiscounts.Count > 0)
+            {
+                await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(created.id, s.bill_amount.Value, preDiscounts, s.staff_id);
+            }
+        }
+        return null;
+    }
+
+    private static string? AmountError(decimal amount) => amount <= 0 || amount > 10000000m || decimal.Round(amount, 2) != amount ? "请填写正确的金额" : null;
+
+    // 店员当场收款前：找到订单（手填金额的码先建单），核对应付没变。返回订单号或错误提示
+    private async Task<(int orderId, string? error)> PrepareCollectAsync(CollectBody body)
+    {
+        if (AmountError(body.amount) is string amountError) return (0, amountError);
+        var orderId = body.orderId;
+        if (orderId == 0)
+        {
+            var (id, error) = await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
+                var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
+                if (s == null) return (0, SessionMissing);
+                if (s.order_id == null && body.due != null && s.bill_amount != body.due) return (0, "应付金额有变化，请核对后重试");
+                return await EnsureSessionOrderAsync(s) is string e ? (0, e) : (s.order_id!.Value, (string?)null);
+            });
+            if (error != null) return (0, error);
+            orderId = id;
+            // 刚建的订单还留在这个连接的跟踪里，后面收款要重新读
+            db.ChangeTracker.Clear();
+        }
+        var order = await new OrderController(db, config, http).GetOrder(orderId);
+        if (order == null || order.valid != 1 || order.closed == 1 || order.type?.Trim() != "餐饮" || order.order_source != RestaurantOrder.OrderSource)
+            return (0, "订单不存在或已关闭");
+        return (orderId, null);
+    }
+
+    private static readonly string[] CounterMethods = { "现金", "京东收银" };
+
+    // 现金、京东收银：店员填金额点确认就算收到。可以少收（剩下的继续待付），多收的算预付余额
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<object?>>> Collect([FromBody] CollectBody body, string sessionKey)
+    {
+        var staff = await StaffFor(sessionKey);
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        var method = (body?.payMethod ?? "").Trim();
+        if (!CounterMethods.Contains(method)) return Ok(Error("支付方式无效"));
+        try
+        {
+            var (orderId, error) = await PrepareCollectAsync(body!);
+            if (error != null) return Ok(Error(error));
+            var paidError = await new OrderController(db, config, http).CollectRestaurantAtCounterAsync(orderId, method, body!.amount, body.due, sessionKey);
+            if (paidError != null) return Ok(Error(paidError));
+            // 应付变了，之前出的码都不能再收
+            await db.restaurantSelfPaySession.Where(x => x.order_id == orderId && !x.stopped).ExecuteUpdateAsync(x => x.SetProperty(y => y.stopped, true));
+            try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(orderId, new MeituanCollectorTriggerClient()); }
+            catch (Exception ex) { Console.Error.WriteLine("餐饮店员收款固化美团订单匹配失败：" + ex.Message); }
+            var order = await db.order.AsNoTracking().SingleAsync(o => o.id == orderId);
+            return Ok(OkData(new { orderId, orderCode = order.code ?? "", remaining = Math.Round((decimal)(order.paying_amount ?? 0), 2) }));
+        }
+        catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
+    }
+
+    // 店员代付：店员在自己手机上填金额，直接拉起微信支付。这里建好付款单，小程序接着调 Order/WechatPayByOrderPayment。
+    // 填了顾客手机号，付款成功后订单归他；没填的订单会员不变，不会归到付款的店员名下
+    [HttpPost]
+    public async Task<ActionResult<ApiResult<object?>>> StaffPay([FromBody] CollectBody body, string sessionKey)
+    {
+        var staff = await StaffFor(sessionKey);
+        if (staff == null || staff.title_level < 100) return Ok(Error("没有权限"));
+        try
+        {
+            var phone = PayForMemberService.NormalizePhone(body?.phone);
+            if (await CustomerSession(sessionKey, false) == null) return Ok(Error("登录信息失效，请重新登录"));
+            var (orderId, error) = await PrepareCollectAsync(body!);
+            if (error != null) return Ok(Error(error));
+            var issued = await CreateForOrderCore(new OrderCodeBody { orderId = orderId, payForPhone = phone }, staff, true);
+            if (Unwrap(issued) is { code: not 0 } failed) return Ok(failed);
+            var s = await db.restaurantSelfPaySession.AsNoTracking().Where(x => x.order_id == orderId && x.staff_id == staff.id).OrderByDescending(x => x.id).FirstAsync();
+            if (body!.due != null && CollectDue(s) != body.due)
+            {
+                await StopSessionAsync(s.id);
+                return Ok(Error("应付金额有变化，请核对后重试"));
+            }
+            var scanned = await Scan(new ScanBody { code = s.code, flowVersion = 2 }, sessionKey);
+            if (Unwrap(scanned) is { code: not 0 } scanFailed) return Ok(scanFailed);
+            var submitted = await Submit(new SubmitBody { code = s.code, totalAmount = body.amount }, sessionKey);
+            if (Unwrap(submitted) is { code: not 0 } submitFailed) return Ok(submitFailed);
+            s = await db.restaurantSelfPaySession.AsNoTracking().SingleAsync(x => x.id == s.id);
+            return Ok(OkData(new { orderId, sessionId = s.id, paymentId = s.payment_id }));
+        }
+        catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
+    }
+    private static ApiResult<object?> Unwrap(ActionResult<ApiResult<object?>> result) => (ApiResult<object?>)((ObjectResult)result.Result!).Value!;
 
     [HttpPost]
     public async Task<ActionResult<ApiResult<object?>>> MarkOnAccount([FromBody] MarkOnAccountBody body, string sessionKey)
@@ -1087,33 +1278,13 @@ public class RestaurantSelfPayController(ApplicationDBContext db, IConfiguration
         return await RestaurantSelfPaySessionLock.Run(db, body.id, async () => {
             var s = await db.restaurantSelfPaySession.AsTracking().FirstOrDefaultAsync(x => x.id == body.id);
             if (s == null) return Ok(Error(SessionMissing));
-            if (s.order_id == null)
-            {
-                var tables = Tables(s);
-                if (tables.Length == 0 || s.bill_amount == null) return Ok(Error("请先确认桌号和账单金额"));
-                var req = new RestaurantOrderRequest
-                {
-                    requestId = LineId(s.code, 0).ToString(),
-                    tableNo = tables[0].tableNo,
-                    amount = s.bill_amount.Value,
-                    isTest = TestOrder(s)
-                };
-                var created = await new RestaurantOrderService(db).CreateAsync(req, s.staff_id, TestOrder(s));
-                created.source_order_no = s.code;
-                created.dealed = 0;
-                created.paying_amount = (double)s.bill_amount.Value;
-                s.order_id = created.id;
-                await db.SaveChangesAsync();
-                var preDiscounts = ExtractDiscounts(s.tables_json);
-                if (preDiscounts.Count > 0)
-                {
-                    await new RestaurantDiscountService(db).ApplyMiniSelfPayDiscountsAsync(created.id, s.bill_amount.Value, preDiscounts, s.staff_id);
-                }
-            }
-            var orderId = s.order_id.Value;
+            try { CheckOnAccountContact(body.onAccountName, body.phone); }
+            catch (InvalidOperationException ex) { return Ok(Error(ex.Message)); }
+            if (await EnsureSessionOrderAsync(s) is string orderError) return Ok(Error(orderError));
+            var orderId = s.order_id!.Value;
             try
             {
-                var result = await MarkOrderOnAccountCore(orderId, body.onAccountName, body.memo, staff.id, "餐饮自助收款转挂账");
+                var result = await MarkOrderOnAccountCore(orderId, body.onAccountName, body.memo, staff.id, "餐饮自助收款转挂账", body.phone);
                 if (MatchedMeituanOrderNo(s) != null)
                 {
                     try { await new MeituanOrderSyncService(db).SolidifyPreMatchedSelfPayAsync(orderId, null, allowUnpaid: true); }
@@ -1389,7 +1560,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                             : new OrderPayment { order_id = orderId, amount = (double)total, staff_id = s.staff_id,
                                 pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
                                 member_id = s.member_id, open_id = payerOpenId, create_date = DateTime.Now };
-                        newPayment.is_proxy_pay = PayForMemberId(s) is int payForId ? payForId != s.member_id : collect && order.member_id != null && order.member_id != s.member_id;
+                        newPayment.is_proxy_pay = IsProxyMarked(s) || (PayForMemberId(s) is int payForId ? payForId != s.member_id : IsStaffPay(s) || collect && order.member_id != null && order.member_id != s.member_id);
                         db.orderPayment.Add(newPayment);
                         await db.SaveChangesAsync();
                         s.payment_id = newPayment.id;
@@ -1474,7 +1645,7 @@ IF @r < 0 THROW 51010, N'会员操作繁忙，请重试', 1;");
                         : new OrderPayment { order_id = order.id, amount = (double)total, staff_id = s.staff_id,
                             pay_method = "微信支付", mch_id = new TenpayController(db, config, http).GetMchId(order),
                             member_id = memberId, open_id = payerOpenId, create_date = DateTime.Now };
-                    payment.is_proxy_pay = payForMemberId != null ? payForMemberId != memberId : collect && order.member_id != null && order.member_id != memberId;
+                    payment.is_proxy_pay = IsProxyMarked(s) || (payForMemberId != null ? payForMemberId != memberId : IsStaffPay(s) || collect && order.member_id != null && order.member_id != memberId);
                     db.orderPayment.Add(payment); await db.SaveChangesAsync(); s.payment_id = payment.id;
                     await db.SaveChangesAsync(); await paymentTx.CommitAsync();
                     return true;
